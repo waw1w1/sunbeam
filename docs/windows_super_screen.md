@@ -71,6 +71,17 @@ a local copy of the archive, set `MTT_DRIVER_ARCHIVE` to its path. Distribute th
 `Sunshine-Windows-AMD64-SuperScreen-Setup.exe` from the CPack output directory. This EXE contains both
 the host installer and the signed driver payload.
 
+For the Recovery and VHF edition, also set `SUNSHINE_VHF_PAYLOAD_DIR` to a local directory containing
+the original Vibeshine 2.18.9 files `VibeshineVhfGamepadDeviceSetup.exe` and `VibeshineVhfGamepad`
+with the `.inf`, `.cat` and `.dll` extensions. CMake checks all four hashes. The bundle installs the
+shared keyboard and mouse driver and keeps it on uninstall. The MSI includes the Nonary client license
+and seeds `config/stream.live` only when absent. Keep using the outer EXE for driver installation.
+
+Native Windows Release builds precompile the D3D11 shaders. Changes to installed HLSL files or their
+includes trigger compilation from source. The compact Windows x64 FFmpeg registry uses the matching
+build-deps source and bundled config. Set `SUNSHINE_COMPACT_FFMPEG=OFF` to use the full registry
+with a custom dependency build.
+
 ## Joint testing on an occupied desktop
 
 For a local Windows test build, configure with `-DSUNSHINE_JOINT_TEST_PRESERVE_DISPLAYS=ON`.

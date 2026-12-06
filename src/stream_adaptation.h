@@ -20,6 +20,27 @@ namespace stream {
   namespace fec {
     /** @brief Maximum data packets per Reed-Solomon block at the given percentage. */
     int max_data_shards(int percentage);
+
+    /** @brief Counts and aligned byte boundaries shared by protection decisions and wire packetization. */
+    struct layout_t {
+      static constexpr size_t max_blocks = 4;  ///< Two bits encode the block count minus one.
+      size_t data;  ///< Total original datagrams.
+      size_t blocks;  ///< Required FEC blocks before the oversized-frame fallback.
+      size_t width;  ///< Data datagrams in each non-final block.
+
+      /** @brief Compute exactly the packetizer's byte-first split, including its integer truncation. */
+      layout_t(size_t bytes, size_t blocksize, int pct) {
+        const auto limit = max_data_shards(pct);
+        data = (bytes + blocksize - 1) / blocksize;
+        blocks = (data + limit - 1) / limit;
+        width = (bytes / std::clamp<size_t>(blocks, 1, max_blocks) + blocksize - 1) / blocksize;
+      }
+
+      /** @brief Count recovery shards after rounding and the client's minimum. */
+      static size_t parity(size_t n, size_t pct, size_t minimum) {
+        return pct ? std::max(minimum, (n * pct + 99) / 100) : 0;
+      }
+    };
   }  // namespace fec
 
   /** @brief Applied policy for a single encoded frame. */
@@ -133,20 +154,18 @@ namespace stream {
       if (!bytes || !blocksize || !pct) {
         return 0;
       }
-      const auto data = (bytes + blocksize - 1) / blocksize;
-      const auto limit = std::min(fec::max_data_shards(pct), 255 - std::max(0, minimum));
-      if (limit <= 0 || data > 4 * size_t(fec::max_data_shards(pct))) {
+      const fec::layout_t layout {bytes, blocksize, pct};
+      if (layout.blocks > fec::layout_t::max_blocks) {
         return {};
       }
-      const auto blocks = (data + fec::max_data_shards(pct) - 1) / fec::max_data_shards(pct);
-      const auto width = (bytes / blocks + blocksize - 1) / blocksize;
       int total = 0;
-      for (size_t i = 0; i < blocks; ++i) {
-        const auto n = i + 1 == blocks ? data - i * width : width;
-        if (!n || n > size_t(limit)) {
+      for (size_t i = 0; i < layout.blocks; ++i) {
+        const auto n = i + 1 == layout.blocks ? layout.data - i * layout.width : layout.width;
+        const auto parity = fec::layout_t::parity(n, pct, std::max(0, minimum));
+        if (!n || n + parity > 255) {
           return {};
         }
-        total += std::max(minimum, int((n * pct + 99) / 100));
+        total += static_cast<int>(parity);
       }
       return total;
     }

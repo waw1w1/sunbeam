@@ -1592,138 +1592,95 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Launch the requested application for a GameStream session.
-   *
-   * @param host_audio Host audio.
+   * @brief Prepare the display, negotiate encryption and transfer a launch or resume to RTSP.
+   * @param resume Resume a running application without executing it or reverting its ordinary display on failure.
+   * @param host_audio Host audio mode retained between sessions.
    * @param cancelling Whether a cancellation is draining a previous stream.
    * @param response HTTP response object to populate.
-   * @param request HTTP request data from the client.
+   * @param request Verified request from the client.
    */
-  void launch(bool &host_audio, bool cancelling, resp_https_t response, req_https_t request) {
+  void start_stream(bool resume, bool &host_audio, bool cancelling, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
-
+    const char *element = resume ? "root.resume" : "root.gamesession";
     if (cancelling) {
-      write_stream_result(response, "root.gamesession", {409, "A cancellation is in progress"});
+      write_stream_result(response, element, {409, "A cancellation is in progress"});
       return;
     }
 
     pt::ptree tree;
-    bool revert_display_configuration {false};
+    bool revert_display_configuration = false;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
-
-      if (tree.empty()) {
-        BOOST_LOG(error) << EMPTY_PROPERTY_TREE_ERROR_MSG;
-      }
-
       pt::write_xml(data, tree);
       response->write(data.str());
       response->close_connection_after_response = true;
-
       if (revert_display_configuration) {
         display_device::revert_configuration();
       }
     });
+    const auto fail = [&](const char *field, int code, const char *message) {
+      tree.put(field, 0);
+      tree.put("root.<xmlattr>.status_code", code);
+      tree.put("root.<xmlattr>.status_message", message);
+    };
 
-    auto args = request->parse_query_string();
-    if (
-      args.find("rikey"s) == std::end(args) ||
-      args.find("rikeyid"s) == std::end(args) ||
-      args.find("localAudioPlayMode"s) == std::end(args) ||
-      args.find("appid"s) == std::end(args)
-    ) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 400);
-      tree.put("root.<xmlattr>.status_message", "Missing a required launch parameter");
-
-      return;
+    const auto args = request->parse_query_string();
+    const bool missing_keys = !args.contains("rikey") || !args.contains("rikeyid");
+    // Preserve the legacy XML fields and the different validation order on the two routes.
+    if (!resume && (missing_keys || !args.contains("localAudioPlayMode") || !args.contains("appid"))) {
+      return fail("root.resume", 400, "Missing a required launch parameter");
     }
-
-    auto appid = util::from_view(get_arg(args, "appid"));
-
     const auto active_sessions = rtsp_stream::session_count_for_launch();
     if (!active_sessions) {
-      tree.put("root.gamesession", 0);
-      tree.put("root.<xmlattr>.status_code", 409);
-      tree.put("root.<xmlattr>.status_message", "The previous stream is still stopping");
-      return;
+      return fail(element, 409, "The previous stream is still stopping");
+    }
+    const auto running = proc::proc.running();
+    if (resume && !running) {
+      return fail(element, 503, "No running app to resume");
+    }
+    if (!resume && running > 0) {
+      return fail("root.resume", 400, "An app is already running on this host");
+    }
+    if (missing_keys) {
+      return fail(element, 400, "Missing a required resume parameter");
     }
 
-    auto current_appid = proc::proc.running();
-    if (current_appid > 0) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 400);
-      tree.put("root.<xmlattr>.status_message", "An app is already running on this host");
-
-      return;
+    const auto appid = resume ? 0 : util::from_view(get_arg(args, "appid"));
+    const bool first = *active_sessions == 0;
+    if (!resume || (first && args.contains("localAudioPlayMode"))) {
+      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-
-    host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    const bool no_active_sessions = *active_sessions == 0;
     auto launch_session = make_launch_session(host_audio, args, request);
-
     const auto prepared = prepare_screen(args, *launch_session);
     if (prepared.code != 200) {
-      tree.put("root.gamesession", 0);
-      tree.put("root.<xmlattr>.status_code", prepared.code);
-      tree.put("root.<xmlattr>.status_message", prepared.message);
-      return;
+      return fail(element, prepared.code, prepared.message);
     }
     auto release_screen = util::fail_guard([&]() {
       super_screen::sessions().end(launch_session->id);
     });
 
-    if (no_active_sessions) {
-      // The display should be restored in case something fails as there are no other sessions.
-      revert_display_configuration = !launch_session->super_screen_launch;
-
-      // We want to prepare display only if there are no active sessions at
-      // the moment. This should be done before probing encoders as it could
-      // change the active displays.
+    if (first) {
+      // Probe after display preparation: a topology change can select a different GPU.
       if (!launch_session->super_screen_launch) {
+        revert_display_configuration = !resume;
         display_device::configure_display(config::video, *launch_session);
       }
-
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors).
       if (video::probe_encoders()) {
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
-        tree.put("root.gamesession", 0);
-
-        return;
+        return fail(element, 503, "Failed to initialize video capture/encoding. Is a display connected and turned on?");
       }
     }
-
-    auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
+    if (!launch_session->rtsp_cipher && net::encryption_mode_for_address(request->remote_endpoint().address()) == config::ENCRYPTION_MODE_MANDATORY) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
-
-      tree.put("root.<xmlattr>.status_code", 403);
-      tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
-      tree.put("root.gamesession", 0);
-
-      return;
+      return fail("root.gamesession", 403, "Encryption is mandatory for this host but unsupported by the client");
     }
 
     if (appid > 0) {
-      auto err = proc::proc.execute((int) appid, launch_session);
-      if (err) {
-        tree.put("root.<xmlattr>.status_code", err);
-        tree.put("root.<xmlattr>.status_message", "Failed to start the specified application");
-        tree.put("root.gamesession", 0);
-
-        return;
+      if (const auto err = proc::proc.execute(static_cast<int>(appid), launch_session)) {
+        return fail(element, err, "Failed to start the specified application");
       }
     }
-
     if (!rtsp_stream::launch_session_raise(launch_session)) {
-      tree.put("root.gamesession", 0);
-      tree.put("root.<xmlattr>.status_code", 409);
-      tree.put("root.<xmlattr>.status_message", "An RTSP launch is already pending");
-      return;
+      return fail(element, 409, "An RTSP launch is already pending");
     }
     release_screen.disable();
 
@@ -1737,141 +1694,10 @@ namespace nvhttp {
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
-    tree.put("root.gamesession", 1);
+    tree.put(element, 1);
 
     // Stream was started successfully, we will revert the config when the app or session terminates
     revert_display_configuration = false;
-  }
-
-  /**
-   * @brief Resume an existing GameStream session.
-   *
-   * @param host_audio Host audio.
-   * @param cancelling Whether a cancellation is draining a previous stream.
-   * @param response HTTP response object to populate.
-   * @param request HTTP request data from the client.
-   */
-  void resume(bool &host_audio, bool cancelling, resp_https_t response, req_https_t request) {
-    print_req<SunshineHTTPS>(request);
-
-    if (cancelling) {
-      write_stream_result(response, "root.resume", {409, "A cancellation is in progress"});
-      return;
-    }
-
-    pt::ptree tree;
-    auto g = util::fail_guard([&]() {
-      std::ostringstream data;
-
-      if (tree.empty()) {
-        BOOST_LOG(error) << EMPTY_PROPERTY_TREE_ERROR_MSG;
-      }
-
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
-    });
-
-    const auto active_sessions = rtsp_stream::session_count_for_launch();
-    if (!active_sessions) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 409);
-      tree.put("root.<xmlattr>.status_message", "The previous stream is still stopping");
-      return;
-    }
-
-    auto current_appid = proc::proc.running();
-    if (current_appid == 0) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 503);
-      tree.put("root.<xmlattr>.status_message", "No running app to resume");
-
-      return;
-    }
-
-    auto args = request->parse_query_string();
-    if (
-      args.find("rikey"s) == std::end(args) ||
-      args.find("rikeyid"s) == std::end(args)
-    ) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 400);
-      tree.put("root.<xmlattr>.status_message", "Missing a required resume parameter");
-
-      return;
-    }
-
-    // Newer Moonlight clients send localAudioPlayMode on /resume too,
-    // so we should use it if it's present in the args and there are
-    // no active sessions we could be interfering with.
-    const bool no_active_sessions {*active_sessions == 0};
-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    }
-    const auto launch_session = make_launch_session(host_audio, args, request);
-
-    const auto prepared = prepare_screen(args, *launch_session);
-    if (prepared.code != 200) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", prepared.code);
-      tree.put("root.<xmlattr>.status_message", prepared.message);
-      return;
-    }
-    auto release_screen = util::fail_guard([&]() {
-      super_screen::sessions().end(launch_session->id);
-    });
-
-    if (no_active_sessions) {
-      // We want to prepare display only if there are no active sessions at
-      // the moment. This should be done before probing encoders as it could
-      // change the active displays.
-      if (!launch_session->super_screen_launch) {
-        display_device::configure_display(config::video, *launch_session);
-      }
-
-      // Probe encoders again before streaming to ensure our chosen
-      // encoder matches the active GPU (which could have changed
-      // due to hotplugging, driver crash, primary monitor change,
-      // or any number of other factors).
-      if (video::probe_encoders()) {
-        tree.put("root.resume", 0);
-        tree.put("root.<xmlattr>.status_code", 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
-
-        return;
-      }
-    }
-
-    auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
-    if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
-      BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
-
-      tree.put("root.<xmlattr>.status_code", 403);
-      tree.put("root.<xmlattr>.status_message", "Encryption is mandatory for this host but unsupported by the client");
-      tree.put("root.gamesession", 0);
-
-      return;
-    }
-
-    if (!rtsp_stream::launch_session_raise(launch_session)) {
-      tree.put("root.resume", 0);
-      tree.put("root.<xmlattr>.status_code", 409);
-      tree.put("root.<xmlattr>.status_message", "An RTSP launch is already pending");
-      return;
-    }
-    release_screen.disable();
-
-    tree.put("root.<xmlattr>.status_code", 200);
-    tree.put(
-      "root.sessionUrl0",
-      std::format(
-        "{}{}:{}",
-        launch_session->rtsp_url_scheme,
-        net::addr_to_url_escaped_string(request->local_endpoint().address()),
-        static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
-      )
-    );
-    tree.put("root.resume", 1);
   }
 
   void finish_cancel() {
@@ -1995,10 +1821,10 @@ namespace nvhttp {
       return request_identity(request).first;
     });
     https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
-      launch(host_audio, https_server.stream_requests().cancelling(), resp, req);
+      start_stream(false, host_audio, https_server.stream_requests().cancelling(), resp, req);
     };
     https_server.resource["^/resume$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
-      resume(host_audio, https_server.stream_requests().cancelling(), resp, req);
+      start_stream(true, host_audio, https_server.stream_requests().cancelling(), resp, req);
     };
     https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
       print_req<SunshineHTTPS>(req);
@@ -2144,6 +1970,11 @@ namespace nvhttp {
       https_server.install_screen_route(sessions, [identity = std::move(identity)](const auto &) {
         return identity;
       });
+      // Enable validation-only requests on the isolated TLS test server.
+      https_server.resource["^/(launch|resume)$"]["GET"] = [](auto response, auto request) {
+        bool audio = false;
+        start_stream(request->path == "/resume", audio, !request->query_string.empty(), response, request);
+      };
       https_server.resource["^/cancel$"]["GET"] = [&https_server, stop_streams = std::move(stop_streams), finish_cancel = std::move(finish_cancel)](auto response, auto) {
         https_server.stream_requests().cancel(std::move(response), stop_streams, finish_cancel);
       };

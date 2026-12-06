@@ -18,6 +18,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -118,24 +119,39 @@ namespace stream {
 
     /** @brief Cache an original datagram exactly as sent, including its optional encryption prefix. */
     void remember(std::uint16_t seq, std::string_view prefix, std::string_view data, clock::time_point now) {
-      if (!enabled() || data.empty() || prefix.size() + data.size() > 2048) {
+      remember_batch(seq, 1, now, [&](size_t) {
+        return std::pair {prefix, data};
+      });
+    }
+
+    /** @brief Publish a contiguous send batch under one lock, preserving per-datagram retry budgets and sequence wrap. */
+    template<class Packet>
+    void remember_batch(std::uint16_t first, size_t count, clock::time_point now, Packet packet) {
+      if (!enabled()) {
         return;
       }
       std::lock_guard lock {mutex};
-      auto &slot = slots[seq % capacity];
-      slot.seq = seq;
-      slot.time = now;
-      slot.attempts = 0;
-      slot.queued = 0;
-      slot.frame = current;
-      slot.origin = settings.share ? std::min(origin, now) : now;
-      slot.bytes.assign(prefix);
-      slot.bytes.append(data);
-      // One repair per three original packets, allowing a short burst across frame boundaries.
-      if (settings.share) {
-        credit = std::min(counters.burst * 100, credit + counters.share);
-      } else {
-        tokens = std::min(3u * 128, tokens + 1);
+      for (size_t i = 0; i < count; ++i) {
+        const auto [prefix, data] = packet(i);
+        if (data.empty() || data.size() > 2048 || prefix.size() > 2048 - data.size()) {
+          continue;
+        }
+        const auto seq = static_cast<std::uint16_t>(first + i);
+        auto &slot = slots[seq % capacity];
+        slot.seq = seq;
+        slot.time = now;
+        slot.attempts = 0;
+        slot.queued = 0;
+        slot.frame = current;
+        slot.origin = settings.share ? std::min(origin, now) : now;
+        slot.bytes.assign(prefix);
+        slot.bytes.append(data);
+        // One repair per three original packets, allowing a short burst across frame boundaries.
+        if (settings.share) {
+          credit = std::min(counters.burst * 100, credit + counters.share);
+        } else {
+          tokens = std::min(3u * 128, tokens + 1);
+        }
       }
     }
 

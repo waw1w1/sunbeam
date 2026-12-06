@@ -7,6 +7,7 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +26,7 @@
 #include <src/stream_client_feedback.h>
 
 namespace stream {
-  std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
+  void concat_and_insert(uint64_t insert_size, uint64_t slice_size, std::string_view data1, std::string_view data2, std::vector<uint8_t> &result);
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
 
@@ -37,6 +38,8 @@ namespace stream {
      * @return Maximum data shards in one 8-bit Reed-Solomon block.
      */
     int max_data_shards(int percentage);
+    /** @brief Invoke the production FEC sender with one reusable buffer. */
+    std::vector<std::string> test_encode_blocks(const std::vector<std::string> &frames, size_t blocksize, size_t percentage, size_t minimum);
   }  // namespace fec
 }  // namespace stream
 
@@ -47,6 +50,33 @@ TEST(StreamFecTests, PreservesVideoShardLimits) {
   EXPECT_EQ(stream::fec::max_data_shards(0), 255);
   EXPECT_EQ(stream::fec::max_data_shards(20), 212);
   EXPECT_EQ(stream::fec::max_data_shards(100), 127);
+}
+
+/** @brief Compare reused parity matrices and padded tails with fresh Reed-Solomon output. */
+TEST(StreamFecTests, ReusedBlocksMatchFreshParityAndNeverRetainOldPadding) {
+  constexpr size_t block = 1040;
+  const std::vector<std::string> frames {std::string(block * 6, 'a'), std::string(block * 5 + 1, 'b'), "tiny", std::string(block, 'x'), std::string(block * 4 - 1, 'y')};
+  for (int pct : {0, 20, 100}) {
+    const auto wire = stream::fec::test_encode_blocks(frames, block, pct, 2);
+    ASSERT_EQ(wire.size(), frames.size());
+    for (size_t i = 0; i < frames.size(); ++i) {
+      const int n = static_cast<int>((frames[i].size() + block - 1) / block);
+      const int parity = pct ? std::max(2, (n * pct + 99) / 100) : 0;
+      auto expected = frames[i];
+      expected.resize((n + parity) * block, '\0');
+      if (parity) {
+        std::vector<uint8_t *> pointers;
+        for (int k = 0; k < n + parity; ++k) {
+          pointers.push_back(reinterpret_cast<uint8_t *>(expected.data()) + k * block);
+        }
+        auto encoder = reed_solomon_new(n, parity);
+        ASSERT_NE(encoder, nullptr);
+        EXPECT_EQ(reed_solomon_encode(encoder, pointers.data(), n + parity, block), 0);
+        reed_solomon_release(encoder);
+      }
+      EXPECT_EQ(wire[i], expected);
+    }
+  }
 }
 
 /**
@@ -82,7 +112,8 @@ TEST(StreamPingTests, KeepsSessionIdAudioAndVideoSenderEndpointsSeparate) {
 TEST(ConcatAndInsertTests, ConcatNoInsertionTest) {
   std::array<char, 2> b1 = {'a', 'b'};
   std::array<char, 3> b2 = {'c', 'd', 'e'};
-  auto res = stream::concat_and_insert(0, 2, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()});
+  std::vector<uint8_t> res(40, 0xff);
+  stream::concat_and_insert(0, 2, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()}, res);
   auto expected = std::vector<uint8_t> {'a', 'b', 'c', 'd', 'e'};
   ASSERT_EQ(res, expected);
 }
@@ -90,7 +121,8 @@ TEST(ConcatAndInsertTests, ConcatNoInsertionTest) {
 TEST(ConcatAndInsertTests, ConcatLargeStrideTest) {
   std::array<char, 2> b1 = {'a', 'b'};
   std::array<char, 3> b2 = {'c', 'd', 'e'};
-  auto res = stream::concat_and_insert(1, b1.size() + b2.size() + 1, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()});
+  std::vector<uint8_t> res(40, 0xff);
+  stream::concat_and_insert(1, b1.size() + b2.size() + 1, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()}, res);
   auto expected = std::vector<uint8_t> {0, 'a', 'b', 'c', 'd', 'e'};
   ASSERT_EQ(res, expected);
 }
@@ -98,7 +130,8 @@ TEST(ConcatAndInsertTests, ConcatLargeStrideTest) {
 TEST(ConcatAndInsertTests, ConcatSmallStrideTest) {
   std::array<char, 2> b1 = {'a', 'b'};
   std::array<char, 3> b2 = {'c', 'd', 'e'};
-  auto res = stream::concat_and_insert(1, 1, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()});
+  std::vector<uint8_t> res(40, 0xff);
+  stream::concat_and_insert(1, 1, std::string_view {b1.data(), b1.size()}, std::string_view {b2.data(), b2.size()}, res);
   auto expected = std::vector<uint8_t> {0, 'a', 0, 'b', 0, 'c', 0, 'd', 0, 'e'};
   ASSERT_EQ(res, expected);
 }

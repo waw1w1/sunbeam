@@ -141,12 +141,32 @@ namespace stream::diagnostics {
       }
     };
 
+    /** @brief Keep decoded counters in the ring and build the JSON tree only when requested. */
+    struct repair_report_t {
+      std::array<std::uint32_t, 8> words;  ///< Network words converted to native endian.
+      std::int64_t received_ms;  ///< Host reception time in Unix milliseconds.
+
+      /** @brief Preserve the telemetry schema, including the unknown gap sentinel. */
+      nlohmann::json json() const {
+        return {
+          {"seq", words[1]},
+          {"received_unix_ms", received_ms},
+          {"fec_timeouts", words[2]},
+          {"gap_timeouts", words[3]},
+          {"buffer_rejects", words[4]},
+          {"requested", words[5]},
+          {"completed_after_request", words[6]},
+          {"max_receive_gap_ms", words[7] == telemetry_t::unknown ? nlohmann::json(nullptr) : nlohmann::json(words[7])}
+        };
+      }
+    };
+
     /**
      * @brief Measurements and counters for one session time window.
      */
     struct window_t {
       std::vector<telemetry_t> client_samples;  ///< Bounded per-second reports, grouped by receipt time.
-      nlohmann::json repair_status = nullptr;  ///< Last cumulative Android repair sample in this window.
+      std::optional<repair_report_t> repair_status;  ///< Last cumulative Android repair sample in this window.
       bool mixed = false;  ///< Exclude transition windows from algorithm comparisons.
       std::uint32_t priority_frames = 0;  ///< IDR and recovery frames.
       std::uint32_t boosted_frames = 0;  ///< Priority frames with more parity than ordinary frames.
@@ -199,7 +219,13 @@ namespace stream::diagnostics {
     std::optional<std::uint32_t> last_client_seq;  ///< Last accepted sequence for this connection only.
     std::optional<std::uint32_t> last_repair_seq;  ///< Independent sequence for the second telemetry stream.
     std::optional<clock::time_point> last_repair_time;  ///< Rate limit diagnostic logging.
-    std::array<window_t, window_count> windows {};  ///< Ring of the most recent fixed-duration observations.
+    std::array<std::unique_ptr<window_t>, window_count> windows {};  ///< Allocate only populated five-second windows.
+
+    /** @brief Look up an existing window without materializing gaps or stale ring entries. */
+    const window_t *find(std::int64_t index) const {
+      const auto &slot = windows[index % window_count];
+      return slot && slot->index == index ? slot.get() : nullptr;
+    }
 
     /**
      * @brief Initialize the identity, negotiated video settings, and UTC time base.
@@ -235,12 +261,14 @@ namespace stream::diagnostics {
       }
 
       newest = std::max(newest, index);
-      auto &window = windows[index % window_count];
-      if (window.index != index) {
-        window = {};
-        window.index = index;
+      auto &slot = windows[index % window_count];
+      if (!slot) {
+        slot = std::make_unique<window_t>();
+      } else if (slot->index != index) {
+        *slot = {};
       }
-      return &window;
+      slot->index = index;
+      return slot.get();
     }
 
     /**
@@ -306,7 +334,7 @@ namespace stream::diagnostics {
       return {
         {"module_version", modules ? nlohmann::json(modules->version) : nlohmann::json(nullptr)},
         {"client_samples", std::move(client_samples)},
-        {"client_repair", window.repair_status},
+        {"client_repair", window.repair_status ? window.repair_status->json() : nlohmann::json(nullptr)},
         {"mixed_versions", window.mixed},
         {"pacing_enabled", modules && modules->budget.has_value()},
         {"network", {
@@ -429,12 +457,11 @@ namespace stream::diagnostics {
         if (window->index > state->last_sender_window) {
           const auto previous = state->last_sender_window;
           state->last_sender_window = window->index;
-          if (previous >= 0 && state->windows[previous % window_count].index == previous) {
-            const auto completed = state->windows[previous % window_count];
+          const auto *last = previous >= 0 ? state->find(previous) : nullptr;
+          if (last && (!last->totals.modules || last->totals.modules->log)) {
+            const auto completed = *last;
             lock.unlock();
-            if (!completed.totals.modules || completed.totals.modules->log) {
-              BOOST_LOG(info) << "Video pacing session=" << state->id << " " << state->window_json(completed).dump();
-            }
+            BOOST_LOG(info) << "Video pacing session=" << state->id << " " << state->window_json(completed).dump();
           }
         }
       }
@@ -445,14 +472,15 @@ namespace stream::diagnostics {
     if (payload.size() != 32) {
       return false;
     }
-    const auto word = [&](size_t i) {
-      return boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
-    };
-    if (word(0) != 1) {
+    repair_report_t report {{}, state->to_unix_ms(when)};
+    for (size_t i = 0; i < report.words.size(); ++i) {
+      report.words[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
+    }
+    if (report.words[0] != 1) {
       return false;
     }
     std::unique_lock lock {state->mutex};
-    const auto seq = word(1);
+    const auto seq = report.words[1];
     if (state->last_repair_seq) {
       const auto step = seq - *state->last_repair_seq;
       if (!step || step >= (std::uint32_t {1} << 31) || when - *state->last_repair_time < 100ms) {
@@ -465,19 +493,9 @@ namespace stream::diagnostics {
     }
     state->last_repair_seq = seq;
     state->last_repair_time = when;
-    const nlohmann::json report {
-      {"seq", seq},
-      {"received_unix_ms", state->to_unix_ms(when)},
-      {"fec_timeouts", word(2)},
-      {"gap_timeouts", word(3)},
-      {"buffer_rejects", word(4)},
-      {"requested", word(5)},
-      {"completed_after_request", word(6)},
-      {"max_receive_gap_ms", word(7) == telemetry_t::unknown ? nlohmann::json(nullptr) : nlohmann::json(word(7))}
-    };
     window->repair_status = report;
     lock.unlock();
-    BOOST_LOG(info) << "Moonlight repair session=" << state->id << " " << report.dump();
+    BOOST_LOG(info) << "Moonlight repair session=" << state->id << " " << report.json().dump();
     return true;
   }
 
@@ -549,7 +567,6 @@ namespace stream::diagnostics {
   nlohmann::json session_t::snapshot(std::size_t window_limit, clock::time_point now) const {
     const auto limit = static_cast<std::int64_t>(window_limit == 0 ? window_count : std::min<std::size_t>(window_count, window_limit));
     std::vector<window_t> windows;
-    windows.reserve(limit);
     std::optional<clock::time_point> ended;
     {
       std::lock_guard lock {state->mutex};
@@ -559,10 +576,10 @@ namespace stream::diagnostics {
         // The shared queue may evict packets that were left pending when this session ended.
         last = std::max(last, state->newest);
       }
+      windows.reserve(std::clamp<std::int64_t>(state->newest + 1, 0, limit));
       for (auto index = std::max<std::int64_t>(0, last - limit + 1); index <= last; ++index) {
-        const auto &window = state->windows[index % window_count];
-        if (window.index == index) {
-          windows.push_back(window);
+        if (const auto *window = state->find(index)) {
+          windows.push_back(*window);
         }
       }
     }

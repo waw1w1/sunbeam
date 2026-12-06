@@ -106,6 +106,54 @@ if(BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
+if(WIN32 AND SUNSHINE_USE_STATIC_QT AND SUNSHINE_ENABLE_TRAY)
+    # The Windows tray uses SVG/ICO. Web image decoding runs in the browser.
+    set(_unused_tray_plugins
+            Qt6::QGifPlugin Qt6::QICNSPlugin Qt6::QTgaPlugin
+            Qt6::QTiffPlugin Qt6::QWbmpPlugin Qt6::QWebpPlugin)
+    qt6_import_plugins(sunshine EXCLUDE ${_unused_tray_plugins})
+    if(TARGET test_sunshine)
+        qt6_import_plugins(test_sunshine EXCLUDE ${_unused_tray_plugins})
+    endif()
+endif()
+
+if(TARGET sunshine_encoders AND TARGET test_sunshine)
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/tests/unit/test_video.cpp" TARGET_DIRECTORY test_sunshine
+            APPEND PROPERTY COMPILE_DEFINITIONS SUNSHINE_COMPACT_FFMPEG)
+endif()
+
+if(WIN32 AND NOT CMAKE_CROSSCOMPILING AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(_shader_dir "${SUNSHINE_SOURCE_ASSETS_DIR}/windows/assets/shaders/directx")
+    set(_shader_cache "${CMAKE_BINARY_DIR}/compiled-shaders/sunshine_shaders.h")
+    file(GLOB_RECURSE _shader_files CONFIGURE_DEPENDS RELATIVE "${_shader_dir}" "${_shader_dir}/*.hlsl")
+    set(_shader_deps ${_shader_files})
+    list(TRANSFORM _shader_deps PREPEND "${_shader_dir}/")
+    add_executable(sunshine_compile_shaders tools/compile_shaders.cpp)
+    target_include_directories(sunshine_compile_shaders PRIVATE "${CMAKE_SOURCE_DIR}")
+    target_link_libraries(sunshine_compile_shaders PRIVATE d3dcompiler OpenSSL::Crypto crypt32 ws2_32 bcrypt)
+    if(MINGW)
+        target_link_options(sunshine_compile_shaders PRIVATE -municode)
+    endif()
+    add_custom_command(OUTPUT "${_shader_cache}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/compiled-shaders"
+            COMMAND sunshine_compile_shaders "${_shader_cache}.tmp" ${_shader_files}
+            COMMAND "${CMAKE_COMMAND}" -E rename "${_shader_cache}.tmp" "${_shader_cache}"
+            COMMENT "Compiling Direct3D shaders for the Windows host"
+            WORKING_DIRECTORY "${_shader_dir}"
+            DEPENDS sunshine_compile_shaders ${_shader_deps}
+            VERBATIM)
+    add_custom_target(sunshine_shaders COMMENT "Preparing the shader cache" DEPENDS "${_shader_cache}")
+    foreach(host_target sunshine test_sunshine)
+        if(TARGET ${host_target})
+            add_dependencies(${host_target} sunshine_shaders)
+            set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
+                    "${CMAKE_SOURCE_DIR}/tests/unit/platform/windows/test_hdr_tonemap.cpp" TARGET_DIRECTORY ${host_target}
+                    PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/compiled-shaders"
+                    COMPILE_DEFINITIONS SUNSHINE_SHADER_CACHE)
+        endif()
+    endforeach()
+endif()
+
 # custom compile flags, must be after adding tests
 
 if (NOT BUILD_TESTS)

@@ -23,8 +23,9 @@ add_executable(dxgi-info dxgi.cpp ${TOOL_SOURCES})
 target_link_libraries(dxgi-info
         ${Boost_LIBRARIES}
         ${CMAKE_THREAD_LIBS_INIT}
-        ${FFMPEG_LIBRARIES}  # this is included only for logging
         dxgi
+        dxguid  # Resolve IID_IDXGIFactory1 before static FFmpeg can pull in its codecs.
+        ${FFMPEG_LIBRARIES}  # this is included only for logging
         libdisplaydevice::display_device  # this is included only for logging
         ${PLATFORM_LIBRARIES}
 )
@@ -54,6 +55,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm
     target_compile_options(sunshine-mtt-setup PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
     target_link_libraries(sunshine-mtt-setup PRIVATE setupapi cfgmgr32 newdev crypt32 wintrust shell32 ole32 uuid advapi32 ktmw32)
     if(MINGW)
-        target_link_options(sunshine-mtt-setup PRIVATE -municode)
+        # WiX embeds the helper outside CPack's stripped install tree too.
+        target_link_options(sunshine-mtt-setup PRIVATE -municode $<$<CONFIG:Release>:-s>)
     endif()
 endif()

@@ -19,8 +19,38 @@
   #include <d3dcompiler.h>
 
   // local includes
+  #include <src/crypto.h>
   #include <src/platform/windows/display.h>
   #include <src/video_colorspace.h>
+
+  #ifdef SUNSHINE_SHADER_CACHE
+namespace platf::dxgi {
+  /** @brief Check all shipped shader source dependencies. */
+  bool shader_cache_matches(const std::filesystem::path &root);
+}  // namespace platf::dxgi
+
+namespace {
+    #include "sunshine_shaders.h"
+
+  /** @brief Verify all embedded shaders, including six HDR variants, against release compilation. */
+  TEST(WindowsHdrTonemapTest, PrecompiledShadersMatchTheRuntimeCompiler) {
+    const std::filesystem::path root {SUNSHINE_SHADERS_DIR};
+    ASSERT_TRUE(platf::dxgi::shader_cache_matches(root));
+    EXPECT_FALSE(platf::dxgi::shader_cache_matches(root / "missing"));
+    const auto verify = [&](const char *file, std::string_view mode, std::span<const unsigned char> expected) {
+      const D3D_SHADER_MACRO defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
+      const bool vertex = mode == "vertex";
+      platf::dxgi::blob_t code;
+      ASSERT_EQ(D3DCompileFromFile((root / file).c_str(), mode == "tone_mapped" ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, vertex ? "main_vs" : "main_ps", vertex ? "vs_5_0" : "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, nullptr), S_OK) << file;
+      ASSERT_EQ(code->GetBufferSize(), expected.size()) << file;
+      EXPECT_EQ(std::memcmp(code->GetBufferPointer(), expected.data(), expected.size()), 0) << file;
+    };
+    #define SHADER(name, file, mode) verify(#file ".hlsl", #mode, name##_bytes);
+    #include "src/platform/windows/shaders.inc"
+    #undef SHADER
+  }
+}  // namespace
+  #endif
 
 namespace {
   namespace dxgi = platf::dxgi;

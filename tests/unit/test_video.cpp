@@ -25,10 +25,51 @@ extern "C" {
 }
 
 // local includes
+#include <src/capture_pool.h>
 #include <src/config.h>
 #include <src/video.h>
 
 using namespace std::literals;
+
+/** @brief Verify hot reuse, the twelve-frame pressure limit and retirement with a slow second consumer. */
+TEST(VideoCaptureSelection, TrimsOnlyIdleImagesAndPreservesInFlightFrames) {
+  video::capture_pool_t pool;
+  const auto now = std::chrono::steady_clock::now();
+  std::array<std::shared_ptr<platf::img_t>, 12> held;
+  for (auto &image : held) {
+    auto slot = pool.acquire(now);
+    ASSERT_NE(slot, nullptr);
+    ASSERT_FALSE(*slot);
+    image = *slot = std::make_shared<platf::img_t>();
+  }
+  EXPECT_EQ(pool.acquire(now), nullptr);
+  std::weak_ptr<platf::img_t> idle = held[5];
+  held[5].reset();
+  // Lock the weak pointer only after acquire, otherwise it makes the last slot busy.
+  const auto reused = pool.acquire(now + 100ms);
+  ASSERT_NE(reused, nullptr);
+  ASSERT_EQ(*reused, idle.lock());
+  pool.trim(now + 1s);
+  EXPECT_FALSE(idle.expired());
+  pool.trim(now + 1500ms);
+  EXPECT_TRUE(idle.expired());
+  EXPECT_EQ(held[0].use_count(), 2);
+  held[1].reset();
+  const auto hot = pool.acquire(now + 2s);
+  ASSERT_NE(hot, nullptr);
+  EXPECT_TRUE(*hot);
+  pool = {};
+  EXPECT_EQ(held[0].use_count(), 1);
+}
+
+#ifdef SUNSHINE_COMPACT_FFMPEG
+/** @brief Preserve the Windows software and hardware encoder names in compact builds. */
+TEST(VideoFormatMappingTest, RegistersEveryWindowsStreamEncoder) {
+  for (auto name : {"libx264", "libx265", "libsvtav1", "av1_amf", "hevc_amf", "h264_amf", "av1_mf", "hevc_mf", "h264_mf", "av1_qsv", "hevc_qsv", "h264_qsv", "av1_nvenc", "hevc_nvenc", "h264_nvenc"}) {
+    EXPECT_NE(avcodec_find_encoder_by_name(name), nullptr) << name;
+  }
+}
+#endif
 
 TEST(VideoCaptureSelection, ReselectsAfterVirtualDisplayRemoval) {
   std::vector<std::string> names {"virtual"};

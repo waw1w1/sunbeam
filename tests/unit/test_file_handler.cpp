@@ -8,6 +8,7 @@
 
 // standard includes
 #include <format>
+#include <fstream>
 
 // local includes
 #include <src/file_handler.h>
@@ -98,4 +99,31 @@ TEST_P(FileHandlerTests, ReadFileTest) {
 TEST(FileHandlerTests, ReadMissingFileTest) {
   // read missing file
   EXPECT_EQ(file_handler::read_file("non-existing-file.txt"), "");
+}
+
+/** @brief Validate byte cursors across CRLF, incomplete UTF-8, rotation, truncation and deletion. */
+TEST(FileHandlerTests, ResumesLogsAtVerifiedLineBoundaries) {
+  const char *path = "log-cursor-test.txt";
+  std::ofstream(path, std::ios::binary) << "one\r\n"
+                                        << "\xe4";
+  const auto first = file_handler::read_log(path, "0");
+  EXPECT_FALSE(first.append);
+  EXPECT_EQ(first.text, "one\r\n\xe4");
+  std::ofstream(path, std::ios::binary | std::ios::app) << "\xb8\xad\n";
+  const auto second = file_handler::read_log(path, first.cursor);
+  EXPECT_TRUE(second.append);
+  EXPECT_EQ(second.text, "\xe4\xb8\xad\n");
+  const auto idle = file_handler::read_log(path, second.cursor);
+  EXPECT_TRUE(idle.append);
+  EXPECT_TRUE(idle.text.empty());
+  EXPECT_EQ(idle.cursor, second.cursor);
+  std::ofstream(path) << "new log, different generation\n";
+  for (auto cursor : {second.cursor, std::string("bogus"), std::string("9999999999999999999999999999")}) {
+    EXPECT_FALSE(file_handler::read_log(path, cursor).append);
+  }
+  std::ofstream(path) << "x";
+  EXPECT_EQ(file_handler::read_log(path, second.cursor).text, "x");
+  EXPECT_TRUE(file_handler::read_log(path, {}).cursor.empty());
+  std::filesystem::remove(path);
+  EXPECT_TRUE(file_handler::read_log(path, second.cursor).text.empty());
 }

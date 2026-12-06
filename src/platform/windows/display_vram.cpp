@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <span>
 
 // platform includes
@@ -25,6 +27,7 @@ extern "C" {
 #include "display.h"
 #include "misc.h"
 #include "src/config.h"
+#include "src/crypto.h"
 #include "src/logging.h"
 #include "src/nvenc/nvenc_config.h"
 #include "src/nvenc/nvenc_dynamic_factory.h"
@@ -126,37 +129,35 @@ namespace platf::dxgi {
     return blend;
   }
 
-  blob_t convert_yuv420_packed_uv_type0_ps_hlsl;  ///< Convert yuv420 packed uv type0 ps hlsl.
-  blob_t convert_yuv420_packed_uv_type0_ps_linear_hlsl;  ///< Convert yuv420 packed uv type0 ps linear hlsl.
-  blob_t convert_yuv420_packed_uv_type0_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 packed uv type0 ps perceptual quantizer hlsl.
-  blob_t convert_yuv420_packed_uv_type0_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to SDR 4:2:0 chroma.
-  blob_t convert_yuv420_packed_uv_type0_vs_hlsl;  ///< Convert yuv420 packed uv type0 vs hlsl.
-  blob_t convert_yuv420_packed_uv_type0s_ps_hlsl;  ///< Convert yuv420 packed uv type0s ps hlsl.
-  blob_t convert_yuv420_packed_uv_type0s_ps_linear_hlsl;  ///< Convert yuv420 packed uv type0s ps linear hlsl.
-  blob_t convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 packed uv type0s ps perceptual quantizer hlsl.
-  blob_t convert_yuv420_packed_uv_type0s_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to downscaled SDR 4:2:0 chroma.
-  blob_t convert_yuv420_packed_uv_type0s_vs_hlsl;  ///< Convert yuv420 packed uv type0s vs hlsl.
-  blob_t convert_yuv420_planar_y_ps_hlsl;  ///< Convert yuv420 planar y ps hlsl.
-  blob_t convert_yuv420_planar_y_ps_linear_hlsl;  ///< Convert yuv420 planar y ps linear hlsl.
-  blob_t convert_yuv420_planar_y_ps_perceptual_quantizer_hlsl;  ///< Convert yuv420 planar y ps perceptual quantizer hlsl.
-  blob_t convert_yuv420_planar_y_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to SDR 4:2:0 luma.
-  blob_t convert_yuv420_planar_y_vs_hlsl;  ///< Convert yuv420 planar y vs hlsl.
-  blob_t convert_yuv444_packed_ayuv_ps_hlsl;  ///< Convert YUV444 packed ayuv ps hlsl.
-  blob_t convert_yuv444_packed_ayuv_ps_linear_hlsl;  ///< Convert YUV444 packed ayuv ps linear hlsl.
-  blob_t convert_yuv444_packed_ayuv_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 8-bit SDR AYUV.
-  blob_t convert_yuv444_packed_vs_hlsl;  ///< Convert YUV444 packed vs hlsl.
-  blob_t convert_yuv444_planar_ps_hlsl;  ///< Convert YUV444 planar ps hlsl.
-  blob_t convert_yuv444_planar_ps_linear_hlsl;  ///< Convert YUV444 planar ps linear hlsl.
-  blob_t convert_yuv444_planar_ps_perceptual_quantizer_hlsl;  ///< Convert YUV444 planar ps perceptual quantizer hlsl.
-  blob_t convert_yuv444_planar_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 10-bit planar SDR YUV444.
-  blob_t convert_yuv444_packed_y410_ps_hlsl;  ///< Convert YUV444 packed y410 ps hlsl.
-  blob_t convert_yuv444_packed_y410_ps_linear_hlsl;  ///< Convert YUV444 packed y410 ps linear hlsl.
-  blob_t convert_yuv444_packed_y410_ps_perceptual_quantizer_hlsl;  ///< Convert YUV444 packed y410 ps perceptual quantizer hlsl.
-  blob_t convert_yuv444_packed_y410_ps_tone_mapped_hlsl;  ///< Convert HDR scRGB to 10-bit packed SDR Y410.
-  blob_t convert_yuv444_planar_vs_hlsl;  ///< Convert YUV444 planar vs hlsl.
-  blob_t cursor_ps_hlsl;  ///< Cursor ps hlsl.
-  blob_t cursor_ps_normalize_white_hlsl;  ///< Cursor ps normalize white hlsl.
-  blob_t cursor_vs_hlsl;  ///< Cursor vs hlsl.
+  /** @brief Select the HLSL entry point and optional tone mapping define. */
+  enum class shader_mode_e {
+    vertex,
+    pixel,
+    tone_mapped
+  };
+
+#define SHADER(name, file, mode) blob_t name##_hlsl;
+#include "shaders.inc"
+#undef SHADER
+
+#ifdef SUNSHINE_SHADER_CACHE
+  #include "sunshine_shaders.h"
+#endif
+
+  /** @brief Check the complete source tree, including shared includes, before using embedded bytecode. */
+  bool shader_cache_matches(const std::filesystem::path &root) {
+#ifdef SUNSHINE_SHADER_CACHE
+    for (const auto &[path, expected] : shader_sources) {
+      std::ifstream file(root / path, std::ios::binary);
+      if (!file || crypto::hash(std::string(std::istreambuf_iterator<char>(file), {})) != expected) {
+        return false;
+      }
+    }
+    return true;
+#else
+    return false;
+#endif
+  }
 
   fp16_transfer_e select_fp16_transfer(DXGI_FORMAT format, bool display_hdr, bool stream_hdr, bool gamma_encoded_sdr) {
     using enum fp16_transfer_e;
@@ -244,6 +245,9 @@ namespace platf::dxgi {
 
     // Unique identifier for this image
     uint32_t id = 0;  ///< Unique identifier used to cache encoder resources for this image.
+    uint64_t desktop_version = 0;  ///< Clean desktop behind the last composited cursor on this texture.
+    uint64_t image_version = 0;  ///< Nonzero only on versioned Desktop Duplication images.
+    D3D11_BOX cursor_damage {};  ///< Region changed by the previous cursor draw on this texture.
 
     // DXGI format of this image texture
     DXGI_FORMAT format;  ///< DXGI format of the captured texture.
@@ -485,61 +489,30 @@ namespace platf::dxgi {
     return cursor_img;
   }
 
-  /**
-   * @brief Compile an HLSL shader from source text.
-   *
-   * @param file Path to the shader source file.
-   * @param entrypoint Function entry point to resolve from the library.
-   * @param shader_model Shader model.
-   * @param macros Optional preprocessor definitions for the shader variant.
-   * @return Compiled shader blob, or an empty blob when compilation fails.
-   */
-  blob_t compile_shader(LPCSTR file, LPCSTR entrypoint, LPCSTR shader_model, const D3D_SHADER_MACRO *macros = nullptr) {
-    blob_t::pointer msg_p = nullptr;
-    blob_t::pointer compiled_p;
+  /** @brief Load matching bytecode or compile the installed shader when the source was customized. */
+  blob_t load_shader(const std::filesystem::path &file, shader_mode_e mode, std::span<const unsigned char> cached) {
+    blob_t compiled;
+    if (!cached.empty() && SUCCEEDED(D3DCreateBlob(cached.size(), &compiled))) {
+      std::memcpy(compiled->GetBufferPointer(), cached.data(), cached.size());
+      return compiled;
+    }
 
     DWORD flags = D3DCOMPILE_ENABLE_STRICTNESS;
-
 #ifndef NDEBUG
     flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif
-
-    auto wFile = utf_utils::from_utf8(file);
-    auto status = D3DCompileFromFile(wFile.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE, entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
-
-    if (msg_p) {
-      BOOST_LOG(warning) << std::string_view {(const char *) msg_p->GetBufferPointer(), msg_p->GetBufferSize() - 1};
-      msg_p->Release();
+    const D3D_SHADER_MACRO defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
+    const bool vertex = mode == shader_mode_e::vertex;
+    blob_t messages;
+    const auto status = D3DCompileFromFile(file.c_str(), mode == shader_mode_e::tone_mapped ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, vertex ? "main_vs" : "main_ps", vertex ? "vs_5_0" : "ps_5_0", flags, 0, &compiled, &messages);
+    if (messages) {
+      BOOST_LOG(warning) << std::string_view {static_cast<const char *>(messages->GetBufferPointer()), messages->GetBufferSize() - 1};
     }
-
-    if (status) {
-      BOOST_LOG(error) << "Couldn't compile ["sv << file << "] [0x"sv << util::hex(status).to_string_view() << ']';
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "Couldn't compile ["sv << file.string() << "] [0x"sv << util::hex(status).to_string_view() << ']';
       return nullptr;
     }
-
-    return blob_t {compiled_p};
-  }
-
-  /**
-   * @brief Compile an HLSL pixel shader from source text.
-   *
-   * @param file Path to the shader source file.
-   * @param tone_map Whether to compile the HDR-to-SDR variant of a linear input shader.
-   * @return Compiled pixel shader object, or an empty handle when compilation fails.
-   */
-  blob_t compile_pixel_shader(LPCSTR file, bool tone_map = false) {
-    const D3D_SHADER_MACRO tone_map_defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
-    return compile_shader(file, "main_ps", "ps_5_0", tone_map ? tone_map_defines : nullptr);
-  }
-
-  /**
-   * @brief Compile an HLSL vertex shader from source text.
-   *
-   * @param file Optional stdio file handle connected to the child process.
-   * @return Compiled vertex shader object, or an empty handle when compilation fails.
-   */
-  blob_t compile_vertex_shader(LPCSTR file) {
-    return compile_shader(file, "main_vs", "vs_5_0");
+    return compiled;
   }
 
   /**
@@ -716,23 +689,8 @@ namespace platf::dxgi {
 
       switch (format) {
         case DXGI_FORMAT_NV12:
-          // Semi-planar 8-bit YUV 4:2:0
-          create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
-          create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
-          create_fp16_shader_helper(convert_yuv420_planar_y, linear, convert_Y_or_YUV_fp16_ps);
-          if (downscaling) {
-            create_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs_hlsl, convert_UV_vs);
-            create_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_hlsl, convert_UV_ps);
-            create_fp16_shader_helper(convert_yuv420_packed_uv_type0s, linear, convert_UV_fp16_ps);
-          } else {
-            create_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs_hlsl, convert_UV_vs);
-            create_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_hlsl, convert_UV_ps);
-            create_fp16_shader_helper(convert_yuv420_packed_uv_type0, linear, convert_UV_fp16_ps);
-          }
-          break;
-
         case DXGI_FORMAT_P010:
-          // Semi-planar 16-bit YUV 4:2:0, 10 most significant bits store the value
+          // Both are semi-planar 4:2:0. select_fp16_transfer excludes PQ for 8-bit outputs.
           create_vertex_shader_helper(convert_yuv420_planar_y_vs_hlsl, convert_Y_or_YUV_vs);
           create_pixel_shader_helper(convert_yuv420_planar_y_ps_hlsl, convert_Y_or_YUV_ps);
           create_fp16_shader_helper(convert_yuv420_planar_y, perceptual_quantizer, convert_Y_or_YUV_fp16_ps);
@@ -1363,6 +1321,7 @@ namespace platf::dxgi {
       }
 
       base.apply_colorspace(encoder_colorspace);
+      last_converted = 0;
       return base.init_output(nvenc_d3d->get_input_texture(), client_config.width, client_config.height, encoder_colorspace) == 0;
     }
 
@@ -1373,10 +1332,19 @@ namespace platf::dxgi {
      * @return Conversion status.
      */
     int convert(platf::img_t &img_base) override {
-      return base.convert(img_base);
+      // A hidden cursor can generate DXGI events that forward the identical image.
+      // The persistent NVENC input already contains its conversion. Still encode every frame.
+      const auto version = static_cast<img_d3d_t &>(img_base).image_version;
+      if (version && version == last_converted) {
+        return 0;
+      }
+      const int status = base.convert(img_base);
+      last_converted = status == 0 ? version : 0;
+      return status;
     }
 
   private:
+    uint64_t last_converted = 0;  ///< Version currently in this encoder's input texture.
     d3d_base_encode_device base;
     std::unique_ptr<nvenc::nvenc_d3d11_interface> nvenc_d3d;
     platf::pix_fmt_e buffer_format = platf::pix_fmt_e::unknown;
@@ -1435,11 +1403,36 @@ namespace platf::dxgi {
     return true;
   }
 
+  D3D11_BOX cursor_bounds(const D3D11_VIEWPORT &alpha, const D3D11_VIEWPORT &xor_view, UINT width, UINT height) {
+    D3D11_BOX box {width, height, 0, 0, 0, 1};
+    for (const auto &v : {alpha, xor_view}) {
+      if (v.Width > 0 && v.Height > 0) {
+        box.left = std::min(box.left, static_cast<UINT>(std::max(0.f, v.TopLeftX)));
+        box.top = std::min(box.top, static_cast<UINT>(std::max(0.f, v.TopLeftY)));
+        box.right = std::max(box.right, static_cast<UINT>(std::clamp(v.TopLeftX + v.Width, 0.f, float(width))));
+        box.bottom = std::max(box.bottom, static_cast<UINT>(std::clamp(v.TopLeftY + v.Height, 0.f, float(height))));
+      }
+    }
+    return box;
+  }
+
+  void restore_cursor_background(ID3D11DeviceContext *context, ID3D11Texture2D *target, ID3D11Texture2D *clean, bool same_desktop, const D3D11_BOX &damage) {
+    if (!same_desktop) {
+      context->CopyResource(target, clean);
+    } else if (damage.left < damage.right && damage.top < damage.bottom) {
+      context->CopySubresourceRegion(target, 0, damage.left, damage.top, 0, clean, 0, &damage);
+    }
+  }
+
   capture_e display_ddup_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
     DXGI_OUTDUPL_FRAME_INFO frame_info;
 
     resource_t::pointer res_p {};
+    // Also retire scratch storage on timeouts: a static desktop may not produce another frame.
+    if (old_surface_delayed_destruction && std::chrono::steady_clock::now() - old_surface_timestamp >= 1s) {
+      old_surface_delayed_destruction.reset();
+    }
     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
     resource_t res {res_p};
 
@@ -1636,10 +1629,15 @@ namespace platf::dxgi {
 
       // Clear the blank flag now that we're ready to capture into the image
       d3d_img->blank = false;
+      d3d_img->image_version = ++image_version;
 
       return {std::move(d3d_img), std::move(lock_helper)};
     };
 
+    // Only textures composited against the same clean desktop can use a partial restore.
+    if (src || last_frame_action == lfa::replace_img_with_surface) {
+      ++desktop_version;
+    }
     switch (last_frame_action) {
       case lfa::nothing:
         {
@@ -1798,7 +1796,9 @@ namespace platf::dxgi {
             return capture_e::capture_error;
           }
 
-          device_ctx->CopyResource(d3d_img->capture_texture.get(), p_surface->get());
+          restore_cursor_background(device_ctx.get(), d3d_img->capture_texture.get(), p_surface->get(), d3d_img->desktop_version == desktop_version, d3d_img->cursor_damage);
+          d3d_img->desktop_version = desktop_version;
+          d3d_img->cursor_damage = cursor_bounds(cursor_alpha.cursor_view, cursor_xor.cursor_view, width_before_rotation, height_before_rotation);
           blend_cursor(*d3d_img);
           break;
         }
@@ -1830,11 +1830,6 @@ namespace platf::dxgi {
 
           break;
         }
-    }
-
-    // Perform delayed destruction of the unused surface if the time is due.
-    if (old_surface_delayed_destruction && old_surface_timestamp + 10s < std::chrono::steady_clock::now()) {
-      old_surface_delayed_destruction.reset();
     }
 
     if (img_out) {
@@ -2233,60 +2228,22 @@ namespace platf::dxgi {
    * @brief Initialize global D3D11 desktop duplication support.
    */
   int init() {
-    BOOST_LOG(info) << "Compiling shaders..."sv;
-
-#ifndef DOXYGEN
-  #define compile_vertex_shader_helper(x) \
-    if (!(x##_hlsl = compile_vertex_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) \
-      return -1;
+    const std::filesystem::path root {utf_utils::from_utf8(SUNSHINE_SHADERS_DIR)};
+#ifdef SUNSHINE_SHADER_CACHE
+    const bool use_cache = shader_cache_matches(root);
+    BOOST_LOG(info) << (use_cache ? "Loading precompiled shaders" : "Compiling modified shaders");
+  #define BYTECODE(name) (use_cache ? std::span<const unsigned char> {name##_bytes} : std::span<const unsigned char> {})
+#else
+  #define BYTECODE(name) \
+    {}
 #endif
-#ifndef DOXYGEN
-  #define compile_pixel_shader_helper(x) \
-    if (!(x##_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x ".hlsl"))) \
-      return -1;
-  #define compile_tone_mapped_shader_helper(x) \
-    if (!(x##_ps_tone_mapped_hlsl = compile_pixel_shader(SUNSHINE_SHADERS_DIR "/" #x "_ps_linear.hlsl", true))) \
-      return -1;
-#endif
-
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps);
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_linear);
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0_ps_perceptual_quantizer);
-    compile_tone_mapped_shader_helper(convert_yuv420_packed_uv_type0);
-    compile_vertex_shader_helper(convert_yuv420_packed_uv_type0_vs);
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps);
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_linear);
-    compile_pixel_shader_helper(convert_yuv420_packed_uv_type0s_ps_perceptual_quantizer);
-    compile_tone_mapped_shader_helper(convert_yuv420_packed_uv_type0s);
-    compile_vertex_shader_helper(convert_yuv420_packed_uv_type0s_vs);
-    compile_pixel_shader_helper(convert_yuv420_planar_y_ps);
-    compile_pixel_shader_helper(convert_yuv420_planar_y_ps_linear);
-    compile_pixel_shader_helper(convert_yuv420_planar_y_ps_perceptual_quantizer);
-    compile_tone_mapped_shader_helper(convert_yuv420_planar_y);
-    compile_vertex_shader_helper(convert_yuv420_planar_y_vs);
-    compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps);
-    compile_pixel_shader_helper(convert_yuv444_packed_ayuv_ps_linear);
-    compile_tone_mapped_shader_helper(convert_yuv444_packed_ayuv);
-    compile_vertex_shader_helper(convert_yuv444_packed_vs);
-    compile_pixel_shader_helper(convert_yuv444_planar_ps);
-    compile_pixel_shader_helper(convert_yuv444_planar_ps_linear);
-    compile_pixel_shader_helper(convert_yuv444_planar_ps_perceptual_quantizer);
-    compile_tone_mapped_shader_helper(convert_yuv444_planar);
-    compile_pixel_shader_helper(convert_yuv444_packed_y410_ps);
-    compile_pixel_shader_helper(convert_yuv444_packed_y410_ps_linear);
-    compile_pixel_shader_helper(convert_yuv444_packed_y410_ps_perceptual_quantizer);
-    compile_tone_mapped_shader_helper(convert_yuv444_packed_y410);
-    compile_vertex_shader_helper(convert_yuv444_planar_vs);
-    compile_pixel_shader_helper(cursor_ps);
-    compile_pixel_shader_helper(cursor_ps_normalize_white);
-    compile_vertex_shader_helper(cursor_vs);
-
-    BOOST_LOG(info) << "Compiled shaders"sv;
-
-#undef compile_vertex_shader_helper
-#undef compile_pixel_shader_helper
-#undef compile_tone_mapped_shader_helper
-
+#define SHADER(name, file, mode) \
+  if (!(name##_hlsl = load_shader(root / #file ".hlsl", shader_mode_e::mode, BYTECODE(name)))) { \
+    return -1; \
+  }
+#include "shaders.inc"
+#undef SHADER
+#undef BYTECODE
     return 0;
   }
 }  // namespace platf::dxgi

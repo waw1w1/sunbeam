@@ -71,6 +71,22 @@ TEST(BatchedSendInfoTest, ConstLookupPreservesBuffersAndFindsEveryBoundary) {
   EXPECT_EQ(buffers[1].size, first.size());
 }
 
+#ifdef _WIN32
+/** @brief Bad batches fall back before accessing missing buffers or writing past the stack descriptor limit. */
+TEST(BatchedSendInfoTest, RejectsInvalidWindowsScatterLists) {
+  auto address = boost::asio::ip::make_address("127.0.0.1");
+  std::vector<platf::buffer_descriptor_t> buffers;
+  platf::batched_send_info_t batch {"x", 1, buffers, 100, 0, 65, 0, address, 1, address};
+  EXPECT_FALSE(platf::send_batch(batch));
+  batch.block_count = 1;
+  EXPECT_FALSE(platf::send_batch(batch));
+  batch.headers = nullptr;
+  EXPECT_FALSE(platf::send_batch(batch));
+  buffers.resize(129);
+  EXPECT_FALSE(platf::send_batch(batch));
+}
+#endif
+
 #if defined(_WIN32) || defined(__linux__) || defined(__FreeBSD__)
 /**
  * @brief Exercise source-address control messages on bound UDP sockets with optional headers.

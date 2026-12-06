@@ -208,6 +208,22 @@ namespace {
   };
 
   /** @brief A slow display change leaves HTTPS available and responds after it is superseded. */
+  /** @brief The shared launch/resume handler must retain each route's legacy error fields. */
+  TEST_F(DeferredScreenRequestTest, PreservesStartRouteValidationAndCancellation) {
+    const auto missing = request("/launch");
+    EXPECT_NE(missing.find("status_code=\"400\""), std::string::npos);
+    EXPECT_NE(missing.find("<resume>0</resume>"), std::string::npos);
+    const auto idle = request("/resume");
+    EXPECT_NE(idle.find("status_code=\"503\""), std::string::npos);
+    EXPECT_NE(idle.find("<resume>0</resume>"), std::string::npos);
+    const auto launching = request("/launch?cancel=1");
+    EXPECT_NE(launching.find("status_code=\"409\""), std::string::npos);
+    EXPECT_NE(launching.find("<gamesession>0</gamesession>"), std::string::npos);
+    const auto resuming = request("/resume?cancel=1");
+    EXPECT_NE(resuming.find("status_code=\"409\""), std::string::npos);
+    EXPECT_NE(resuming.find("<resume>0</resume>"), std::string::npos);
+  }
+
   TEST_F(DeferredScreenRequestTest, SlowDisplayChangeLeavesOtherConnectionsResponsive) {
     auto started = applying.get_future();
     auto enable = std::async(std::launch::async, [this] {

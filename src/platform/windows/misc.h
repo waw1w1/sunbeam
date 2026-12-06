@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <ratio>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -17,6 +19,14 @@
 #include <winnt.h>
 
 namespace platf {
+  /**
+   * @brief Watch a configuration directory until shutdown, with bounded polling on unsupported volumes.
+   * @param directory Directory containing the live policy.
+   * @param stop Cancels the wait without waiting for another filesystem event.
+   * @param refresh Read and validate the current policy, including on initial registration.
+   */
+  void watch_config(const std::filesystem::path &directory, std::stop_token stop, const std::function<void()> &refresh);
+
   /**
    * @brief Write status details to the log.
    *

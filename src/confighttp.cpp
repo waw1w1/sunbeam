@@ -1804,12 +1804,21 @@ namespace confighttp {
 
     print_req(request);
 
-    std::string content = file_handler::read_file(config::sunshine.log_file.c_str());
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "text/plain");
+    headers.emplace("Cache-Control", "no-store");
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
-    response->write(SimpleWeb::StatusCode::success_ok, content, headers);
+    const auto cursor = request->header.find("X-Log-Cursor");
+    const auto *path = config::sunshine.log_file.c_str();
+    if (cursor == request->header.end()) {
+      response->write(SimpleWeb::StatusCode::success_ok, file_handler::read_file(path), headers);
+      return;
+    }
+    const auto chunk = file_handler::read_log(path, cursor->second);
+    headers.emplace("X-Log-Cursor", chunk.cursor);
+    headers.emplace("X-Log-Append", chunk.append ? "1" : "0");
+    response->write(SimpleWeb::StatusCode::success_ok, chunk.text, headers);
   }
 
   void getStreamDiagnostics(const resp_https_t &response, const req_https_t &request) {

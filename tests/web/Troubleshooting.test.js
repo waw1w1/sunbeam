@@ -78,6 +78,60 @@ afterEach(() => {
 })
 
 describe('virtual input troubleshooting', () => {
+  it('appends only new log records, preserves multiline text and safely resets after rotation', async () => {
+    const wrapper = await mountTroubleshooting('linux', 'none')
+    const record = (text, cursor, append) => ({
+      ok: true,
+      headers: new Headers({ 'X-Log-Cursor': cursor, 'X-Log-Append': append ? '1' : '0' }),
+      text: async () => text,
+    })
+    const first = '[2026-01-01 00:00:00.000]: Warning: <b>one</b>'
+    const next = '[2026-01-01 00:00:01.000]: Error: two'
+    const response = vi.fn()
+      .mockResolvedValueOnce(record(first + '\r\nhalf', 'A', false))
+      .mockResolvedValueOnce(record('half completed\r\n' + next + '\r\n', 'B', true))
+      .mockResolvedValueOnce(record('', 'B', true))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(record('plain\n', 'C', false))
+    vi.stubGlobal('fetch', response)
+    try {
+      await wrapper.vm.refreshLogs()
+      await wrapper.vm.refreshLogs()
+      expect(response.mock.calls[1][1].headers['X-Log-Cursor']).toBe('A')
+      expect(wrapper.vm.logs).toBe(first + '\nhalf completed\n' + next + '\n')
+      expect(wrapper.find('pre b').exists()).toBe(false)
+      expect(wrapper.get('pre .log-line-warning').text()).toBe(first + '\nhalf completed')
+      expect(wrapper.vm.errorWarningEntries).toEqual([0, 1])
+      await wrapper.setData({ logFilter: 'ERROR' })
+      expect(wrapper.vm.actualLogs).toBe(next)
+      await wrapper.setData({ logFilter: '' })
+      const lines = wrapper.vm.logLines
+      await wrapper.vm.refreshLogs()
+      await wrapper.vm.refreshLogs()
+      expect(wrapper.vm.logLines).toBe(lines)
+      await wrapper.vm.refreshLogs()
+      expect(wrapper.vm.actualLogs).toBe('plain\n')
+      expect(wrapper.vm.errorWarningEntries).toEqual([])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('pauses log polling in hidden tabs and aborts pending work on unmount', async () => {
+    const wrapper = await mountTroubleshooting('linux', 'none')
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const get = vi.fn(() => new Promise(() => {}))
+    vi.stubGlobal('fetch', get)
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(get).not.toHaveBeenCalled()
+    hidden.mockReturnValue(false)
+    wrapper.vm.watchLogs()
+    wrapper.vm.refreshLogs()
+    expect(get).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    expect(get.mock.calls[0][1].signal.aborted).toBe(true)
+  })
+
   it.each([
     ['valid', false],
     ['malformed', true],

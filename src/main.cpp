@@ -42,6 +42,9 @@
 #include "main.h"
 #include "nvhttp.h"
 #include "platform/permissions.h"
+#ifdef _WIN32
+  #include "platform/windows/misc.h"
+#endif
 #include "process.h"
 #include "super_screen.h"
 #include "system_tray.h"
@@ -502,7 +505,7 @@ int main(int argc, char *argv[]) {
 
   std::jthread module_loader {[](std::stop_token stop) {
     const auto path = platf::appdata() / "stream.live";
-    while (!stop.stop_requested()) {
+    auto refresh = [&] {
       try {
         if (stream::live::registry.refresh(path)) {
           const auto active = stream::live::registry.current();
@@ -511,8 +514,15 @@ int main(int argc, char *argv[]) {
       } catch (const std::exception &e) {
         BOOST_LOG(warning) << "Live modules rejected: " << e.what() << "; retained " << stream::live::registry.current()->version;
       }
+    };
+#ifdef _WIN32
+    platf::watch_config(path.parent_path(), stop, refresh);
+#else
+    while (!stop.stop_requested()) {
+      refresh();
       std::this_thread::sleep_for(250ms);
     }
+#endif
   }};
   std::jthread httpThread {nvhttp::start};
   std::jthread configThread {confighttp::start};

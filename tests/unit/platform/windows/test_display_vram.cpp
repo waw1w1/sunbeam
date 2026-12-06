@@ -12,6 +12,7 @@
   #include <array>
   #include <bit>
   #include <cstdint>
+  #include <cstring>
   #include <tuple>
 
   // local includes
@@ -38,6 +39,51 @@ namespace platf::dxgi {
 }  // namespace platf::dxgi
 
 namespace {
+  /** @brief Restore both clipped cursor passes on SDR and FP16 textures using real D3D11 copy operations. */
+  TEST(WindowsCursorTest, PartialRestoreMatchesFullCopyForUnchangedDesktop) {
+    namespace dxgi = platf::dxgi;
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+    const auto box = dxgi::cursor_bounds({-1, 1, 4, 2}, {1, 2, 3, 5}, 8, 4);
+    EXPECT_EQ(box.left, 0u);
+    EXPECT_EQ(box.right, 4u);
+    EXPECT_EQ(box.top, 1u);
+    EXPECT_EQ(box.bottom, 4u);
+    for (auto format : {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+      const UINT stride = format == DXGI_FORMAT_B8G8R8A8_UNORM ? 4 : 8;
+      const UINT pitch = 8 * stride;
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = 8;
+      desc.Height = 4;
+      desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+      desc.Format = format;
+      std::array<uint8_t, 256> pixels {};
+      for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<uint8_t>(i);
+      }
+      D3D11_SUBRESOURCE_DATA data {pixels.data(), pitch, 0};
+      dxgi::texture2d_t clean, target, staging;
+      ASSERT_EQ(device->CreateTexture2D(&desc, &data, &clean), S_OK);
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &target), S_OK);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &staging), S_OK);
+      dxgi::restore_cursor_background(context.get(), target.get(), clean.get(), false, {});
+      std::array<uint8_t, 256> overwritten {};
+      context->UpdateSubresource(target.get(), 0, &box, overwritten.data(), pitch, 0);
+      dxgi::restore_cursor_background(context.get(), target.get(), clean.get(), true, box);
+      dxgi::restore_cursor_background(context.get(), target.get(), clean.get(), true, dxgi::cursor_bounds({}, {}, 8, 4));
+      context->CopyResource(staging.get(), target.get());
+      D3D11_MAPPED_SUBRESOURCE read {};
+      ASSERT_EQ(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &read), S_OK);
+      for (UINT y = 0; y < 4; ++y) {
+        EXPECT_EQ(std::memcmp(static_cast<const uint8_t *>(read.pData) + y * read.RowPitch, pixels.data() + y * pitch, pitch), 0);
+      }
+      context->Unmap(staging.get(), 0);
+    }
+  }
+
   /**
    * @brief Simulate two CCD sources with independent target white levels and configurable query failures.
    */

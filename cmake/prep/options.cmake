@@ -26,6 +26,7 @@ if(WIN32)
             "Require static Qt libraries and their static third-party dependencies." ON)
 endif()
 
+option(SUNSHINE_COMPACT_FFMPEG "Limit the bundled Windows x64 codec registry to Sunshine's encoders" ON)
 option(SUNSHINE_SYSTEM_VULKAN_HEADERS "Use system installation of vulkan-headers rather than the submodule." OFF)
 option(SUNSHINE_SYSTEM_WAYLAND_PROTOCOLS "Use system installation of wayland-protocols rather than the submodule." OFF)
 

@@ -338,6 +338,7 @@ protected:
     };
 
     server->resource["^/virtual-input-status-test$"]["GET"] = confighttp::getVirtualInputStatus;
+    server->resource["^/api/logs$"]["GET"] = confighttp::getLogs;
     server->resource["^/api/stream-diagnostics(/export)?$"]["GET"] = confighttp::getStreamDiagnostics;
     server->resource["^/virtual-input-license-test$"]["GET"] = confighttp::getVirtualInputLicense;
     server->resource["^/virtual-input-license-test$"]["POST"] = confighttp::updateVirtualInputLicense;
@@ -885,6 +886,32 @@ TEST_F(ConfigHttpTest, PortalTokenResetRemovesMigratedLegacyToken) {
   EXPECT_FALSE(std::filesystem::exists(active_token));
 }
 #endif
+
+/** @brief Full and incremental HTTPS log reads share authentication and survive rotation. */
+TEST_F(ConfigHttpTest, ReadsOnlyVerifiedNewLogBytes) {
+  const auto original = config::sunshine.log_file;
+  auto restore = util::fail_guard([&] {
+    config::sunshine.log_file = original;
+  });
+  config::sunshine.log_file = (test_web_dir / "delta.log").string();
+  std::ofstream(config::sunshine.log_file, std::ios::binary) << "first\n";
+  SimpleWeb::CaseInsensitiveMultimap headers {{"X-Log-Cursor", "0"}};
+  EXPECT_EQ(client->request("GET", "/api/logs", "", headers)->status_code, "401 Unauthorized");
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  const auto full = client->request("GET", "/api/logs", "", headers);
+  EXPECT_EQ(full->content.string(), "first\n");
+  ASSERT_NE(full->header.find("X-Log-Cursor"), full->header.end());
+  headers.find("X-Log-Cursor")->second = full->header.find("X-Log-Cursor")->second;
+  std::ofstream(config::sunshine.log_file, std::ios::binary | std::ios::app) << "next\n";
+  const auto delta = client->request("GET", "/api/logs", "", headers);
+  EXPECT_EQ(delta->content.string(), "next\n");
+  ASSERT_NE(delta->header.find("X-Log-Append"), delta->header.end());
+  EXPECT_EQ(delta->header.find("X-Log-Append")->second, "1");
+  std::ofstream(config::sunshine.log_file, std::ios::binary) << "new generation\n";
+  EXPECT_EQ(client->request("GET", "/api/logs", "", headers)->content.string(), "new generation\n");
+  headers.erase("X-Log-Cursor");
+  EXPECT_EQ(client->request("GET", "/api/logs", "", headers)->content.string(), "new generation\n");
+}
 
 // Test: confighttp::authenticate() rejects requests without auth header
 TEST_F(ConfigHttpTest, AuthenticateRejectsNoAuth) {

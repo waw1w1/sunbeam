@@ -6,11 +6,27 @@
 
 // standard includes
 #include <string>
+#include <string_view>
 
 /**
  * @brief Responsible for file handling functions.
  */
 namespace file_handler {
+  /** @brief Snapshot of a log or the suffix after a validated byte cursor. */
+  struct log_chunk_t {
+    std::string text;  ///< Raw bytes, including any incomplete final record.
+    std::string cursor;  ///< Resume at the first byte after the last complete line.
+    bool append = false;  ///< Replace only the previous incomplete line when true.
+  };
+
+  /**
+   * @brief Read an append-only log, restarting after rotation or truncation.
+   * @param path Current log filename.
+   * @param cursor Opaque offset and boundary fingerprint from the previous response.
+   * @return Log snapshot or delta. A missing log clears the previous snapshot.
+   */
+  log_chunk_t read_log(const char *path, std::string_view cursor);
+
   /**
    * @brief Get the parent directory of a file or directory.
    * @param path The path of the file or directory.

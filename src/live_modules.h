@@ -251,17 +251,17 @@ namespace stream::live {
       if (!input) {
         return false;
       }
-      std::string source(16385, '\0');
+      std::array<char, 16385> source;
       input.read(source.data(), source.size());
       if (input.bad()) {
         return false;
       }
-      source.resize(input.gcount());
-      if (initialized && source == seen) {
+      const std::string_view contents {source.data(), static_cast<size_t>(input.gcount())};
+      if (initialized && contents == seen) {
         return false;
       }
       initialized = true;
-      seen = std::move(source);
+      seen = contents;
       if (seen.size() > 16384) {
         throw std::invalid_argument("bundle too large");
       }

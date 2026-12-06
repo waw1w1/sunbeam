@@ -52,6 +52,19 @@
         </Directory>
     </StandardDirectory>
     @SUNSHINE_WIX_DRIVER_ACTIONS@
+    @SUNSHINE_WIX_VHF@
+    <?ifdef IncludeVhf?>
+    <DirectoryRef Id="INSTALL_ROOT">
+      <Directory Id="RecoveryConfig" Name="config">
+        <Component Id="RecoveryDefault" Guid="31F29C18-4795-447D-8058-E006853785C0" Permanent="yes" NeverOverwrite="yes">
+          <File Id="RecoveryRule" Name="stream.live" Source="@CMAKE_SOURCE_DIR@/tools/recovery.live" KeyPath="yes" />
+        </Component>
+      </Directory>
+      <Component Id="VhfNotice" Guid="5146397D-5852-41DA-8EDC-E17F4E339DDE">
+        <File Id="VhfLicense" Source="@CMAKE_BINARY_DIR@/ThirdParty-VHF.txt" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <?endif?>
 
     <!-- Install: Run sunshine-setup.ps1 with -Action install, add -Silent if UILevel <= 3 (silent/basic UI) -->
     <CustomAction Id="CA_SunshineInstall" Directory="INSTALL_ROOT" ExeCommand="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;[INSTALL_ROOT]scripts\sunshine-setup.ps1&quot; -Action install" Execute="deferred" Return="ignore" Impersonate="no" />
@@ -79,6 +92,10 @@
        <ComponentRef Id="DocumentationShortcut" />
        <ComponentRef Id="WebsiteShortcut" />
        <ComponentRef Id="SupportShortcut" />
+       <?ifdef IncludeVhf?>
+       <ComponentRef Id="RecoveryDefault" />
+       <ComponentRef Id="VhfNotice" />
+       <?endif?>
     </Feature>
   </Fragment>
 </Wix>

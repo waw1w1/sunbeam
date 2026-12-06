@@ -510,7 +510,10 @@
                 </button>
               </div>
             </div>
-            <pre class="mb-0" v-html="highlightedLogs"></pre>
+            <pre class="mb-0"><template v-for="(entry, i) in parsedLogEntries" :key="i">{{ i ? '\n' : '' }}<span
+              :data-entry-index="i" :data-log-level="entry.cssClass"
+              :class="[entry.cssClass, { 'log-entry-selected': i === currentLogIndex }]"
+            >{{ entry.raw }}</span></template></pre>
           </div>
         </div>
       </div>
@@ -520,6 +523,7 @@
 </template>
 
 <script>
+    import { markRaw } from 'vue'
     import Navbar from './Navbar.vue'
     import StreamDiagnostics from './StreamDiagnostics.vue'
     import { apiFetch } from './fetch_utils'
@@ -549,6 +553,28 @@
     } from '@lucide/vue'
 
     const permissionOrder = ['screen_recording', 'input', 'notifications', 'microphone', 'system_audio', 'local_network'];
+
+    /** @brief Reparse only the last (possibly multiline) entry and newly appended bytes. */
+    function parseLogs(text, previous = []) {
+      const entries = previous.slice(0, -1);
+      const offset = previous.at(-1)?.start ?? 0;
+      const timestamps = /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\]:/g;
+      timestamps.lastIndex = offset;
+      let start = timestamps.exec(text)?.index ?? 0;
+      do {
+        const next = timestamps.exec(text)?.index ?? text.length;
+        const raw = text.slice(start, next).trimEnd();
+        if (raw) {
+          const level = /\]:\s*Fatal:/i.test(raw) ? 'fatal'
+            : /\]:\s*(Error|Critical):/i.test(raw) ? 'error'
+            : /\]:\s*Warning:/i.test(raw) ? 'warning'
+            : /\]:\s*Debug:/i.test(raw) ? 'debug' : 'info';
+          entries.push({ start, raw, cssClass: 'log-line-' + level });
+        }
+        start = next;
+      } while (start < text.length);
+      return markRaw(entries);
+    }
 
     export default {
       components: {
@@ -638,7 +664,9 @@
             supported_versions: '',
           },
           currentLogIndex: -1,
-          logLines: [],
+          logLines: parseLogs('Loading...'),
+          logCursor: '',
+          logRequest: null,
         };
       },
       computed: {
@@ -694,98 +722,13 @@
             .join("\n");
         },
 
-        /**
-         * Parse the (possibly multi-line) log output into timestamp-prefixed entries.
-         * Each entry starts with: [YYYY-MM-DD HH:MM:SS.mmm]:
-         */
         parsedLogEntries() {
-          const text = this.actualLogs || '';
-
-          // Match on timestamp tokens, but keep everything between them as the entry body.
-          // Using a global exec loop lets us split without losing delimiters and works
-          // even when entries span multiple lines.
-          const tsRegex = /\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\]:/g;
-
-          const entries = [];
-          const matches = Array.from(text.matchAll(tsRegex));
-
-          // If no timestamps are found, treat everything as a single entry.
-          if (matches.length === 0) {
-            const raw = text.trimEnd();
-            if (!raw) return [];
-            return [
-              {
-                index: 0,
-                raw,
-                level: 'Info',
-                cssClass: 'log-line-info',
-              },
-            ];
-          }
-
-          for (let i = 0; i < matches.length; i++) {
-            const start = matches[i].index;
-            const end = i + 1 < matches.length ? matches[i + 1].index : text.length;
-            const raw = text.slice(start, end).trimEnd();
-            if (!raw) continue;
-
-            // Determine level based on the *first* level token in the entry.
-            // Sunshine logs are typically: "[ts]: Level: message".
-            // Some messages may contain additional embedded timestamps, but we treat
-            // those as part of the entry content.
-            let level = 'Info';
-            let cssClass = 'log-line-info';
-
-            if (/\]:\s*Fatal:/i.test(raw)) {
-              level = 'Fatal';
-              cssClass = 'log-line-fatal';
-            } else if (/\]:\s*(Error|Critical):/i.test(raw)) {
-              level = 'Error';
-              cssClass = 'log-line-error';
-            } else if (/\]:\s*Warning:/i.test(raw)) {
-              level = 'Warning';
-              cssClass = 'log-line-warning';
-            } else if (/\]:\s*Debug:/i.test(raw)) {
-              level = 'Debug';
-              cssClass = 'log-line-debug';
-            }
-
-            entries.push({
-              index: entries.length,
-              raw,
-              level,
-              cssClass,
-            });
-          }
-
-          return entries;
-        },
-
-        highlightedLogs() {
-          const escapeHtml = (s) =>
-            s
-              .replaceAll('&', '&amp;')
-              .replaceAll('<', '&lt;')
-              .replaceAll('>', '&gt;')
-              .replaceAll('"', '&quot;')
-              .replaceAll("'", '&#39;');
-
-          return this.parsedLogEntries
-            .map((entry) => {
-              const safe = escapeHtml(entry.raw);
-              const isSelected = entry.index === this.currentLogIndex;
-              const selectedClass = isSelected ? ' log-entry-selected' : '';
-              return `<span data-entry-index="${entry.index}" data-log-level="${entry.cssClass}" class="${entry.cssClass}${selectedClass}">${safe}</span>`;
-            })
-            // Separate entries visually with a newline.
-            .join("\n");
+          return this.logFilter ? parseLogs(this.actualLogs) : this.logLines;
         },
 
         errorWarningEntries() {
-          // Only navigate between warnings/errors/fatal/critical
-          return this.parsedLogEntries
-            .filter((e) => e.level === 'Warning' || e.level === 'Error' || e.level === 'Fatal')
-            .map((e) => e.index);
+          return this.parsedLogEntries.flatMap((e, i) =>
+            /-(warning|error|fatal)$/.test(e.cssClass) ? [i] : []);
         },
 
         hasNextLog() {
@@ -823,15 +766,14 @@
             }
           });
 
-        this.logInterval = setInterval(() => {
-          this.refreshLogs();
-          if (this.platform) this.refreshPermissions();
-        }, 5000);
-        this.refreshLogs();
+        document.addEventListener('visibilitychange', this.watchLogs);
+        this.watchLogs();
         this.refreshClients();
       },
       beforeUnmount() {
+        document.removeEventListener('visibilitychange', this.watchLogs);
         clearInterval(this.logInterval);
+        this.logRequest?.abort();
         if (this._logsCopyTimeout) clearTimeout(this._logsCopyTimeout);
       },
       methods: {
@@ -866,12 +808,38 @@
             this.permissionBusy = '';
           }
         },
-        refreshLogs() {
-          fetch("./api/logs",)
-            .then((r) => r.text())
-            .then((r) => {
-              this.logs = r;
+        /** @brief Pause background polling and refresh immediately on return. */
+        watchLogs() {
+          clearInterval(this.logInterval);
+          if (document.hidden) return;
+          this.refreshLogs();
+          this.logInterval = setInterval(() => {
+            this.refreshLogs();
+            if (this.platform) this.refreshPermissions();
+          }, 5000);
+        },
+        /** @brief Fall back to a full snapshot on older hosts or after log rotation. */
+        async refreshLogs() {
+          if (this.logRequest) return;
+          const request = this.logRequest = new AbortController();
+          try {
+            const response = await fetch('./api/logs', {
+              headers: { 'X-Log-Cursor': this.logCursor || '0' }, signal: request.signal, cache: 'no-store',
             });
+            if (response.ok === false) return;
+            const text = (await response.text()).replaceAll('\r\n', '\n');
+            if (request.signal.aborted) return;
+            const append = response.headers?.get('X-Log-Append') === '1';
+            this.logCursor = response.headers?.get('X-Log-Cursor') || '';
+            const prefix = append ? this.logs.slice(0, this.logs.lastIndexOf('\n') + 1) : '';
+            if (append && !text && prefix.length === this.logs.length) return;
+            this.logs = prefix + text;
+            this.logLines = parseLogs(this.logs, append ? this.logLines : []);
+          } catch {
+            // Retain the last successful view and cursor until polling succeeds.
+          } finally {
+            this.logRequest = null;
+          }
         },
         closeApp() {
           this.closeAppPressed = true;

@@ -176,6 +176,41 @@ namespace bp = boost::process::v1;
 using namespace std::literals;
 
 namespace platf {
+  void watch_config(const std::filesystem::path &directory, std::stop_token stop, const std::function<void()> &refresh) {
+    const auto changed = FindFirstChangeNotificationW(directory.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    const auto cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto cleanup = util::fail_guard([&] {
+      if (changed != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(changed);
+      }
+      if (cancel) {
+        CloseHandle(cancel);
+      }
+    });
+    std::stop_callback wake {stop, [cancel] {
+                               if (cancel) {
+                                 SetEvent(cancel);
+                               }
+                             }};
+    const HANDLE events[] {cancel, changed};
+    bool watching = cancel && changed != INVALID_HANDLE_VALUE;
+    while (!stop.stop_requested()) {
+      refresh();
+      if (!watching) {
+        std::this_thread::sleep_for(250ms);
+        continue;
+      }
+      const auto status = WaitForMultipleObjects(2, events, FALSE, 10000);
+      if (status == WAIT_OBJECT_0 + 1) {
+        // Coalesce log writes in the same directory. Re-arm before reading to avoid losing a rename.
+        WaitForSingleObject(cancel, 200);
+        watching = FindNextChangeNotification(changed);
+      } else if (status == WAIT_FAILED) {
+        watching = false;
+      }
+    }
+  }
+
   std::vector<permission_status_t> get_permission_statuses() {
     return {{"config_directory", can_access_directory(appdata()) ? "granted" : "denied", true, true}};
   }
@@ -1583,9 +1618,11 @@ namespace platf {
       msg.namelen = sizeof(taddr_v4);
     }
 
-    auto const max_bufs_per_msg = send_info.payload_buffers.size() + (send_info.headers ? 1 : 0);
-
-    std::vector<WSABUF> bufs((send_info.headers ? send_info.block_count : 1) * max_bufs_per_msg);
+    // The sender caps a batch at 64 packets. WSASendMsg is synchronous here.
+    std::array<WSABUF, 128> bufs;
+    if (send_info.headers ? send_info.block_count > bufs.size() / 2 : send_info.payload_buffers.size() > bufs.size()) {
+      return false;
+    }
     DWORD bufcount = 0;
     if (send_info.headers) {
       // Interleave buffers for headers and payloads
@@ -1594,6 +1631,9 @@ namespace platf {
         bufs[bufcount].len = send_info.header_size;
         bufcount++;
         auto payload_desc = send_info.buffer_for_payload_offset((send_info.block_offset + i) * send_info.payload_size);
+        if (payload_desc.size < send_info.payload_size) {
+          return false;
+        }
         bufs[bufcount].buf = (char *) payload_desc.buffer;
         bufs[bufcount].len = send_info.payload_size;
         bufcount++;
@@ -1604,6 +1644,9 @@ namespace platf {
       auto payload_length = payload_offset + (send_info.block_count * send_info.payload_size);
       while (payload_offset < payload_length) {
         auto payload_desc = send_info.buffer_for_payload_offset(payload_offset);
+        if (!payload_desc.size) {
+          return false;
+        }
         bufs[bufcount].buf = (char *) payload_desc.buffer;
         bufs[bufcount].len = std::min(payload_desc.size, payload_length - payload_offset);
         payload_offset += bufs[bufcount].len;

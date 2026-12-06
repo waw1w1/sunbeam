@@ -69,6 +69,36 @@ namespace {
     EXPECT_EQ(cache.stats().queued, 2);
   }
 
+  /** @brief Batch admission preserves wire bytes, per-packet validation, wrapped sequence numbers and credit. */
+  TEST(VideoRepair, BatchMatchesIndividualPacketsAcrossWrap) {
+    repair_t cache;
+    const auto now = repair_t::clock::now();
+    const std::vector<std::string> bodies {"first", "", std::string(2048, 'x'), std::string("a\0b", 3)};
+    size_t reads = 0;
+    auto get = [&](size_t i) {
+      ++reads;
+      return std::pair {std::string_view {"iv"}, std::string_view {bodies[i]}};
+    };
+    cache.remember_batch(65534, bodies.size(), now, get);
+    EXPECT_EQ(reads, 0u);
+    ASSERT_TRUE(cache.request(bitmap(0, 0), now));
+    cache.remember_batch(65534, bodies.size(), now, get);
+    ASSERT_EQ(reads, 4u);
+    ASSERT_TRUE(cache.request(bitmap(65534, 15), now));
+    EXPECT_EQ(cache.stats().missing, 2u);
+    ASSERT_EQ(cache.stats().queued, 2u);
+    std::stop_source stop;
+    std::vector<std::string> sent;
+    cache.run(stop.get_token(), [&](const std::string &packet) {
+      sent.push_back(packet);
+      if (sent.size() == 2) {
+        stop.request_stop();
+      }
+      return true;
+    });
+    EXPECT_EQ(sent, (std::vector<std::string> {"ivfirst", std::string("iva\0b", 5)}));
+  }
+
   TEST(VideoRepair, CopiesExactBytesAcrossSequenceWrapAndSuppressesDuplicateRequests) {
     repair_t cache;
     const auto now = repair_t::clock::now();

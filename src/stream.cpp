@@ -899,10 +899,10 @@ namespace stream {
 
       size_t blocksize;  ///< Bytes reserved for the payload portion of each shard.
       size_t prefixsize;  ///< Bytes reserved before each shard payload for protocol headers.
-      util::buffer_t<char> shards;  ///< Contiguous backing storage for all encoded FEC shards.
-      util::buffer_t<char> headers;  ///< Backing storage for the RTP/FEC headers attached to shards.
-      util::buffer_t<uint8_t *> shards_p;  ///< Pointer table passed to the Reed-Solomon encoder.
-
+      std::vector<char> shards;  ///< Reusable zero-padded tail and parity storage.
+      std::vector<char> headers;  ///< Optional encrypted prefixes.
+      std::vector<uint8_t *> shards_p;  ///< Reusable Reed-Solomon pointer table.
+      rs_t encoder;  ///< Last matrix, reused while shard counts match.
       std::vector<platf::buffer_descriptor_t> payload_buffers;  ///< Platform send descriptors for FEC payload buffers.
 
       /**
@@ -935,83 +935,56 @@ namespace stream {
       }
     };
 
-    static fec_t encode(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
-      auto payload_size = payload.size();
-
-      auto pad = payload_size % blocksize != 0;
-
-      auto aligned_data_shards = payload_size / blocksize;
-      auto data_shards = aligned_data_shards + (pad ? 1 : 0);
-      auto parity_shards = (data_shards * fecpercentage + 99) / 100;
-
-      // increase the FEC percentage for this frame if the parity shard minimum is not met
-      if (parity_shards < minparityshards && fecpercentage != 0) {
-        parity_shards = minparityshards;
-        fecpercentage = (100 * parity_shards) / data_shards;
-
-        BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fecpercentage << " to meet parity shard minimum"sv << std::endl;
+    /** @brief Build a block in sender-owned storage. Views survive until the next synchronous batch completes. */
+    static void encode(fec_t &out, std::string_view payload, size_t blocksize, size_t pct, size_t minimum, size_t prefixsize) {
+      const auto full = payload.size() / blocksize;
+      const auto tail = payload.size() % blocksize;
+      const auto data = full + (tail != 0);
+      const auto parity = layout_t::parity(data, pct, minimum);
+      if (parity && (!out.encoder || out.data_shards != data || out.nr_shards != data + parity)) {
+        out.encoder.reset(reed_solomon_new(static_cast<int>(data), static_cast<int>(parity)));
+      } else if (!parity) {
+        out.encoder.reset();
       }
-
-      auto nr_shards = data_shards + parity_shards;
-
-      // If we need to store a zero-padded data shard, allocate that first to
-      // to keep the shards in order and reduce buffer fragmentation
-      auto parity_shard_offset = pad ? 1 : 0;
-      util::buffer_t<char> shards {(parity_shard_offset + parity_shards) * blocksize};
-      util::buffer_t<uint8_t *> shards_p {nr_shards};
-      std::vector<platf::buffer_descriptor_t> payload_buffers;
-      payload_buffers.reserve(2);
-
-      // Point into the payload buffer for all except the final padded data shard
-      auto next = std::begin(payload);
-      for (auto x = 0; x < aligned_data_shards; ++x) {
-        shards_p[x] = (uint8_t *) next;
-        next += blocksize;
+      out.data_shards = data;
+      out.nr_shards = data + parity;
+      out.percentage = pct && parity == minimum && (data * pct + 99) / 100 < minimum ? 100 * parity / data : pct;
+      out.blocksize = blocksize;
+      out.prefixsize = prefixsize;
+      out.headers.resize(out.nr_shards * prefixsize);
+      out.shards.resize((parity + (tail != 0)) * blocksize);
+      out.shards_p.resize(out.nr_shards);
+      out.payload_buffers.clear();
+      out.payload_buffers.emplace_back(payload.data(), full * blocksize);
+      out.payload_buffers.emplace_back(out.shards.data(), out.shards.size());
+      for (size_t i = 0; i < out.nr_shards; ++i) {
+        auto *bytes = i < full ? const_cast<char *>(payload.data()) + i * blocksize : out.shards.data() + (i - full) * blocksize;
+        out.shards_p[i] = reinterpret_cast<uint8_t *>(bytes);
       }
-      payload_buffers.emplace_back(std::begin(payload), aligned_data_shards * blocksize);
-
-      // If the last data shard needs to be zero-padded, we must use the shards buffer
-      if (pad) {
-        shards_p[aligned_data_shards] = (uint8_t *) &shards[0];
-
-        // GCC doesn't figure out that std::copy_n() can be replaced with memcpy() here
-        // and ends up compiling a horribly slow element-by-element copy loop, so we
-        // help it by using memcpy()/memset() directly.
-        auto copy_len = std::min<size_t>(blocksize, std::end(payload) - next);
-        std::memcpy(shards_p[aligned_data_shards], next, copy_len);
-        if (copy_len < blocksize) {
-          // Zero any additional space after the end of the payload
-          std::memset(shards_p[aligned_data_shards] + copy_len, 0, blocksize - copy_len);
-        }
+      if (tail) {
+        std::memcpy(out.shards.data(), payload.data() + full * blocksize, tail);
+        std::memset(out.shards.data() + tail, 0, blocksize - tail);
       }
-
-      // Add a payload buffer describing the shard buffer
-      payload_buffers.emplace_back(std::begin(shards), shards.size());
-
-      if (fecpercentage != 0) {
-        // Point into our allocated buffer for the parity shards
-        for (auto x = 0; x < parity_shards; ++x) {
-          shards_p[data_shards + x] = (uint8_t *) &shards[(parity_shard_offset + x) * blocksize];
-        }
-
-        // packets = parity_shards + data_shards
-        rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
-
-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
+      if (parity && (!out.encoder || reed_solomon_encode(out.encoder.get(), out.shards_p.data(), static_cast<int>(out.nr_shards), static_cast<int>(blocksize)))) {
+        throw std::runtime_error("Failed to encode video FEC block");
       }
-
-      return {
-        data_shards,
-        nr_shards,
-        fecpercentage,
-        blocksize,
-        prefixsize,
-        std::move(shards),
-        util::buffer_t<char> {nr_shards * prefixsize},
-        std::move(shards_p),
-        std::move(payload_buffers),
-      };
     }
+#ifdef SUNSHINE_TESTS
+    /** @brief Return the data and parity bytes after reusing a sender buffer across several frames. */
+    std::vector<std::string> test_encode_blocks(const std::vector<std::string> &frames, size_t blocksize, size_t percentage, size_t minimum) {
+      fec_t block {};
+      std::vector<std::string> wire;
+      for (const auto &frame : frames) {
+        encode(block, frame, blocksize, percentage, minimum, wire.size() % 2 ? 32 : 0);
+        std::string bytes;
+        for (size_t i = 0; i < block.size(); ++i) {
+          bytes.append(block.data(i), blocksize);
+        }
+        wire.emplace_back(std::move(bytes));
+      }
+      return wire;
+    }
+#endif
   }  // namespace fec
 
   /**
@@ -1021,44 +994,27 @@ namespace stream {
    * @param data1 The first data buffer.
    * @param data2 The second data buffer.
    *
-   * @return Combined buffer with insert padding written at each slice boundary.
+   * @param result Reusable storage, with every inserted header cleared on reuse.
    */
-  std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
-    auto data_size = data1.size() + data2.size();
-    auto pad = data_size % slice_size != 0;
-    auto elements = data_size / slice_size + (pad ? 1 : 0);
-
-    std::vector<uint8_t> result;
-    result.resize(elements * insert_size + data_size);
-
-    auto next = std::begin(data1);
-    auto end = std::end(data1);
-    for (auto x = 0; x < elements; ++x) {
-      void *p = &result[x * (insert_size + slice_size)];
-
-      // For the last iteration, only copy to the end of the data
-      if (x == elements - 1) {
-        slice_size = data_size - (x * slice_size);
+  void concat_and_insert(uint64_t insert_size, uint64_t slice_size, std::string_view data1, std::string_view data2, std::vector<uint8_t> &result) {
+    const auto bytes = data1.size() + data2.size();
+    result.resize(bytes + ((bytes + slice_size - 1) / slice_size) * insert_size);
+    size_t offset = 0;
+    while (!data1.empty() || !data2.empty()) {
+      std::memset(result.data() + offset, 0, insert_size);
+      offset += insert_size;
+      const auto first = std::min<size_t>(slice_size, data1.size());
+      const auto second = std::min<size_t>(slice_size - first, data2.size());
+      if (first) {
+        std::memcpy(result.data() + offset, data1.data(), first);
+        data1.remove_prefix(first);
       }
-
-      // Test if this slice will extend into the next buffer
-      if (next + slice_size > end) {
-        // Copy the first portion from the first buffer
-        auto copy_len = end - next;
-        std::copy(next, end, (char *) p + insert_size);
-
-        // Copy the remaining portion from the second buffer
-        next = std::begin(data2);
-        end = std::end(data2);
-        std::copy(next, next + (slice_size - copy_len), (char *) p + copy_len + insert_size);
-        next += slice_size - copy_len;
-      } else {
-        std::copy(next, next + slice_size, (char *) p + insert_size);
-        next += slice_size;
+      if (second) {
+        std::memcpy(result.data() + offset + first, data2.data(), second);
+        data2.remove_prefix(second);
       }
+      offset += first + second;
     }
-
-    return result;
   }
 
   /**
@@ -1764,6 +1720,8 @@ namespace stream {
     }
 
     BOOST_LOG(info) << "Video sender live modules: " << live::registry.current()->version;
+    fec::fec_t shards {};
+    std::vector<uint8_t> payload_new;
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
     while (auto packet = packets->pop()) {
@@ -1830,21 +1788,18 @@ namespace stream {
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
-      auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
+      concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload, payload_new);
 
       payload = std::string_view {(char *) payload_new.data(), payload_new.size()};
 
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
-      constexpr auto MAX_FEC_BLOCKS = 4;
+      constexpr auto MAX_FEC_BLOCKS = fec::layout_t::max_blocks;
 
       pacing.protection = session->adaptation.decide(*pacing.modules, config::stream.fec_percentage, packet->is_idr() || packet->after_ref_frame_invalidation, payload.size(), blocksize, session->config.minRequiredFecPackets);
       auto fecPercentage = pacing.protection.percentage;
 
-      auto max_data_shards_per_fec_block = fec::max_data_shards(fecPercentage);
-
-      // Compute the number of FEC blocks needed for this frame using the block size and max shards
-      auto max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
-      auto fec_blocks_needed = (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block;
+      const fec::layout_t layout {payload.size(), static_cast<size_t>(blocksize), fecPercentage};
+      auto fec_blocks_needed = layout.blocks;
 
       // If the number of FEC blocks needed exceeds the protocol limit, turn off FEC for this frame.
       // For normal FEC percentages, this should only happen for enormous frames (over 800 packets at 20%).
@@ -1862,8 +1817,7 @@ namespace stream {
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
       // Align individual FEC blocks to blocksize
-      auto unaligned_size = payload.size() / fec_blocks_needed;
-      auto aligned_size = ((unaligned_size + (blocksize - 1)) / blocksize) * blocksize;
+      const auto aligned_size = layout.width * blocksize;
 
       // If we exceed the 10-bit FEC packet index (which means our frame exceeded 4096 packets),
       // the frame will be unrecoverable. Log an error for this case.
@@ -1913,7 +1867,7 @@ namespace stream {
         size_t total_packets = 0;
         for (auto it = fec_blocks_begin; it != fec_blocks_end; ++it) {
           const auto data = (it->size() + blocksize - 1) / blocksize;
-          total_packets += data + (fecPercentage ? std::max<size_t>((data * fecPercentage + 99) / 100, session->config.minRequiredFecPackets) : 0);
+          total_packets += data + fec::layout_t::parity(data, fecPercentage, session->config.minRequiredFecPackets);
         }
         const auto [budget, batch] = pacing.modules->plan(fps, monitor.bitrate, packet->data_size(), total_packets, pacing.level, automatic, send_batch_size);
         pacing.budget = budget;
@@ -1950,12 +1904,12 @@ namespace stream {
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          fec::encode(shards, current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           frame_fec_latency_logger.second_point_now_and_log();
 
           auto peer_address = session->video.peer.address();
           auto batch_info = platf::batched_send_info_t {
-            shards.headers.begin(),
+            shards.prefix(0),
             shards.prefixsize,
             shards.payload_buffers,
             shards.blocksize,
@@ -2055,11 +2009,11 @@ namespace stream {
               batch_info.block_count = current_batch_size;
 
               if (session->repair.enabled()) {
-                const auto sent_at = video_repair_t::clock::now();
-                for (auto index = next_shard_to_send; index <= static_cast<size_t>(x); ++index) {
+                session->repair.remember_batch(static_cast<std::uint16_t>(lowseq + next_shard_to_send), current_batch_size, video_repair_t::clock::now(), [&](size_t offset) {
+                  const auto index = next_shard_to_send + offset;
                   const auto prefix = shards.prefixsize ? std::string_view {shards.prefix(index), shards.prefixsize} : std::string_view {};
-                  session->repair.remember(static_cast<std::uint16_t>(lowseq + index), prefix, {shards.data(index), shards.blocksize}, sent_at);
-                }
+                  return std::pair {prefix, std::string_view {shards.data(index), shards.blocksize}};
+                });
               }
 
               frame_send_batch_latency_logger.first_point_now();

@@ -174,6 +174,9 @@ namespace confighttp {
 
   void getVirtualInputStatus(const resp_https_t &response, const req_https_t &request);
 
+  /** @brief Serve the full log or a validated incremental suffix to an authenticated administrator. */
+  void getLogs(const resp_https_t &response, const req_https_t &request);
+
   /**
    * @brief Return recent stream timing windows, or download all retained windows on the export route.
    * @param response HTTPS response receiving the diagnostics JSON.

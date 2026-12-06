@@ -23,6 +23,17 @@
         <Payload Name="driver\vdd_settings.xml" SourceFile="@MTT_PAYLOAD_DIR@/vdd_settings.xml" />
         <Payload Name="driver\LICENSE.txt" SourceFile="@MTT_LICENSE@" />
       </ExePackage>
+      @SUNSHINE_WIX_VHF@
+      <?ifdef IncludeVhf?>
+      <ExePackage Id="VhfKeyboardMouse" SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepadDeviceSetup.exe"
+          PerMachine="yes" Permanent="yes" Vital="yes" DetectCondition="WixBundleInstalled"
+          InstallArguments='install --inf "[WixBundleExecutePackageCacheFolder]\VibeshineVhfGamepad.inf"'
+          RepairArguments='install --inf "[WixBundleExecutePackageCacheFolder]\VibeshineVhfGamepad.inf"'>
+        <Payload SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepad.inf" />
+        <Payload SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepad.cat" />
+        <Payload SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepad.dll" />
+      </ExePackage>
+      <?endif?>
       <MsiPackage Id="Sunshine" SourceFile="@CPACK_PACKAGE_DIRECTORY@/Sunshine-SuperScreen.msi" Vital="yes" />
     </Chain>
   </Bundle>

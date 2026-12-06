@@ -19,6 +19,22 @@
 
 using namespace std::chrono_literals;
 
+/** @brief Verify the byte-aligned split and minimum parity at every block boundary. */
+TEST(VideoPacing, LayoutMatchesLegacyPacketizer) {
+  for (int pct : {0, 1, 20, 55, 100}) {
+    const auto max_data = stream::fec::max_data_shards(pct);
+    for (size_t bytes = 1; bytes <= 1100 * 1040; bytes += 251) {
+      const auto blocks = (bytes + 1040 * max_data - 1) / (1040 * max_data);
+      const auto width = (bytes / std::min<size_t>(4, blocks) + 1039) / 1040;
+      const stream::fec::layout_t layout {bytes, 1040, pct};
+      ASSERT_EQ(layout.blocks, blocks);
+      ASSERT_EQ(layout.width, width);
+      ASSERT_EQ(layout.data, (bytes + 1039) / 1040);
+      ASSERT_EQ(layout.parity(width, pct, 2), pct ? std::max<size_t>(2, (width * pct + 99) / 100) : 0);
+    }
+  }
+}
+
 TEST(VideoPacing, ResponsivePresetScalesAcrossFrameRatesBitratesPacketSizesAndRtt) {
   stream::live::registry_t registry;
   ASSERT_TRUE(registry.refresh(std::filesystem::path(SUNSHINE_SOURCE_DIR) / "tools" / "responsive.live"));

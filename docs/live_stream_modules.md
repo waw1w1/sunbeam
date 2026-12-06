@@ -1,6 +1,8 @@
 # Live stream modules
 
-The host polls `config/stream.live` beside the Windows executable every 250 ms.
+Windows watches the directory containing `config/stream.live` for writes and atomic replacements.
+It coalesces bursts of changes and rechecks the file every ten seconds in case a notification was missed.
+If directory notifications are unavailable, the host polls every 250 ms.
 The sender pins a validated immutable bundle for one frame. It keeps the socket,
 encoder, original rate guard, FEC, and session feedback state across updates.
 A missing file at startup uses original sending. A missing or rejected update

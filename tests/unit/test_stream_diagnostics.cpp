@@ -24,6 +24,15 @@
 #include "src/stream_diagnostics.h"
 #include "src/video.h"
 
+#ifdef _WIN32
+  // standard includes
+  #include <future>
+  #include <thread>
+
+  // local includes
+  #include "src/platform/windows/misc.h"
+#endif
+
 namespace {
   using namespace std::chrono_literals;
   namespace diagnostics = stream::diagnostics;
@@ -411,6 +420,38 @@ namespace {
     }
     EXPECT_THROW(modules_t::compile(large), std::invalid_argument);
   }
+
+#ifdef _WIN32
+  /** @brief A replacement is discovered without polling and stop wakes an idle watcher. */
+  TEST(LiveModules, ObservesAtomicPublicationAndInterruptsTheWait) {
+    const auto dir = std::filesystem::current_path() / ("watch-" + std::to_string(diagnostics::clock::now().time_since_epoch().count()));
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    std::promise<void> ready, loaded;
+    stream::live::registry_t registry;
+    std::jthread worker([&](std::stop_token stop) {
+      bool first = true;
+      platf::watch_config(dir, stop, [&] {
+        if (registry.refresh(dir / "stream.live")) {
+          loaded.set_value();
+        }
+        if (std::exchange(first, false)) {
+          ready.set_value();
+        }
+      });
+    });
+    ASSERT_EQ(ready.get_future().wait_for(3s), std::future_status::ready);
+    std::ofstream(dir / "staged") << "v1 changed\noriginal";
+    std::filesystem::rename(dir / "staged", dir / "stream.live");
+    EXPECT_EQ(loaded.get_future().wait_for(3s), std::future_status::ready);
+    const auto before = diagnostics::clock::now();
+    worker.request_stop();
+    worker.join();
+    EXPECT_LT(diagnostics::clock::now() - before, 2s);
+    EXPECT_EQ(registry.current()->version, "changed");
+    std::filesystem::remove(dir / "stream.live");
+    std::filesystem::remove(dir);
+  }
+#endif
 
   TEST(LiveModules, PinsActiveVersionAndRejectsBrokenUpdates) {
     stream::live::registry_t registry;

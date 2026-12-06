@@ -24,6 +24,11 @@
 #include "src/video.h"
 
 namespace platf::dxgi {
+  /** @brief Bound both cursor passes in unrotated texture coordinates, clipping off-screen pixels. */
+  D3D11_BOX cursor_bounds(const D3D11_VIEWPORT &alpha, const D3D11_VIEWPORT &xor_view, UINT width, UINT height);
+
+  /** @brief Restore the previous cursor pixels or the whole texture when the desktop changed. */
+  void restore_cursor_background(ID3D11DeviceContext *context, ID3D11Texture2D *target, ID3D11Texture2D *clean, bool same_desktop, const D3D11_BOX &damage);
   /**
    * @brief Diagnostic names indexed by DXGI_FORMAT.
    */
@@ -344,21 +349,21 @@ namespace platf::dxgi {
     }
 
     texture2d_t texture;  ///< D3D11 texture backing the captured frame.
-    LONG texture_width;  ///< Texture width.
-    LONG texture_height;  ///< Texture height.
+    LONG texture_width {};  ///< Texture width.
+    LONG texture_height {};  ///< Texture height.
 
-    LONG topleft_x;  ///< Topleft x.
-    LONG topleft_y;  ///< Topleft y.
+    LONG topleft_x {};  ///< Topleft x.
+    LONG topleft_y {};  ///< Topleft y.
 
-    LONG display_width;  ///< Display width.
-    LONG display_height;  ///< Display height.
-    DXGI_MODE_ROTATION display_rotation;  ///< Display rotation.
+    LONG display_width {};  ///< Display width.
+    LONG display_height {};  ///< Display height.
+    DXGI_MODE_ROTATION display_rotation {};  ///< Display rotation.
 
     shader_res_t input_res;  ///< Input res.
 
     D3D11_VIEWPORT cursor_view {0, 0, 0, 0, 0.0f, 1.0f};  ///< Cursor view with the full depth range.
 
-    bool visible;  ///< Whether the cursor is visible.
+    bool visible {};  ///< Whether the cursor is visible.
   };
 
   /**
@@ -779,6 +784,8 @@ namespace platf::dxgi {
     gpu_cursor_t cursor_xor;  ///< Cursor xor.
 
     texture2d_t old_surface_delayed_destruction;  ///< Old surface delayed destruction.
+    uint64_t desktop_version = 0;  ///< Generation of the clean desktop used for cursor composition.
+    uint64_t image_version = 0;  ///< Incremented on every write, including cursor-only changes.
     std::chrono::steady_clock::time_point old_surface_timestamp;  ///< Old surface timestamp.
     std::variant<std::monostate, texture2d_t, std::shared_ptr<platf::img_t>> last_frame_variant;  ///< Last frame variant.
   };

@@ -18,6 +18,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <lizardbyte/common/env.h>
@@ -1208,3 +1209,175 @@ TEST_F(VirtualHidDeviceTest, PlatformWrappersForwardToVirtualHidContext) {
   platf::pen_update(platform_client.get(), viewport, {LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0, LI_TILT_UNKNOWN, LI_ROT_UNKNOWN, 0.25F, 0.5F, 0.5F, 0.0F, 0.0F});
   EXPECT_EQ(platform_client_context.pen->last_submitted_tool().tool, lvh::PenToolType::pen);
 }
+#ifdef _WIN32
+/**
+ * @brief Check normalized VK ranges, extended keys and unsupported usages.
+ */
+TEST_F(VirtualHidDeviceTest, MapsVhfKeyboardUsages) {
+  using platf::virtualhid::keyboard_usage;
+  EXPECT_EQ(keyboard_usage('A', false), 4);
+  EXPECT_EQ(keyboard_usage('Z', false), 29);
+  EXPECT_EQ(keyboard_usage('0', false), 0x27);
+  EXPECT_EQ(keyboard_usage('9', false), 0x26);
+  EXPECT_EQ(keyboard_usage(0x70, false), 0x3a);
+  EXPECT_EQ(keyboard_usage(0x7b, false), 0x45);
+  EXPECT_EQ(keyboard_usage(0x7c, false), 0x68);
+  EXPECT_EQ(keyboard_usage(0x87, false), 0x73);
+  EXPECT_EQ(keyboard_usage(0x61, false), 0x59);
+  EXPECT_EQ(keyboard_usage(0x69, false), 0x61);
+  EXPECT_EQ(keyboard_usage(0x0d, false), 0x28);
+  EXPECT_EQ(keyboard_usage(0x0d, true), 0x58);
+  EXPECT_EQ(keyboard_usage(0x11, false), 0xe0);
+  EXPECT_EQ(keyboard_usage(0x11, true), 0xe4);
+  EXPECT_EQ(keyboard_usage(0x12, false), 0xe2);
+  EXPECT_EQ(keyboard_usage(0x12, true), 0xe6);
+  EXPECT_EQ(keyboard_usage(0xa1, false), 0xe5);
+  EXPECT_EQ(keyboard_usage(0x25, true), 0x50);
+  EXPECT_EQ(keyboard_usage(0xff, false), 0);
+  EXPECT_EQ(keyboard_usage(0x141, false), 0);
+}
+
+namespace {
+  /** @brief Capture both halves of a shared keyboard and mouse device. */
+  struct vhf_recorder final: platf::virtualhid::vhf_input {
+    std::vector<std::pair<uint16_t, bool>> events;  ///< Submitted USB usages and states.
+    bool accept = true;  ///< Simulated transport result.
+
+    /** @brief Record one request, including a possibly accepted failure. */
+    bool submit(uint16_t usage, bool pressed) override {
+      events.emplace_back(usage, pressed);
+      return accept;
+    }
+
+    std::vector<std::array<int, 4>> reports;  ///< Relative reports in HID order.
+    std::vector<std::pair<int, bool>> buttons;  ///< Button transitions.
+    std::vector<std::pair<int, int>> positions;  ///< Absolute coordinates.
+
+    bool relative(std::int16_t x, std::int16_t y, std::int8_t wheel, std::int8_t pan) override {
+      reports.push_back({x, y, wheel, pan});
+      return accept;
+    }
+
+    bool button(std::uint8_t id, bool pressed) override {
+      buttons.emplace_back(id, pressed);
+      return accept;
+    }
+
+    std::pair<int, int> primary_size() const override {
+      return {1920, 1080};
+    }
+
+    bool absolute(std::uint16_t x, std::uint16_t y) override {
+      positions.emplace_back(x, y);
+      return accept;
+    }
+  };
+}  // namespace
+
+/** @brief Check lossless movement splitting, scroll accumulation and five-button order. */
+TEST_F(VirtualHidDeviceTest, RoutesVhfMouseReports) {
+  using namespace platf::virtualhid;
+  auto device = std::make_shared<vhf_recorder>();
+  context()->vhf = device;
+  const auto count = context()->mouse->submit_count();
+  move_mouse(*context(), 0, 0);
+  move_mouse(*context(), {}, -32769, 32768);
+  scroll(*context(), 90);
+  hscroll(*context(), -100);
+  device->reset_scroll();
+  scroll(*context(), 50);
+  hscroll(*context(), -90);
+  ASSERT_EQ(device->reports.size(), 2);
+  scroll(*context(), 70);
+  hscroll(*context(), -30);
+  scroll(*context(), -128 * 120);
+  hscroll(*context(), 128 * 120);
+  const std::vector<std::array<int, 4>> expected {
+    {-32768, 32767, 0, 0},
+    {-1, 1, 0, 0},
+    {0, 0, 1, 0},
+    {0, 0, 0, -1},
+    {0, 0, -127, 0},
+    {0, 0, -1, 0},
+    {0, 0, 0, 127},
+    {0, 0, 0, 1}
+  };
+  EXPECT_EQ(device->reports, expected);
+  for (int key : {BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE, BUTTON_X1, BUTTON_X2}) {
+    button_mouse(*context(), key, false);
+    button_mouse(*context(), key, true);
+  }
+  button_mouse(*context(), -1, false);
+  button_mouse(*context(), 6, false);
+  ASSERT_EQ(device->buttons.size(), 10);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(device->buttons[2 * i], std::make_pair(i + 1, true));
+    EXPECT_EQ(device->buttons[2 * i + 1], std::make_pair(i + 1, false));
+  }
+  EXPECT_EQ(context()->mouse->submit_count(), count);
+  device->accept = false;
+  EXPECT_FALSE(device->scroll(120, true));
+  move_mouse(*context(), 1, 2);
+  EXPECT_FALSE(context()->vhf);
+  EXPECT_EQ(context()->mouse->submit_count(), count);
+  move_mouse(*context(), 1, 2);
+  EXPECT_EQ(context()->mouse->submit_count(), count + 1);
+}
+
+/** @brief Only the verified primary viewport can use the absolute HID collection. */
+TEST_F(VirtualHidDeviceTest, RestrictsVhfAbsoluteMouseToPrimary) {
+  auto device = std::make_shared<vhf_recorder>();
+  context()->vhf = device;
+  platf::touch_port_t port {0, 0, 3840, 1080, 1920, 1080};
+  using platf::virtualhid::abs_mouse;
+  abs_mouse(*context(), port, -1, 1080);
+  abs_mouse(*context(), port, 1919, 0);
+  abs_mouse(*context(), port, 959.5F, 539.5F);
+  const std::vector<std::pair<int, int>> expected {{0, 65535}, {65535, 0}, {32768, 32768}};
+  EXPECT_EQ(device->positions, expected);
+  EXPECT_FALSE(device->position(0, 0, 1, 1).has_value());
+  EXPECT_FALSE(device->position(0, 0, 1280, 720).has_value());
+  EXPECT_FALSE(device->position(std::numeric_limits<float>::infinity(), 0, 1920, 1080).has_value());
+  port.offset_x = 1920;
+  abs_mouse(*context(), port, 2000, 200);
+  EXPECT_EQ(device->positions, expected);
+  EXPECT_EQ(context()->mouse->submit_count(), 1);
+  port.offset_x = 0;
+  device->accept = false;
+  abs_mouse(*context(), port, 1, 1);
+  EXPECT_FALSE(context()->vhf);
+  EXPECT_EQ(context()->mouse->submit_count(), 1);
+}
+
+/**
+ * @brief Route normalized keys once, preserve text and fall back only after failed submission.
+ */
+TEST_F(VirtualHidDeviceTest, RoutesVhfKeysWithoutReplayingUncertainEdges) {
+  ASSERT_FALSE(context()->vhf);
+  auto device = std::make_shared<vhf_recorder>();
+  context()->vhf = device;
+  const auto count = context()->keyboard->submit_count();
+  using platf::virtualhid::keyboard_update;
+  keyboard_update(*context(), 'A', false, 0);
+  keyboard_update(*context(), 'A', true, 0);
+  ASSERT_EQ(device->events.size(), 2);
+  EXPECT_EQ(device->events[0], std::make_pair(uint16_t {4}, true));
+  EXPECT_EQ(device->events[1], std::make_pair(uint16_t {4}, false));
+  EXPECT_EQ(context()->keyboard->submit_count(), count);
+  keyboard_update(*context(), 0xff, false, 0);
+  keyboard_update(*context(), 'B', false, SS_KBE_FLAG_NON_NORMALIZED);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 2);
+  platf::virtualhid::unicode(*context(), "abc", 3);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 3);
+  EXPECT_EQ(device->events.size(), 2);
+  device->accept = false;
+  keyboard_update(*context(), 'C', false, 0);
+  EXPECT_FALSE(context()->vhf);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 3);
+  keyboard_update(*context(), 'D', false, 0);
+  EXPECT_EQ(context()->keyboard->submit_count(), count + 4);
+  context()->vhf = device;
+  context()->refresh_keyboard();
+  EXPECT_FALSE(context()->vhf);
+}
+#endif

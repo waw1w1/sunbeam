@@ -94,6 +94,11 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/km/BusShared.h"
         ${NVPREFS_FILES})
 
+include("${CMAKE_SOURCE_DIR}/cmake/dependencies/vhf_keyboard.cmake")
+add_library(sunshine_vhf_keyboard STATIC "${CMAKE_SOURCE_DIR}/src/platform/windows/vhf_keyboard.cpp")
+target_link_libraries(sunshine_vhf_keyboard PRIVATE libvirtualgamepad::client)
+list(APPEND PLATFORM_LIBRARIES sunshine_vhf_keyboard)
+
 set(OPENSSL_LIBRARIES
         libssl.a
         libcrypto.a)

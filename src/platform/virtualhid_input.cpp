@@ -539,6 +539,20 @@ namespace platf::virtualhid {
 
   void input_context_t::refresh_keyboard() {
     keyboard.reset();
+#ifdef _WIN32
+    vhf.reset();
+    if (runtime && runtime->backend_kind() != lvh::BackendKind::fake && (config::input.keyboard || config::input.mouse)) {
+      vhf = open_vhf_input();
+      if (vhf) {
+        if (config::input.keyboard) {
+          BOOST_LOG(info) << "VHF keyboard active (Vibeshine)"sv;
+        }
+        if (config::input.mouse) {
+          BOOST_LOG(info) << "VHF mouse active (Vibeshine)"sv;
+        }
+      }
+    }
+#endif
     if (!runtime || !runtime->capabilities().supports_keyboard) {
       return;
     }
@@ -897,13 +911,35 @@ namespace platf::virtualhid {
     log_failure("submit libvirtualhid gamepad battery"sv, gamepad->adapter->set_battery(value));
   }
 
+#ifdef _WIN32
+  /** @brief Drop both halves of the shared device on uncertain delivery. Never replay the event. */
+  static void finish_vhf(input_context_t &context, bool success) {
+    if (!success) {
+      context.vhf.reset();
+      BOOST_LOG(warning) << "VHF keyboard and mouse disconnected, using original backends for subsequent events"sv;
+    }
+  }
+#endif
+
   void move_mouse(input_context_t &context, int delta_x, int delta_y) {
+#ifdef _WIN32
+    if (context.vhf) {
+      finish_vhf(context, context.vhf->move(delta_x, delta_y));
+      return;
+    }
+#endif
     if (context.mouse) {
       log_failure("submit libvirtualhid mouse movement"sv, context.mouse->move_relative(delta_x, delta_y));
     }
   }
 
   void move_mouse(input_context_t &context, const touch_port_t &touch_port, int delta_x, int delta_y) {
+#ifdef _WIN32
+    if (context.vhf) {
+      move_mouse(context, delta_x, delta_y);
+      return;
+    }
+#endif
     if (!context.mouse) {
       return;
     }
@@ -913,6 +949,17 @@ namespace platf::virtualhid {
   }
 
   void abs_mouse(input_context_t &context, const touch_port_t &touch_port, float x, float y) {
+#ifdef _WIN32
+    if (context.vhf) {
+      const auto viewport = pointer_viewports(touch_port).second;
+      if (viewport.offset_x == 0 && viewport.offset_y == 0) {
+        if (const auto result = context.vhf->position(x, y, viewport.width, viewport.height)) {
+          finish_vhf(context, *result);
+          return;
+        }
+      }
+    }
+#endif
     if (!context.mouse) {
       return;
     }
@@ -934,6 +981,16 @@ namespace platf::virtualhid {
   }
 
   void button_mouse(input_context_t &context, int button, bool release) {
+#ifdef _WIN32
+    if (context.vhf) {
+      // Moonlight numbers middle before right. HID numbers right before middle.
+      constexpr std::array<std::uint8_t, 6> ids {0, 1, 3, 2, 4, 5};
+      if (button > 0 && button < static_cast<int>(ids.size())) {
+        finish_vhf(context, context.vhf->button(ids[button], !release));
+      }
+      return;
+    }
+#endif
     if (context.mouse) {
       const auto converted = mouse_button(button);
       if (!converted) {
@@ -945,18 +1002,39 @@ namespace platf::virtualhid {
   }
 
   void scroll(input_context_t &context, int high_res_distance) {
+#ifdef _WIN32
+    if (context.vhf) {
+      finish_vhf(context, context.vhf->scroll(high_res_distance, false));
+      return;
+    }
+#endif
     if (context.mouse) {
       log_failure("submit libvirtualhid vertical scroll"sv, context.mouse->vertical_scroll(high_res_distance));
     }
   }
 
   void hscroll(input_context_t &context, int high_res_distance) {
+#ifdef _WIN32
+    if (context.vhf) {
+      finish_vhf(context, context.vhf->scroll(high_res_distance, true));
+      return;
+    }
+#endif
     if (context.mouse) {
       log_failure("submit libvirtualhid horizontal scroll"sv, context.mouse->horizontal_scroll(high_res_distance));
     }
   }
 
   void keyboard_update(input_context_t &context, std::uint16_t modcode, bool release, std::uint8_t flags, bool extended) {
+#ifdef _WIN32
+    if (context.vhf && (flags & SS_KBE_FLAG_NON_NORMALIZED) == 0) {
+      if (const auto usage = keyboard_usage(modcode, extended)) {
+        finish_vhf(context, context.vhf->submit(usage, !release));
+        // Failure after submission is ambiguous. Never replay the same edge.
+        return;
+      }
+    }
+#endif
     if (context.keyboard) {
       log_failure("submit libvirtualhid keyboard input"sv, context.keyboard->submit(keyboard_event(modcode, release, flags, extended)));
     }

@@ -18,6 +18,10 @@
 // local includes
 #include "src/platform/common.h"
 
+#ifdef _WIN32
+  #include "windows/vhf_keyboard.h"
+#endif
+
 namespace platf::virtualhid {
 
   /**
@@ -62,6 +66,9 @@ namespace platf::virtualhid {
     void update_mouse_viewport(const touch_port_t &touch_port);
 
     std::unique_ptr<lvh::Runtime> runtime;  ///< libvirtualhid runtime.
+#ifdef _WIN32
+    std::shared_ptr<vhf_input> vhf;  ///< Shared Windows VHF keyboard and mouse, owned by the input context.
+#endif
     std::unique_ptr<lvh::Keyboard> keyboard;  ///< Shared virtual keyboard.
     std::unique_ptr<lvh::Mouse> mouse;  ///< Shared virtual mouse.
     lvh::PointerViewport mouse_desktop;  ///< Virtual-desktop bounds used to create the shared mouse.

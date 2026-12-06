@@ -2316,6 +2316,13 @@ namespace input {
    * @brief Release every pressed mouse button tracked by Sunshine.
    */
   void reset_mouse_buttons() {
+#ifdef _WIN32
+    if (platf_input) {
+      if (auto &device = platf::virtualhid::get_input_context(platf_input).vhf) {
+        device->reset_scroll();
+      }
+    }
+#endif
     for (int button = 0; button < mouse_press.size(); ++button) {
       if (mouse_press[button]) {
         platf::button_mouse(platf_input, button, true);

@@ -36,6 +36,14 @@ else {
 const emitTrayIconsPlugin = {
     name: 'emit-tray-icons',
     buildStart() {
+        // Serve notices locally, including on hosts without Internet access.
+        for (const name of ['LICENSE', 'NOTICE']) {
+            this.emitFile({
+                type: 'asset',
+                fileName: 'assets/' + name + '.txt',
+                source: fs.readFileSync(resolve(projectRoot, name)),
+            });
+        }
         this.emitFile({
             type: 'asset',
             fileName: 'images/logo-sunshine.svg',

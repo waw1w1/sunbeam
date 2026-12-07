@@ -1,7 +1,7 @@
 import i18n from './locale'
 
 import 'bootstrap/dist/css/bootstrap.min.css'
-// Load Sunshine.css after bootstrap to override some of the styles.
+// Load sunshine.css after bootstrap to override some of the styles.
 // Makes themes load and style correctly.
 import './sunshine.css'
 
@@ -26,6 +26,6 @@ export function initApp(app, config) {
             config(app)
         }
     }).catch(error => {
-        console.error('Failed to initialize Sunshine', error);
+        console.error('Failed to initialize Sunbeam', error);
     });
 }

@@ -4,19 +4,19 @@
     <StandardDirectory Id="ProgramMenuFolder">
         <Component Id="ApplicationShortcutRoot" Guid="*">
             <Shortcut Id="ApplicationStartMenuShortcutRoot"
-                      Name="Sunshine"
-                      Description="Sunshine Game Stream Host"
+                      Name="Sunbeam"
+                      Description="Sunbeam Game Stream Host"
                       Target="[INSTALL_ROOT]sunshine.exe"
                       Arguments="--shortcut"
                       WorkingDirectory="INSTALL_ROOT"/>
             <RegistryValue Root="HKCU" Key="Software\LizardByte\Sunshine" Name="installed_root" Type="integer" Value="1" KeyPath="yes"/>
         </Component>
         <Directory Id="ProgramMenuSubfolder" Name="LizardByte">
-            <Directory Id="ProgramMenuSunshineFolder" Name="Sunshine">
+            <Directory Id="ProgramMenuSunshineFolder" Name="Sunbeam">
                 <Component Id="ApplicationShortcut" Guid="*">
                     <Shortcut Id="ApplicationStartMenuShortcut"
-                              Name="Sunshine"
-                              Description="Sunshine Game Stream Host"
+                              Name="Sunbeam"
+                              Description="Sunbeam Game Stream Host"
                               Target="[INSTALL_ROOT]sunshine.exe"
                               Arguments="--shortcut"
                               WorkingDirectory="INSTALL_ROOT"/>
@@ -86,7 +86,7 @@
     </InstallExecuteSequence>
 
     <!-- We need this in order to actually run our custom actions, but let's hide it -->
-    <Feature Id="RunSunshineInstallScripts" Title="Run Sunshine Installation Scripts" Level="1" Display="hidden">
+    <Feature Id="RunSunshineInstallScripts" Title="Run Sunbeam Installation Scripts" Level="1" Display="hidden">
        <ComponentRef Id="ApplicationShortcutRoot" />
        <ComponentRef Id="ApplicationShortcut" />
        <ComponentRef Id="DocumentationShortcut" />

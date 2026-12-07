@@ -234,6 +234,6 @@ function Invoke-SunshineIfExist {
         -Arguments $Arguments `
         -Description $Description `
         -Emoji $Emoji `
-        -ExecutableName "Sunshine" `
+        -ExecutableName "Sunbeam" `
         -MissingTarget "executable"
 }

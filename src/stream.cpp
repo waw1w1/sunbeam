@@ -1050,7 +1050,7 @@ namespace stream {
    */
   int send_feedback_msg(session_t *session, platf::gamepad_feedback_msg_t &msg) {
     if (!session->control.peer) {
-      BOOST_LOG(warning) << "Couldn't send gamepad feedback data, still waiting for PING from Moonlight"sv;
+      BOOST_LOG(warning) << "Couldn't send gamepad feedback data, still waiting for PING from Moonbeam"sv;
       // Still waiting for PING from Moonlight
       return -1;
     }
@@ -1178,7 +1178,7 @@ namespace stream {
    */
   int send_hdr_mode(session_t *session, video::hdr_info_t hdr_info) {
     if (!session->control.peer) {
-      BOOST_LOG(warning) << "Couldn't send HDR mode, still waiting for PING from Moonlight"sv;
+      BOOST_LOG(warning) << "Couldn't send HDR mode, still waiting for PING from Moonbeam"sv;
       // Still waiting for PING from Moonlight
       return -1;
     }
@@ -1225,7 +1225,7 @@ namespace stream {
             session->adaptation.automatic.request(first);
           }
           if (!started) {
-            BOOST_LOG(info) << "Moonlight video repair enabled";
+            BOOST_LOG(info) << "Moonbeam video repair enabled";
           }
         }
       }

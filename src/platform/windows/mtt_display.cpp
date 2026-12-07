@@ -151,7 +151,7 @@ namespace platf::super_screen {
         win_error("Check permission to manage the MttVDD adapter", GetLastError());
       }
       if (!admin) {
-        throw std::runtime_error("Managing the dedicated MttVDD requires Sunshine to run with administrator rights");
+        throw std::runtime_error("Managing the dedicated MttVDD requires Sunbeam to run with administrator rights");
       }
       wchar_t directory[MAX_PATH] {};
       DWORD size = sizeof(directory);
@@ -162,7 +162,7 @@ namespace platf::super_screen {
       const fs::path path(directory);
       auto settings = path / L"vdd_settings.xml";
       if (!path.is_absolute() || !regular_file(path / L"sunshine-super-screen.owner") || !regular_file(settings)) {
-        throw std::runtime_error("MttVDD VDDPATH must identify a Sunshine-owned directory containing the ownership marker and vdd_settings.xml");
+        throw std::runtime_error("MttVDD VDDPATH must identify a Sunbeam-owned directory containing the ownership marker and vdd_settings.xml");
       }
 
       auto key = SetupDiOpenDevRegKey(devices.get(), &*match, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_QUERY_VALUE);
@@ -187,7 +187,7 @@ namespace platf::super_screen {
         std::ifstream input(receipt);
         std::string recorded;
         if (!std::getline(input, recorded) || _wcsicmp(instance, std::wstring(recorded.begin(), recorded.end()).c_str()) != 0) {
-          throw std::runtime_error("The current MttVDD instance differs from the Sunshine installation receipt");
+          throw std::runtime_error("The current MttVDD instance differs from the Sunbeam installation receipt");
         }
       }
       return installation_t {match->DevInst, std::move(settings)};

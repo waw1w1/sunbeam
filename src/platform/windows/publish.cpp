@@ -225,21 +225,21 @@ namespace platf::publish {
      */
     mdns_registration_t() {
       if (service(true, existing_instance)) {
-        BOOST_LOG(error) << "Unable to register Sunshine mDNS service"sv;
+        BOOST_LOG(error) << "Unable to register Sunbeam mDNS service"sv;
         return;
       }
 
-      BOOST_LOG(info) << "Registered Sunshine mDNS service"sv;
+      BOOST_LOG(info) << "Registered Sunbeam mDNS service"sv;
     }
 
     ~mdns_registration_t() override {
       if (existing_instance) {
         if (service(false, existing_instance)) {
-          BOOST_LOG(error) << "Unable to unregister Sunshine mDNS service"sv;
+          BOOST_LOG(error) << "Unable to unregister Sunbeam mDNS service"sv;
           return;
         }
 
-        BOOST_LOG(info) << "Unregistered Sunshine mDNS service"sv;
+        BOOST_LOG(info) << "Unregistered Sunbeam mDNS service"sv;
       }
     }
 
@@ -275,7 +275,7 @@ namespace platf::publish {
     HMODULE handle = LoadLibrary("dnsapi.dll");
 
     if (!handle || load_funcs(handle)) {
-      BOOST_LOG(error) << "Couldn't load dnsapi.dll, You'll need to add PC manually from Moonlight"sv;
+      BOOST_LOG(error) << "Couldn't load dnsapi.dll, You'll need to add PC manually from Moonbeam"sv;
       return nullptr;
     }
 

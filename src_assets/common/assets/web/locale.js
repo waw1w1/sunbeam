@@ -2,8 +2,19 @@ import {createI18n} from "vue-i18n";
 import {createParser, defaultOnError} from "@intlify/message-compiler";
 
 // Import only the fallback language files
-import en from './public/assets/locale/en.json'
+import english from './public/assets/locale/en.json'
 
+/**
+ * @brief Apply the fork's display names to bundled text before interpolation.
+ *
+ * @param {string} text Static translation without user data.
+ * @return {string} Branded display text.
+ */
+function brandMessage(text) {
+    return text.replaceAll('Sunshine', 'Sunbeam').replaceAll('Moonlight', 'Moonbeam');
+}
+
+const en = filterLocaleMessages(english, 'en');
 const localePaths = new Map([
     ['bg', './assets/locale/bg.json'],
     ['cs', './assets/locale/cs.json'],
@@ -59,7 +70,8 @@ function filterLocaleMessages(messages, locale, prefix = '') {
 
         try {
             createParser({ onError: defaultOnError }).parse(message);
-            return [[key, message]];
+            // The packet-size example refers specifically to upstream Android/iOS apps.
+            return [[key, key === 'packetsize_desc' ? message : brandMessage(message)]];
         } catch (error) {
             console.error('Ignoring invalid translation', locale, path, error);
             return [];

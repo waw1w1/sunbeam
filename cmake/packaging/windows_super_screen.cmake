@@ -52,11 +52,11 @@ endif()
 configure_file("${CMAKE_CURRENT_LIST_DIR}/wix_resources/super-screen-bundle.wxs.in"
         "${CMAKE_BINARY_DIR}/super-screen-bundle.wxs" @ONLY)
 add_custom_target(super-screen-installer
-        COMMENT "Package Sunshine and the signed x64 virtual display driver"
+        COMMENT "Package Sunbeam and the signed x64 virtual display driver"
         COMMAND "${CMAKE_CPACK_COMMAND}" -G WIX -D CPACK_PACKAGE_FILE_NAME=Sunshine-SuperScreen
                 -D "CPACK_PACKAGE_VERSION=${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}"
         COMMAND "${CMAKE_BINARY_DIR}/.wix/wix.exe" build -arch x64 -ext WixToolset.Bal.wixext
-                -out "${CPACK_PACKAGE_DIRECTORY}/Sunshine-Windows-AMD64-SuperScreen-Setup.exe"
+                -out "${CPACK_PACKAGE_DIRECTORY}/Sunbeam-Windows-AMD64-SuperScreen-Setup.exe"
                 "${CMAKE_BINARY_DIR}/super-screen-bundle.wxs"
         DEPENDS sunshine web-ui sunshine-mtt-setup audio-info dxgi-info sunshinesvc
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"

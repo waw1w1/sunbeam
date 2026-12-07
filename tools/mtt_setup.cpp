@@ -766,6 +766,6 @@ int wmain(int argc, wchar_t **argv) try {
   ReleaseMutex(raw);
   return 0;
 } catch (const std::exception &e) {
-  std::cerr << "Sunshine Super Screen setup: " << e.what() << '\n';
+  std::cerr << "Sunbeam Super Screen setup: " << e.what() << '\n';
   return 1;
 }

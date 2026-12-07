@@ -63,7 +63,7 @@ endif()
 # Create a separate object library for the RC file with minimal includes
 add_library(sunshine_rc_object OBJECT "${CMAKE_SOURCE_DIR}/src/platform/windows/windows.rc")
 set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/platform/windows/windows.rc" APPEND PROPERTY
-        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/platform/windows/sunshine.manifest")
+        OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/platform/windows/sunshine.manifest" "${SUNSHINE_ICON_PATH}")
 
 # Set minimal properties for RC compilation - only what's needed for the resource file
 # Otherwise compilation can fail due to "line too long" errors

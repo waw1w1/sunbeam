@@ -9,10 +9,10 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--only-F5B625" alt="GPL-3.0-only"></a>
   </p>
   <p>
-    <a href="https://github.com/waw1w1/Sunshine/releases"><strong>Download Sunbeam</strong></a> ·
+    <a href="https://github.com/waw1w1/sunbeam/releases"><strong>Download Sunbeam</strong></a> ·
     <a href="https://github.com/waw1w1/moonlight-android/releases">Download Moonbeam Android</a> ·
     <a href="#quick-start">Quick start</a> ·
-    <a href="https://github.com/waw1w1/Sunshine/issues">Report an issue</a>
+    <a href="https://github.com/waw1w1/sunbeam/issues">Report an issue</a>
   </p>
 </div>
 
@@ -20,7 +20,7 @@ Sunbeam is an independently maintained fork of [Sunshine](https://github.com/Sun
 
 ## Quick start
 
-1. **Install Sunbeam on your PC.** Choose the full Windows x64 installer (`.exe`) on the [releases page](https://github.com/waw1w1/Sunshine/releases). Look for a release that bundles both the virtual display and HID drivers to install them in one step, even offline.
+1. **Install Sunbeam on your PC.** Choose the full Windows x64 installer (`.exe`) on the [releases page](https://github.com/waw1w1/sunbeam/releases). Look for a release that bundles both the virtual display and HID drivers to install them in one step, even offline.
 2. **Set up your account.** Open the [Sunbeam web interface](https://localhost:47990) on the host PC and create a username and password.
 3. **Find your PC in Moonbeam.** For the first connection, put both devices on the same local network. Select your PC in Moonbeam or enter its local IP address if it doesn’t appear automatically.
 4. **Pair and stream.** Enter the PIN shown in Moonbeam on the **PIN** page in Sunbeam. Once paired, select your desktop or a game in Moonbeam.
@@ -83,7 +83,7 @@ This table describes the features supported by this fork. Older builds may inclu
 
 ## Credits
 
-Thanks to the developers and contributors of [Sunshine](https://github.com/SunshineStream/Sunshine) and [Moonlight](https://moonlight-stream.org/). Sunbeam is maintained and released independently. Please report issues with this fork on the [Sunbeam issue tracker](https://github.com/waw1w1/Sunshine/issues).
+Thanks to the developers and contributors of [Sunshine](https://github.com/SunshineStream/Sunshine) and [Moonlight](https://moonlight-stream.org/). Sunbeam is maintained and released independently. Please report issues with this fork on the [Sunbeam issue tracker](https://github.com/waw1w1/sunbeam/issues).
 
 | Component | Role in Sunbeam |
 | --- | --- |

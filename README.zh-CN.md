@@ -9,10 +9,10 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/许可证-GPL--3.0--only-F5B625" alt="GPL-3.0-only"></a>
   </p>
   <p>
-    <a href="https://github.com/waw1w1/Sunshine/releases"><strong>下载服务端</strong></a> ·
+    <a href="https://github.com/waw1w1/sunbeam/releases"><strong>下载服务端</strong></a> ·
     <a href="https://github.com/waw1w1/moonlight-android/releases">下载 Moonbeam Android</a> ·
     <a href="#quick-start">快速开始</a> ·
-    <a href="https://github.com/waw1w1/Sunshine/issues">反馈问题</a>
+    <a href="https://github.com/waw1w1/sunbeam/issues">反馈问题</a>
   </p>
 </div>
 
@@ -22,7 +22,7 @@ Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立�
 
 ## 快速开始
 
-1. **在电脑上安装 Sunbeam。** 从[发布页](https://github.com/waw1w1/Sunshine/releases)选择 Windows x64 完整离线安装包（`.exe`）。包含虚拟显示器和 HID 键鼠驱动的版本可一次完成安装，无需单独下载驱动。
+1. **在电脑上安装 Sunbeam。** 从[发布页](https://github.com/waw1w1/sunbeam/releases)选择 Windows x64 完整离线安装包（`.exe`）。包含虚拟显示器和 HID 键鼠驱动的版本可一次完成安装，无需单独下载驱动。
 2. **设置管理账号。** 在这台电脑上打开 [Sunbeam 管理页面](https://localhost:47990)，首次使用时设置用户名和密码。
 3. **在手机上配对。** 首次连接建议让两台设备接入同一局域网。打开 Moonbeam，选择电脑。如果没有自动发现，就手动输入电脑的局域网 IP 地址。
 4. **开始串流。** 将 Moonbeam 显示的 PIN 码填入电脑管理页的 PIN 页面。配对成功后，在 Moonbeam 中选择桌面或游戏。
@@ -85,7 +85,7 @@ Windows 版复用采集、编码和诊断资源，精简了安装包中的视频
 
 ## 项目来源与致谢
 
-感谢 [Sunshine](https://github.com/SunshineStream/Sunshine) 和 [Moonlight](https://moonlight-stream.org/) 的开发者与贡献者。Sunbeam 由本项目独立维护和发布，关于本分支的使用问题，请在 [Sunbeam 问题页](https://github.com/waw1w1/Sunshine/issues)反馈。
+感谢 [Sunshine](https://github.com/SunshineStream/Sunshine) 和 [Moonlight](https://moonlight-stream.org/) 的开发者与贡献者。Sunbeam 由本项目独立维护和发布，关于本分支的使用问题，请在 [Sunbeam 问题页](https://github.com/waw1w1/sunbeam/issues)反馈。
 
 | 组件 | 在 Sunbeam 中的用途 |
 | --- | --- |

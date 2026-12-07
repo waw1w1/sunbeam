@@ -29,7 +29,7 @@
         <div class="card-body">
             <h2>{{ $t('resource_card.resources') }}</h2>
             <div class="d-flex flex-wrap gap-2 mt-4">
-                <a class="btn btn-primary" href="https://github.com/waw1w1/Sunshine" target="_blank">
+                <a class="btn btn-primary" href="https://github.com/waw1w1/sunbeam" target="_blank">
                   <SimpleIcon icon="GitHub" :size="18" class="icon"></SimpleIcon>
                   Sunbeam
                 </a>

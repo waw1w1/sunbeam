@@ -6,7 +6,7 @@
           IconSourceFile="@CMAKE_SOURCE_DIR@/sunshine.ico">
     <BootstrapperApplication>
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
-          LicenseUrl="https://github.com/waw1w1/Sunshine/blob/main/LICENSE" />
+          LicenseUrl="https://github.com/waw1w1/sunbeam/blob/main/LICENSE" />
     </BootstrapperApplication>
     <Chain>
       <!-- Burn stages the signed driver on the user's elevated desktop, before the MSI service takes over. -->

@@ -55,14 +55,15 @@ namespace stream {
       const double interval = 1.0 / std::max(1.0, fps);
       const double rate = std::max(0, kbps) * 125.0;
       const double capacity = rate * std::clamp(2.0 * interval, 0.015, 0.08);
-      if (!speed || now - updated > std::chrono::seconds(1)) {
+      if (!speed) {
         balance = capacity;
         updated = now;
       }
       speed = rate;
       ceiling = capacity;
       refill(now);
-      balance = std::max(-capacity, balance - double(data) * wire_bytes);
+      // Cap unused credit in refill(), but charge oversized frames in full even across idle gaps.
+      balance -= double(data) * wire_bytes;
       // Keep a small reserve for a repair arriving before the next frame.
       const double available = balance - rate * interval * 0.04;
       for (int pct = desired; pct > 0 && available >= wire_bytes; --pct) {

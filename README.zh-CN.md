@@ -10,13 +10,17 @@
   </p>
   <p>
     <a href="https://github.com/waw1w1/sunbeam/releases"><strong>下载服务端</strong></a> ·
-    <a href="https://github.com/waw1w1/moonlight-android/releases">下载 Moonbeam Android</a> ·
+    <a href="https://github.com/waw1w1/moonbeam-android/releases">下载 Moonbeam Android</a> ·
     <a href="#quick-start">快速开始</a> ·
     <a href="https://github.com/waw1w1/sunbeam/issues">反馈问题</a>
   </p>
 </div>
 
-Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立维护的开源串流服务端。它运行在 Windows 电脑上，与 [Moonbeam Android](https://github.com/waw1w1/moonlight-android) 配合使用，让远程桌面适应移动设备的屏幕，也让你能在网络波动时查清画面卡在哪里。
+Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立维护的开源串流服务端，运行在 Windows 电脑上。
+
+> **配套客户端要求**
+>
+> 使用超级屏远程控制、按需视频补包、双端串流诊断和退出后自动静音，需要在手机、平板或 Android TV 上安装 [Moonbeam Android](https://github.com/waw1w1/moonbeam-android)。只使用基础串流功能时，也可以使用原版 Moonlight。
 
 <a id="quick-start"></a>
 

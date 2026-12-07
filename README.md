@@ -10,13 +10,15 @@
   </p>
   <p>
     <a href="https://github.com/waw1w1/sunbeam/releases"><strong>Download Sunbeam</strong></a> ·
-    <a href="https://github.com/waw1w1/moonlight-android/releases">Download Moonbeam Android</a> ·
+    <a href="https://github.com/waw1w1/moonbeam-android/releases">Download Moonbeam Android</a> ·
     <a href="#quick-start">Quick start</a> ·
     <a href="https://github.com/waw1w1/sunbeam/issues">Report an issue</a>
   </p>
 </div>
 
-Sunbeam is an independently maintained fork of [Sunshine](https://github.com/SunshineStream/Sunshine), an open-source game streaming host. Pair it with [Moonbeam Android](https://github.com/waw1w1/moonlight-android) to fit your Windows desktop to your device’s screen and track down stutters using data from both ends of the stream.
+Sunbeam is an independently maintained fork of [Sunshine](https://github.com/SunshineStream/Sunshine), an open-source game streaming host for Windows.
+
+> **Client requirement:** Install [Moonbeam Android](https://github.com/waw1w1/moonbeam-android) on your phone, tablet, or Android TV to control Super Screen, request video retransmissions, view diagnostics from both devices, and mute the PC on disconnect. Standard Moonlight clients support basic streaming.
 
 ## Quick start
 

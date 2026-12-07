@@ -1219,8 +1219,14 @@ namespace stream {
     server->map(video_repair_t::type, [](session_t *session, const std::string_view &payload) {
       if (session->config.controlProtocolType == 13) {
         const bool started = session->repair.enabled();
-        if (session->repair.request(payload, video_repair_t::clock::now()) && !started) {
-          BOOST_LOG(info) << "Moonlight video repair enabled";
+        unsigned first = 0;
+        if (session->repair.request(payload, video_repair_t::clock::now(), &first, config::stream.auto_fec ? &session->adaptation.budget : nullptr)) {
+          if (first) {
+            session->adaptation.automatic.request(first);
+          }
+          if (!started) {
+            BOOST_LOG(info) << "Moonlight video repair enabled";
+          }
         }
       }
     });
@@ -1236,7 +1242,10 @@ namespace stream {
       if (!session->diagnostics || !session->diagnostics->record_telemetry(payload)) {
         return;
       }
-      session->adaptation.phone(boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + 48));
+      const auto *words = reinterpret_cast<const unsigned char *>(payload.data());
+      const auto loss = boost::endian::load_big_u32(words + 48);
+      session->adaptation.phone(loss);
+      session->adaptation.automatic.phone(loss, boost::endian::load_big_u32(words + 16), boost::endian::load_big_u32(words + 52));
       if (session->repair.enabled()) {
         const auto stats = session->repair.stats();
         BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired
@@ -1252,6 +1261,7 @@ namespace stream {
         if (evidence->missing_data_packets) {
           session->pacing.report(evidence->insufficient_shards);
           session->adaptation.report(evidence->insufficient_shards);
+          session->adaptation.automatic.block(evidence->missing_data_packets, evidence->insufficient_shards);
         }
         if (session->diagnostics) {
           session->diagnostics->record_client_fec_block(evidence->missing_data_packets, evidence->insufficient_shards);
@@ -1720,6 +1730,7 @@ namespace stream {
     }
 
     BOOST_LOG(info) << "Video sender live modules: " << live::registry.current()->version;
+    std::shared_ptr<const live::modules_t> published, transport;
     fec::fec_t shards {};
     std::vector<uint8_t> payload_new;
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
@@ -1781,7 +1792,11 @@ namespace stream {
       }
 
       diagnostics::pacing_sample_t pacing;
-      pacing.modules = live::registry.current();
+      if (auto active = live::registry.current(); active != published) {
+        published = std::move(active);
+        transport = published->transport(config::stream.packet_pacing);
+      }
+      pacing.modules = transport;
       session->adaptation.observe(dequeued, packets->peek());
       session->adaptation.demand(dequeued, packet->data_size(), session->config.monitor.bitrate);
 
@@ -1795,7 +1810,11 @@ namespace stream {
       // There are 2 bits for FEC block count for a maximum of 4 FEC blocks
       constexpr auto MAX_FEC_BLOCKS = fec::layout_t::max_blocks;
 
-      pacing.protection = session->adaptation.decide(*pacing.modules, config::stream.fec_percentage, packet->is_idr() || packet->after_ref_frame_invalidation, payload.size(), blocksize, session->config.minRequiredFecPackets);
+      const auto &monitor = session->config.monitor;
+      const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
+      // Allow for IPv6/UDP and the optional encryption prefix on every padded shard.
+      const size_t overhead = 48 + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+      pacing.protection = session->adaptation.protect(*pacing.modules, dequeued, config::stream.auto_fec, config::stream.fec_percentage, packet->is_idr() || packet->after_ref_frame_invalidation, payload.size(), blocksize, session->config.minRequiredFecPackets, session->config.video_budget_kbps, overhead, fps);
       auto fecPercentage = pacing.protection.percentage;
 
       const fec::layout_t layout {payload.size(), static_cast<size_t>(blocksize), fecPercentage};
@@ -1852,8 +1871,6 @@ namespace stream {
         // Generic Segmentation Offload on Linux can't do more than 64.
         send_batch_size = std::min<size_t>(64, send_batch_size);
 
-        const auto &monitor = session->config.monitor;
-        const auto fps = monitor.framerateX100 > 0 ? monitor.framerateX100 / 100.0 : monitor.framerate;
         if (session->repair.enabled()) {
           session->repair.configure(pacing.modules->recovery, fps, monitor.bitrate, blocksize, pacing.protection.load, pacing.protection.busy, frame_index, packet->encoded_at.value_or(dequeued), packet->is_idr());
         }
@@ -1869,7 +1886,8 @@ namespace stream {
           const auto data = (it->size() + blocksize - 1) / blocksize;
           total_packets += data + fec::layout_t::parity(data, fecPercentage, session->config.minRequiredFecPackets);
         }
-        const auto [budget, batch] = pacing.modules->plan(fps, monitor.bitrate, packet->data_size(), total_packets, pacing.level, automatic, send_batch_size);
+        const auto [planned, batch] = pacing.modules->plan(fps, monitor.bitrate, packet->data_size(), total_packets, pacing.level, automatic, send_batch_size);
+        const auto budget = config::stream.auto_fec ? video_budget_t::spread(planned, pacing.protection.load, fps, total_packets * (blocksize + overhead), session->config.video_budget_kbps) : planned;
         pacing.budget = budget;
         send_batch_size = batch;
 

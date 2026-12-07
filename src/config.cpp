@@ -815,6 +815,8 @@ namespace config {
     APPS_JSON_PATH,
 
     20,  // fecPercentage
+    false,  // auto_fec
+    true,  // packet_pacing
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
     ENCRYPTION_MODE_OPPORTUNISTIC,  // wan_encryption_mode
@@ -1865,6 +1867,8 @@ namespace config {
 #endif
 
     int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 100});
+    bool_f(vars, "auto_fec", stream.auto_fec);
+    bool_f(vars, "packet_pacing", stream.packet_pacing);
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
 

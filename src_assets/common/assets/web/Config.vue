@@ -126,6 +126,8 @@
         :platform="platform">
       </advanced>
 
+      <weak-network v-if="currentTab === 'weak_network'" :config="config" />
+
       <container-encoders
         :current-tab="currentTab"
         :config="config"
@@ -148,6 +150,7 @@
   import Network from './configs/tabs/Network.vue'
   import Files from './configs/tabs/Files.vue'
   import Advanced from './configs/tabs/Advanced.vue'
+  import WeakNetwork from './configs/tabs/WeakNetwork.vue'
   import AudioVideo from './configs/tabs/AudioVideo.vue'
   import ContainerEncoders from './configs/tabs/ContainerEncoders.vue'
   import {
@@ -199,6 +202,7 @@
       Network,
       Files,
       Advanced,
+      WeakNetwork,
       // They will be accessible via audio-video, container-encoders only.
       AudioVideo,
       ContainerEncoders,
@@ -247,7 +251,7 @@
           Object.keys(tab.options).forEach(key => {
             options.push({
               key: key,
-              label: key.replaceAll('_', ' ').replaceAll(/\b\w/g, l => l.toUpperCase()),
+              label: tab.id === 'weak_network' ? this.$t('config.' + key) : key.replaceAll('_', ' ').replaceAll(/\b\w/g, l => l.toUpperCase()),
               tab: this.$t(tab.nameKey),
               tabId: tab.id
             });
@@ -260,7 +264,10 @@
         const query = this.searchQuery.toLowerCase();
         return this.allConfigOptions.filter(option =>
           option.key.toLowerCase().includes(query) ||
-          option.label.toLowerCase().includes(query)
+          option.label.toLowerCase().includes(query) ||
+          (option.tabId === 'weak_network' && option.tab.toLowerCase().includes(query)) ||
+          (option.key === 'nvenc_split_encode' && this.platform === 'windows' &&
+            (this.$t('config.vt_software_forced') + this.$t('config.nvenc_split_encode')).toLowerCase().includes(query))
         );
       }
     },
@@ -320,6 +327,7 @@
           'network': 'NetworkIcon',
           'files': 'FileCog',
           'advanced': 'Sliders',
+          'weak_network': 'NetworkIcon',
           'nv': 'Gpu',
           'amd': 'Gpu',
           'qsv': 'Gpu',

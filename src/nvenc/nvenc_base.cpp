@@ -721,6 +721,7 @@ namespace NVENC_NAMESPACE {
     assert(registered_input_buffer);
     assert(output_bitstream);
 
+    const auto started = std::chrono::steady_clock::now();
     if (!synchronize_input_buffer()) {
       BOOST_LOG(error) << "NvEnc: failed to synchronize input buffer";
       return {};
@@ -750,11 +751,13 @@ namespace NVENC_NAMESPACE {
     pic_params.outputBitstream = output_bitstream;
     pic_params.completionEvent = registered_event;
 
+    const auto mapped = std::chrono::steady_clock::now();
     if (nvenc_failed(nvenc->nvEncEncodePicture(encoder, &pic_params))) {
       BOOST_LOG(error) << "NvEnc: NvEncEncodePicture() failed: " << last_nvenc_error_string;
       return {};
     }
 
+    const auto submitted = std::chrono::steady_clock::now();
     NV_ENC_LOCK_BITSTREAM lock_bitstream = {.version = NV_ENC_LOCK_BITSTREAM_VER};
     lock_bitstream.outputBitstream = output_bitstream;
     lock_bitstream.doNotWait = registered_event ? 1 : 0;
@@ -769,6 +772,7 @@ namespace NVENC_NAMESPACE {
       return {};
     }
 
+    const auto ready = std::chrono::steady_clock::now();
     auto data_pointer = (uint8_t *) lock_bitstream.bitstreamBufferPtr;
     ::nvenc::nvenc_encoded_frame encoded_frame {
       {data_pointer, data_pointer + lock_bitstream.bitstreamSizeInBytes},
@@ -794,6 +798,9 @@ namespace NVENC_NAMESPACE {
 
     encoder_state.frame_size_logger.collect_and_log(encoded_frame.data.size() / 1000.);
 
+    if (auto ms = encoder_state.timing.record({started, mapped, submitted, ready})) {
+      BOOST_LOG(info) << "NvEnc mean ms: map=" << (*ms)[0] << " submit=" << (*ms)[1] << " wait_output=" << (*ms)[2];
+    }
     return encoded_frame;
   }
 

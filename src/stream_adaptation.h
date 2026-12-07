@@ -14,7 +14,9 @@
 #include <optional>
 
 // local includes
+#include "automatic_fec.h"
 #include "live_modules.h"
+#include "video_budget.h"
 
 namespace stream {
   namespace fec {
@@ -59,6 +61,31 @@ namespace stream {
   class adaptation_t {
   public:
     using clock = std::chrono::steady_clock;  ///< Same time base as the video sender.
+    automatic_fec_t automatic;  ///< Session-local loss and repair observations.
+    video_budget_t budget;  ///< Shared allowance for padded video, parity and selective repairs.
+
+    /** @brief Apply explicit user modes without mixing legacy live FEC expressions into the result. */
+    protection_t protect(const live::modules_t &transport, clock::time_point now, bool auto_fec, int manual, bool priority, size_t bytes, size_t blocksize, int minimum, int kbps, size_t overhead, double fps) {
+      // Keep a fixed 20% comparison baseline in automatic diagnostics, independent of the manual setting.
+      auto result = decide(transport, auto_fec ? 20 : manual, priority, bytes, blocksize, minimum);
+      if (!auto_fec) {
+        return result;
+      }
+      if (!transport.congestion) {
+        result.busy = std::clamp(delay / 15 + backlog * 3, 0.0, 1.0);
+      }
+      const auto data = (bytes + blocksize - 1) / blocksize;
+      const int requested = automatic.update(now, data, result.busy, priority);
+      // The receiver has no usable reference or loss history until the first IDR arrives.
+      const int desired = first_frame && priority ? 20 : video_budget_t::limit(requested, result.load, priority);
+      first_frame = false;
+      const int pct = budget.frame(now, kbps, fps, blocksize + overhead, data, desired, [&](int rate) {
+        return cost(bytes, blocksize, minimum, rate);
+      });
+      result.percentage = pct;
+      result.parity = cost(bytes, blocksize, minimum, pct).value_or(0);
+      return result;
+    }
 
     /** @brief Publish one validated phone frame-loss sample in hundredths of a percent. */
     void phone(std::uint32_t hundredths) {
@@ -237,6 +264,7 @@ namespace stream {
     clock::time_point phone_time {};  ///< Last usable phone sample arrival.
     size_t original_bytes = 0;  ///< Sum of encoder output bytes in the current interval.
     double load = 1, phone_loss = 0;  ///< Filtered sender demand and observed phone loss.
+    bool first_frame = true;  ///< Allow one startup IDR request within the same hard packet budget.
     std::optional<clock::time_point> start;  ///< Beginning of the sender observation interval.
     clock::time_point last_ack {};  ///< Expire stale delay evidence.
     unsigned frames = 0, pending = 0;  ///< Frames and observed sender queue pressure.

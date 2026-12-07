@@ -34,6 +34,7 @@ extern "C" {
 #include "super_screen_session.h"
 #include "sync.h"
 #include "video.h"
+#include "video_budget.h"
 
 namespace asio = boost::asio;
 
@@ -1297,7 +1298,8 @@ namespace rtsp_stream {
 
       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
       // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      if (config::stream.fec_percentage <= 80) {
+      // Automatic protection changes after negotiation and must not inherit the manual bitrate deduction.
+      if (!config::stream.auto_fec && config::stream.fec_percentage <= 80) {
         configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
       }
 
@@ -1310,8 +1312,18 @@ namespace rtsp_stream {
       // traffic (capped at 10% reduction).
       configuredBitrateKbps -= std::min((std::int64_t) 500, configuredBitrateKbps / 10);
 
+      if (config::stream.auto_fec) {
+        config.video_budget_kbps = static_cast<int>(configuredBitrateKbps);
+        configuredBitrateKbps = stream::video_budget_t::encoder_target(configuredBitrateKbps);
+      }
       BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
       config.monitor.bitrate = (int) configuredBitrateKbps;
+    } else if (config::stream.auto_fec) {
+      config.video_budget_kbps = config.monitor.bitrate;
+      config.monitor.bitrate = static_cast<int>(stream::video_budget_t::encoder_target(config.monitor.bitrate));
+    }
+    if (config::stream.auto_fec) {
+      BOOST_LOG(info) << "Auto FEC video budget Kbps=" << config.video_budget_kbps << " encoder Kbps=" << config.monitor.bitrate;
     }
 
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {

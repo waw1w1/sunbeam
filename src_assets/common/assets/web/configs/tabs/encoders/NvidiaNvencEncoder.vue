@@ -8,6 +8,13 @@ const props = defineProps({
 })
 
 const config = ref(props.config)
+
+/** @brief Preserve the server's three split modes and distinguish forced encoding from driver selection. */
+const splitModes = [
+  { value: 'disabled', label: '_common.disabled' },
+  { value: 'driver_decides', label: 'config.nvenc_split_encode_driver_decides_def' },
+  { value: 'enabled', label: 'config.vt_software_forced' },
+]
 </script>
 
 <template>
@@ -28,15 +35,20 @@ const config = ref(props.config)
     </div>
 
     <!-- Split frame encoding -->
-    <div class="mb-3" v-if="platform === 'windows'">
-      <label for="nvenc_split_encode" class="form-label">{{ $t('config.nvenc_split_encode') }}</label>
-      <select id="nvenc_split_encode" class="form-select" v-model="config.nvenc_split_encode">
-        <option value="disabled">{{ $t('_common.disabled') }}</option>
-        <option value="driver_decides">{{ $t('config.nvenc_split_encode_driver_decides_def') }}</option>
-        <option value="enabled">{{ $t('_common.enabled') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.nvenc_split_encode_desc') }}</div>
-    </div>
+    <fieldset v-if="platform === 'windows'" id="nvenc_split_encode" class="mb-3"
+              aria-describedby="nvenc_split_encode_desc">
+      <legend class="form-label float-none fs-6">{{ $t('config.nvenc_split_encode') }}</legend>
+      <div class="d-flex flex-wrap gap-2">
+        <div v-for="mode in splitModes" :key="mode.value" class="form-check form-check-inline mb-0">
+          <input type="radio" class="form-check-input" name="nvenc_split_encode"
+                 :id="'nvenc_split_encode_' + mode.value" :value="mode.value" v-model="config.nvenc_split_encode">
+          <label class="form-check-label" :for="'nvenc_split_encode_' + mode.value">
+            {{ $t(mode.label) }}<template v-if="mode.value === 'enabled'"> ({{ $t('_common.enabled') }})</template>
+          </label>
+        </div>
+      </div>
+      <div id="nvenc_split_encode_desc" class="form-text">{{ $t('config.nvenc_split_encode_desc') }}</div>
+    </fieldset>
 
     <!-- Two-pass mode -->
     <div class="mb-3">

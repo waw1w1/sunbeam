@@ -33,6 +33,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
+#include "nvenc/stage_times.h"
 #include "platform/common.h"
 #include "stream.h"
 #include "stream_diagnostics.h"
@@ -2558,6 +2559,8 @@ namespace video {
       }
     }
 
+    nvenc::stage_times timing;
+    const bool trace_nvenc = dynamic_cast<nvenc_encode_session_t *>(session.get()) != nullptr;
     while (true) {
       bool requested_idr_frame = false;
 
@@ -2578,9 +2581,12 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
+      const auto waiting = std::chrono::steady_clock::now();
+      auto converting = waiting;
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
+          converting = std::chrono::steady_clock::now();
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2588,6 +2594,8 @@ namespace video {
           }
         } else if (!images->running()) {
           break;
+        } else {
+          converting = std::chrono::steady_clock::now();
         }
       }
 
@@ -2605,11 +2613,17 @@ namespace video {
         break;
       }
 
+      const auto encoding = std::chrono::steady_clock::now();
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
 
+      if (trace_nvenc) {
+        if (auto ms = timing.record({waiting, converting, encoding, std::chrono::steady_clock::now()})) {
+          BOOST_LOG(info) << "Video mean ms: wait_image=" << (*ms)[0] << " convert=" << (*ms)[1] << " encode_packet=" << (*ms)[2];
+        }
+      }
       session->request_normal_frame();
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear

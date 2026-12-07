@@ -509,7 +509,7 @@ int main(int argc, char *argv[]) {
       try {
         if (stream::live::registry.refresh(path)) {
           const auto active = stream::live::registry.current();
-          BOOST_LOG(info) << "Live modules active: " << active->version << " pacing=" << bool(active->budget) << " metrics=" << active->metrics.size();
+          BOOST_LOG(info) << "Live modules active: " << active->version << " pacing=" << config::stream.packet_pacing << " auto_fec=" << config::stream.auto_fec << " metrics=" << active->metrics.size();
         }
       } catch (const std::exception &e) {
         BOOST_LOG(warning) << "Live modules rejected: " << e.what() << "; retained " << stream::live::registry.current()->version;

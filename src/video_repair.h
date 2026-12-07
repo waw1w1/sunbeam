@@ -26,6 +26,7 @@
 
 // local includes
 #include "live_modules.h"
+#include "video_budget.h"
 
 namespace stream {
   /** @brief Hold recent wire datagrams only after the client opts in on encrypted control. */
@@ -141,6 +142,7 @@ namespace stream {
         slot.seq = seq;
         slot.time = now;
         slot.attempts = 0;
+        slot.reported = false;
         slot.queued = 0;
         slot.frame = current;
         slot.origin = settings.share ? std::min(origin, now) : now;
@@ -155,8 +157,15 @@ namespace stream {
       }
     }
 
-    /** @brief Admit a client request for a 64-packet sequence range or a zero-mask opt-in. */
-    bool request(std::string_view payload, clock::time_point now) {
+    /**
+     * @brief Admit a repair bitmap or a zero-mask opt-in.
+     * @param payload Client bitmap.
+     * @param now Control arrival time.
+     * @param first_requests Optional count of distinct cached packets requested before admission limits.
+     * @param budget Optional shared wire budget. Cached bytes include encryption but exclude IPv6 and UDP.
+     * @return Whether the request was well formed.
+     */
+    bool request(std::string_view payload, clock::time_point now, unsigned *first_requests = nullptr, video_budget_t *budget = nullptr) {
       if (payload.size() != 12 || payload[0] != 1 || payload[1] != 0) {
         return false;
       }
@@ -185,6 +194,10 @@ namespace stream {
           ++counters.late;
           continue;
         }
+        if (!slot.reported && first_requests) {
+          ++*first_requests;
+          slot.reported = true;
+        }
         if (slot.attempts >= 2 || (slot.attempts && now - slot.last < (settings.share ? retry : std::chrono::milliseconds(4))) || (settings.share && (slot.queued || abandoned(slot.frame)))) {
           ++counters.redundant;
           continue;
@@ -193,7 +206,7 @@ namespace stream {
           ++counters.full;
           continue;
         }
-        if (settings.share ? credit < 100 : tokens < 3) {
+        if ((settings.share ? credit < 100 : tokens < 3) || (budget && !budget->repair(now, slot.bytes.size() + 48))) {
           ++counters.limited;
           continue;
         }
@@ -299,6 +312,7 @@ namespace stream {
       std::string bytes;  ///< Complete original wire data.
       unsigned queued = 0;  ///< Outstanding work for this generation.
       unsigned attempts = 0;  ///< Admitted requests for this packet.
+      bool reported = false;  ///< Count each cache generation once even when a repair is retried.
       clock::time_point last {};  ///< Last admission for duplicate suppression.
     };
 

@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import PlatformLayout from '../../PlatformLayout.vue'
 import Checkbox from '../../Checkbox.vue'
 
@@ -10,6 +10,7 @@ const props = defineProps({
 })
 
 const config = ref(props.config)
+const automatic = computed(() => /^(1|true|yes|on|enable|enabled)$/i.test(String(config.value.auto_fec).trim()))
 </script>
 
 <template>
@@ -17,8 +18,9 @@ const config = ref(props.config)
     <!-- FEC Percentage -->
     <div class="mb-3">
       <label for="fec_percentage" class="form-label">{{ $t('config.fec_percentage') }}</label>
-      <input type="number" class="form-control" id="fec_percentage" placeholder="20" min="0" max="100" v-model="config.fec_percentage" />
-      <div class="form-text">{{ $t('config.fec_percentage_desc') }}</div>
+      <input type="number" class="form-control" id="fec_percentage" placeholder="20" min="0" max="100" :disabled="automatic" v-model="config.fec_percentage" />
+      <div class="form-text" v-if="automatic">{{ $t('config.category_weak_network') }} → {{ $t('config.auto_fec') }} · {{ $t('_common.enabled') }}</div>
+      <div class="form-text" v-else>{{ $t('config.fec_percentage_desc') }}</div>
     </div>
 
     <!-- Quantization Parameter -->

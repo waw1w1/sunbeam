@@ -151,6 +151,27 @@ namespace stream::live {
     repair_policy_t recovery;  ///< Per-session scheduler settings sampled at frame boundaries.
     bool log = true;  ///< Emit completed windows to the local log.
 
+    /**
+     * @brief Apply the two user controls once per published policy, retaining repair and metrics.
+     * @param pacing Enable the profile's spread or the built-in adaptive window.
+     * @return Immutable transport settings without legacy percentage overrides.
+     */
+    std::shared_ptr<const modules_t> transport(bool pacing) const {
+      auto out = std::make_shared<modules_t>(*this);
+      out->fec_pct.reset();
+      out->fec_extra.reset();
+      out->key_bonus.reset();
+      if (!pacing) {
+        out->budget.reset();
+        out->batch.reset();
+        out->smooth.reset();
+      } else if (!out->budget) {
+        std::istringstream fallback("auto_us 3000 min");
+        out->budget.emplace(fallback, network);
+      }
+      return out;
+    }
+
     /** @brief Accept only short labels safe to include in diagnostics. */
     static bool label(const std::string &s) {
       return !s.empty() && s.size() <= 48 && s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;

@@ -108,6 +108,14 @@
     }
   },
   {
+    "id": "weak_network",
+    "nameKey": "config.category_weak_network",
+    "options": {
+      "auto_fec": "disabled",
+      "packet_pacing": "enabled"
+    }
+  },
+  {
     "id": "nv",
     "nameKey": "config.category_nvidia_nvenc_encoder",
     "options": {

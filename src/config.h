@@ -265,7 +265,9 @@ namespace config {
 
     std::string file_apps;  ///< Path to the configured applications file.
 
-    int fec_percentage;  ///< Percentage of forward-error-correction packets to add to the stream (0-100); 0 disables FEC.
+    int fec_percentage;  ///< Manual parity percentage, retained while automatic protection is active.
+    bool auto_fec;  ///< Estimate per-session protection from receiver feedback instead of the manual percentage.
+    bool packet_pacing;  ///< Spread packet batches independently of parity and repair scheduling.
 
     // Video encryption settings for LAN and WAN streams
     int lan_encryption_mode;  ///< Video encryption policy for LAN clients.

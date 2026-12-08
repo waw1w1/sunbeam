@@ -108,6 +108,17 @@
     "working_dir_desc": "Le répertoire de démarrage qui doit être passé au processus. Par exemple, certaines applications utilisent le répertoire de démarrage \n pour rechercher des fichiers de configuration. Si non défini, Sunshine utilisera par défaut le répertoire parent de la commande"
   },
   "config": {
+    "ddns": {
+      "onChange": "Actualiser au changement d’IP",
+      "onChangeHint": "Vérification au démarrage de Sunbeam et à chaque changement d’adresse. Le processus se ferme après chaque essai et réessaie en cas d’échec. Toutes les adresses doivent provenir des interfaces réseau. Désactivez pour des contrôles périodiques.",
+      "watching": "Surveillance des adresses IP",
+      "checkingNow": "Vérification DNS",
+      "retryScheduled": "Nouvel essai en attente",
+      "noAddress": "Aucune adresse utilisable",
+      "timedOut": "Délai dépassé",
+      "addressChanged": "Adresse de l’interface modifiée",
+      "watchFailed": "Vérifiez ddns-once.exe ou utilisez les contrôles périodiques."
+    },
     "adapter_name": "Nom de l'adaptateur",
     "adapter_name_desc_linux_1": "Spécifiez manuellement un GPU à utiliser pour la capture.",
     "adapter_name_desc_linux_2": "pour trouver tous les appareils capables d'utiliser l'interface VAAPI",

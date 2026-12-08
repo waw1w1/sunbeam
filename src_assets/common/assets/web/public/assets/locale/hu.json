@@ -108,6 +108,17 @@
     "working_dir_desc": "A folyamatnak átadandó munkakönyvtár. Például egyes alkalmazások a munkakönyvtárban keresik a konfigurációs fájlokat. Ha nincs beállítva, a Sunshine a parancs szülőkönyvtárát használja alapértelmezettként"
   },
   "config": {
+    "ddns": {
+      "onChange": "Frissítés IP-változáskor",
+      "onChangeHint": "Ellenőrzés a Sunbeam indításakor és címváltozáskor. A folyamat ezután leáll, hiba esetén újra próbálkozik. Minden címet hálózati adapterről kell lekérni. Kikapcsolva időszakosan ellenőriz.",
+      "watching": "IP-változások figyelése",
+      "checkingNow": "DNS ellenőrzése",
+      "retryScheduled": "Várakozás az újrapróbálkozásra",
+      "noAddress": "Nincs használható cím",
+      "timedOut": "Időtúllépés",
+      "addressChanged": "Az adapter címe megváltozott",
+      "watchFailed": "Ellenőrizze a ddns-once.exe fájlt, vagy váltson időszakos ellenőrzésre."
+    },
     "adapter_name": "Adapter neve",
     "adapter_name_desc_linux_1": "Kézileg megadható, melyik GPU-t használja a rögzítéshez.",
     "adapter_name_desc_linux_2": "az összes VAAPI-képes eszköz megtalálásához",

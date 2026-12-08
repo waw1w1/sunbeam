@@ -19,6 +19,147 @@
 
 using namespace std::chrono_literals;
 
+/** @brief A healthy receiver can reach zero, while missing or stale telemetry cannot. */
+TEST(VideoPacing, AutomaticFecRequiresContinuousFeedbackBeforeZero) {
+  stream::automatic_fec_t fec;
+  const auto start = stream::automatic_fec_t::clock::time_point {10s};
+  EXPECT_EQ(10, fec.update(start, 100, 0, false));
+  for (int i = 1; i <= 300; ++i) {
+    if (i % 10 == 1) {
+      fec.phone(0, 120, 5);
+    }
+    const auto rate = fec.update(start + i * 100ms, 100, 0, false);
+    if (i < 300) {
+      EXPECT_GT(rate, 0);
+    } else {
+      EXPECT_EQ(0, rate);
+    }
+  }
+  EXPECT_EQ(10, fec.update(start + 30s, 100, 0, true));
+  for (int i = 301; i <= 325; ++i) {
+    fec.phone(0, 0, 0);
+    fec.phone(0, 50, 2000);
+    fec.phone(10001, 50, 0);
+    fec.update(start + i * 100ms, 100, 0, false);
+  }
+  EXPECT_EQ(10, fec.update(start + 32600ms, 100, 0, false));
+}
+
+/** @brief Loss rises in one interval and overlapping feedback never counts the same gap twice. */
+TEST(VideoPacing, AutomaticFecSeparatesLossFromCongestion) {
+  using control = stream::automatic_fec_t;
+  EXPECT_EQ(0, control::target(0));
+  EXPECT_EQ(3, control::target(0.001));
+  EXPECT_EQ(5, control::target(0.005));
+  EXPECT_EQ(10, control::target(0.01));
+  EXPECT_EQ(15, control::target(0.03));
+  EXPECT_EQ(25, control::target(0.05));
+  EXPECT_EQ(40, control::target(0.1));
+  EXPECT_EQ(60, control::target(0.8));
+  control fec;
+  const auto t = control::clock::time_point {1s};
+  fec.update(t, 100, 0, false);
+  fec.block(4, false);
+  fec.request(4);
+  EXPECT_EQ(25, fec.update(t + 100ms, 100, 0, false));
+  fec.request(30);
+  EXPECT_EQ(60, fec.update(t + 200ms, 100, 0, false));
+  EXPECT_EQ(60, fec.update(t + 300ms, 100, 0, false));
+  EXPECT_EQ(10, fec.update(t + 400ms, 100, 1, false));
+  EXPECT_EQ(10, fec.update(t + 2s, 1000, 0, false));
+  fec.block(1, true);
+  EXPECT_EQ(15, fec.update(t + 2100ms, 100, 0, false));
+  fec.phone(400, 100, 10);
+  EXPECT_EQ(40, fec.update(t + 2200ms, 100, 0, false));
+  fec.request(12);
+  EXPECT_EQ(60, fec.update(t + 2300ms, 100, 0, false));
+}
+
+/** @brief User controls take precedence over legacy formulas without disabling the repair scheduler. */
+TEST(VideoPacing, UserSwitchesOverrideLiveFormulasIndependently) {
+  const auto profile = stream::live::modules_t::compile("v1 test\nbudget_us 2000\nbatch 1\nsmooth 1\nfec_extra 40\nfec_pct 1\nkey_bonus 15\nrepair_auto 52 45 12 4");
+  const auto now = stream::adaptation_t::clock::now();
+  for (bool pacing : {false, true}) {
+    const auto policy = profile->transport(pacing);
+    EXPECT_EQ(policy->recovery.share, 52u);
+    EXPECT_EQ(policy->smooth.has_value(), pacing);
+    const auto [budget, batch] = policy->plan(120, 50000, 12000, 20, 1, 1ms, 30);
+    EXPECT_EQ(budget, pacing ? 2ms : 0ms);
+    EXPECT_EQ(batch, pacing ? 1u : 30u);
+    stream::adaptation_t controller;
+    EXPECT_EQ(20, controller.protect(*policy, now, true, 0, true, 12000, 1200, 0, 50000, 48, 120).percentage);
+    for (int manual : {0, 20, 100}) {
+      EXPECT_EQ(manual, controller.protect(*policy, now, false, manual, true, 12000, 1200, 0, 0, 48, 120).percentage);
+      EXPECT_EQ(10, controller.protect(*policy, now, true, manual, true, 12000, 1200, 0, 50000, 48, 120).percentage);
+    }
+    const auto large = controller.protect(*policy, now + 2s, true, 0, false, 960 * 1200, 1200, 0, 800000, 48, 120);
+    EXPECT_GT(large.percentage, 0);
+    EXPECT_LT(large.percentage, 10);
+    EXPECT_EQ(controller.protect(*policy, now + 4s, true, 0, false, 1100 * 1200, 1200, 0, 800000, 48, 120).percentage, 0);
+  }
+  const auto fallback = stream::live::modules_t {}.transport(true);
+  EXPECT_EQ(fallback->plan(60, 1000, 2000, 15, 0, 6ms, 20).first, 3ms);
+}
+
+/** @brief Loss cannot increase traffic indefinitely on a saturated path with stable RTT. */
+TEST(VideoPacing, HoldsBackParityAndOnlySpreadsHeavyPacedFrames) {
+  using budget = stream::video_budget_t;
+  EXPECT_EQ(40000, budget::encoder_target(50000));
+  EXPECT_EQ(0, budget::encoder_target(0));
+  EXPECT_EQ(60, budget::limit(60, 0.4, false));
+  EXPECT_EQ(0, budget::limit(60, 1.13, false));
+  EXPECT_EQ(10, budget::limit(60, 1.13, true));
+  EXPECT_EQ(0, budget::limit(0, 0.4, false));
+  EXPECT_EQ(0us, budget::spread(0us, 1, 120, 100000, 50000));
+  EXPECT_EQ(2ms, budget::spread(2ms, 0.5, 120, 100000, 50000));
+  EXPECT_EQ(2ms, budget::spread(2ms, 1, 120, 100000, 0));
+  EXPECT_EQ(6ms, budget::spread(2ms, 1, 120, 100000, 50000));
+  EXPECT_EQ(12ms, budget::spread(2ms, 1, 30, 100000, 50000));
+  EXPECT_EQ(4ms, budget::spread(2ms, 1, 60, 25000, 50000));
+}
+
+/** @brief Reserve complete padded packets, including minimum parity, and never double-spend repair credit. */
+TEST(VideoPacing, SharesWireCreditAcrossFramesAndRepairs) {
+  stream::video_budget_t budget;
+  const auto t = stream::video_budget_t::clock::time_point {1s};
+  const auto cost = [](int pct) {
+    return stream::adaptation_t::cost(15000, 1000, 2, pct);
+  };
+  EXPECT_FALSE(budget.repair(t, 1000));
+  // 8 Mbps, 100 fps: 20 kB burst credit, 15 kB data, 400 B reserve, four affordable parity shards.
+  EXPECT_EQ(26, budget.frame(t, 8000, 100, 1000, 15, 60, cost));
+  EXPECT_TRUE(budget.repair(t, 1000));
+  EXPECT_FALSE(budget.repair(t, 1));
+  EXPECT_TRUE(budget.repair(t + 1ms, 1000));
+  EXPECT_FALSE(budget.repair(t, 1));
+  EXPECT_EQ(0, budget.frame(t + 17ms, 8000, 100, 1000, 15, 1, cost));
+  EXPECT_EQ(0, budget.frame(t + 17ms, 8000, 100, 1000, 100, 60, cost));
+  EXPECT_FALSE(budget.repair(t + 18ms, 1));
+  EXPECT_EQ(26, budget.frame(t + 2s, 8000, 100, 1000, 15, 60, cost));
+  EXPECT_FALSE(budget.repair(t + 2s, 1001));
+}
+
+/** @brief An oversized frame must repay its full wire cost before parity or repairs resume. */
+TEST(VideoPacing, RepaysOversizedFrameBeforeExtraTraffic) {
+  stream::video_budget_t budget;
+  const auto t = stream::video_budget_t::clock::time_point {1s};
+  const auto cost = [](int) {
+    return std::optional<size_t> {1};
+  };
+  // At 1 kB/ms, 100 kB of data consumes the initial 20 kB and leaves 80 ms of debt.
+  EXPECT_EQ(0, budget.frame(t, 8000, 100, 1000, 100, 1, cost));
+  EXPECT_FALSE(budget.repair(t + 21ms, 1000));
+  EXPECT_EQ(0, budget.frame(t + 30ms, 8000, 100, 1000, 1, 1, cost));
+  EXPECT_FALSE(budget.repair(t + 81ms, 1));
+  EXPECT_TRUE(budget.repair(t + 82ms, 1000));
+
+  // At 100 B/ms, even a one-second idle gap cannot repay this frame.
+  stream::video_budget_t slow;
+  EXPECT_EQ(0, slow.frame(t, 800, 100, 1000, 120, 1, cost));
+  EXPECT_EQ(0, slow.frame(t + 1100ms, 800, 100, 1000, 1, 1, cost));
+  EXPECT_TRUE(slow.repair(t + 1200ms, 1000));
+}
+
 /** @brief Verify the byte-aligned split and minimum parity at every block boundary. */
 TEST(VideoPacing, LayoutMatchesLegacyPacketizer) {
   for (int pct : {0, 1, 20, 55, 100}) {

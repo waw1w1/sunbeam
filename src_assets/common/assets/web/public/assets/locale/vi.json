@@ -108,6 +108,17 @@
     "working_dir_desc": "Thư mục làm việc cần được truyền vào quá trình. Ví dụ, một số ứng dụng sử dụng thư mục làm việc để tìm kiếm các tệp cấu hình. Nếu không được thiết lập, Sunshine sẽ mặc định sử dụng thư mục cha của lệnh."
   },
   "config": {
+    "ddns": {
+      "onChange": "Cập nhật khi IP thay đổi",
+      "onChangeHint": "Kiểm tra khi Sunbeam khởi động và khi địa chỉ thay đổi. Tiến trình kết thúc sau mỗi lần kiểm tra và thử lại nếu lỗi. Mọi địa chỉ phải lấy từ bộ điều hợp mạng. Tắt để kiểm tra định kỳ.",
+      "watching": "Đang theo dõi thay đổi IP",
+      "checkingNow": "Đang kiểm tra DNS",
+      "retryScheduled": "Đang chờ thử lại",
+      "noAddress": "Không có địa chỉ khả dụng",
+      "timedOut": "Hết thời gian chờ",
+      "addressChanged": "Địa chỉ mạng đã thay đổi",
+      "watchFailed": "Kiểm tra ddns-once.exe hoặc bật kiểm tra định kỳ."
+    },
     "adapter_name": "Adapter Name",
     "adapter_name_desc_linux_1": "Chọn GPU cụ thể để sử dụng cho quá trình capture.",
     "adapter_name_desc_linux_2": "Tìm tất cả các thiết bị hỗ trợ VAAPI",

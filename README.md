@@ -12,11 +12,14 @@
     <a href="https://github.com/waw1w1/sunbeam/releases"><strong>Download Sunbeam</strong></a> ·
     <a href="https://github.com/waw1w1/moonbeam-android/releases">Download Moonbeam Android</a> ·
     <a href="#quick-start">Quick start</a> ·
+    <a href="#ddns">Dynamic DNS</a> ·
     <a href="https://github.com/waw1w1/sunbeam/issues">Report an issue</a>
   </p>
 </div>
 
 Sunbeam is an independently maintained fork of [Sunshine](https://github.com/SunshineStream/Sunshine), an open-source game streaming host for Windows.
+
+**[ddns-go is built in](#ddns).** When your home IP address changes, Sunbeam can update your DNS records automatically. Keep using the same hostname to connect from outside your home network.
 
 > **Client requirement:** Install [Moonbeam Android](https://github.com/waw1w1/moonbeam-android) on your phone, tablet, or Android TV to control Super Screen, request video retransmissions, view diagnostics from both devices, and mute the PC on disconnect. Standard Moonlight clients support basic streaming.
 
@@ -33,17 +36,17 @@ Sunbeam is an independently maintained fork of [Sunshine](https://github.com/Sun
 
 ### 🖥️ Super Screen
 
-Super Screen creates a virtual desktop for your streaming session. For example, you can use a 4:3 desktop on a 4:3 tablet even when your PC is connected to a 16:9 monitor.
+Super Screen requires the MttVDD virtual display driver. When enabled, Sunbeam creates a virtual display for the stream. For example, you can use a 4:3 desktop on a 4:3 tablet even when your PC has a 16:9 monitor.
 
 - Match the host display or the client screen, or choose a custom resolution and refresh rate.
-- In exclusive mode, the physical displays go dark. When you disconnect, Sunbeam tries to restore the original display layout.
+- After a successful switch, Windows sends the desktop only to the virtual display. When you disconnect, Sunbeam tries to restore the original display layout.
 - After pairing, open **More → Super Screen** in Moonbeam’s host menu. During a stream, tap the floating button and choose **Display → Super Screen** to switch modes.
 
 You can set the desktop resolution and video resolution independently. If you change the desktop refresh rate during a session, reconnect to negotiate a new target video frame rate.
 
 ### ⌨️ Virtual HID keyboard and mouse
 
-Connect a keyboard and mouse to your phone or tablet. Sunbeam can send standard keystrokes, relative mouse movement, button clicks, and horizontal and vertical scrolling through virtual HID devices on Windows. Unicode text and native touch input continue to use their existing input paths.
+With the VHF driver installed and keyboard and mouse input enabled, Sunbeam tries to send standard keystrokes, relative mouse movement, button clicks, and horizontal and vertical scrolling through virtual HID devices. It falls back to the existing input path if the driver is unavailable. Unicode text and native touch input continue to use their existing paths.
 
 ### 📶 Streaming on unreliable networks
 
@@ -52,20 +55,27 @@ Open **Configuration → Weak Network Optimization** in the web interface to con
 | Feature | How it works |
 | --- | --- |
 | Packet Pacing | Spreads video packets over time to reduce traffic spikes during large scene changes. Enabled by default. |
-| Automatic FEC | Adjusts forward error correction based on missing packets, retransmissions, and client feedback. Disabled by default. When enabled, it overrides the manual FEC percentage. |
+| Automatic FEC | Adjusts redundancy based on missing packets, retransmission requests, and sender load. Disabled by default. When enabled, it overrides the manual FEC percentage. |
 | On-demand retransmission | Moonbeam reports missing packets. Sunbeam resends them when bandwidth and timing allow. |
-| Bandwidth management | Shares the available bandwidth between video, error correction, and retransmissions to leave room for upcoming frames. |
-| Live updates | Switch recovery strategies during a stream without restarting Sunbeam. |
+| Bandwidth management | With automatic FEC enabled, video, parity, and retransmissions share a budget based on the target video bitrate to limit the impact of repairs on upcoming frames. |
+| Live updates | Advanced users can replace `config/stream.live` during a stream. Validated changes can take effect on subsequent frames. See [live stream modules](docs/live_stream_modules.md). |
 
-If the picture freezes, open **Troubleshooting → Stream diagnostics**. Compare capture, encoding, and transmission on the PC with packet arrivals and frame submissions on the client over the same time window. The client’s frame loss percentage and the network’s packet loss rate measure different things.
+Open **Troubleshooting → Stream diagnostics** to review capture, encoding, and transmission times on the PC. With a Moonbeam Android build that reports diagnostics, you can also compare packet arrivals and frame submissions over the same time window. Client frame loss and network packet loss measure different things.
+
+<a id="ddns"></a>
+
+### 🌐 Dynamic DNS
+
+Under **Configuration → DDNS Go**, select your DNS provider and enter your credentials and hostname. Sunbeam updates the DNS record when your public IP changes, so you can keep using the same hostname in Moonbeam.
+
+- If all addresses come from local network adapters, enable **Update on IP change**. Sunbeam checks at startup and one second after the last address change notification. The updater exits after each check.
+- Turn this option off or use a public IP service to check at the configured interval.
+
+DDNS does not open ports or bypass carrier-grade NAT. For IPv6 streaming, enable both address families under **Configuration → Network** and make sure the client network supports IPv6.
 
 ### 🔇 Mute the PC on disconnect
 
-If you play remotely with headphones, enable mute on disconnect in Moonbeam. When the stream ends, Sunbeam mutes the PC’s default playback device so audio won’t suddenly play through its speakers.
-
-### ⚙️ Encoding and performance
-
-The Windows build reuses capture, encoding, and diagnostic resources, bundles a smaller set of video encoding components, and offers additional NVIDIA NVENC controls. Available codecs, resolutions, and frame rates depend on the host GPU, the client decoder, and network conditions.
+Enable **Mute the PC when streaming ends** in Moonbeam. When the last audio capture session ends, Sunbeam follows that session’s preference and attempts to mute the default Windows playback device after restoring audio routing. It skips this step when external audio management is enabled.
 
 ## Client compatibility
 
@@ -74,7 +84,7 @@ Standard Moonlight clients support basic streaming. For remote Super Screen cont
 | Feature | Moonlight | Moonbeam Android |
 | --- | :---: | :---: |
 | Desktop and game streaming | ✅ | ✅ |
-| Host-side virtual HID keyboard and mouse | ✅ | ✅ |
+| Host-side virtual HID keyboard and mouse (driver required) | ✅ | ✅ |
 | Host-side packet pacing | ✅ | ✅ |
 | Remote Super Screen controls | — | ✅ |
 | On-demand video retransmission | — | ✅ |
@@ -89,6 +99,7 @@ Thanks to the developers and contributors of [Sunshine](https://github.com/Sunsh
 
 | Component | Role in Sunbeam |
 | --- | --- |
+| [ddns-go](https://github.com/jeessy2/ddns-go) | Thanks to jeessy and the project contributors for dynamic DNS support. Scheduled checks use the official executable. Sunbeam’s [ddns-once](tools/ddns-once) helper uses the unmodified upstream Go module for address changes. |
 | [Virtual Display Driver 25.7.23](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23) | Provides the MttVDD virtual display driver for Super Screen. See the [license](cmake/packaging/MttVDD-LICENSE.txt). |
 | [Nonary/libvirtualgamepad v0.1.0-beta.10](https://github.com/Nonary/libvirtualgamepad/tree/5a3e4d222dd0b87556d4c564eb58b450ab579fb0) | Connects Sunbeam to virtual HID keyboards and mice on Windows. |
 | [Vibeshine 2.18.9](https://github.com/Nonary/vibeshine/releases/tag/2.18.9) | Supplies the signed VHF driver (0.1.0.92) and device setup utility. |
@@ -96,6 +107,10 @@ Thanks to the developers and contributors of [Sunshine](https://github.com/Sunsh
 libvirtualgamepad is distributed under the [MIT License](https://github.com/Nonary/libvirtualgamepad/blob/5a3e4d222dd0b87556d4c564eb58b450ab579fb0/LICENSE). Installers that bundle the VHF driver include the full license text and the following copyright notice in `ThirdParty-VHF.txt`.
 
 > Copyright (c) 2026 Chase Payne
+
+ddns-go is distributed under the [MIT License](NOTICE). The Windows package includes the full license and copyright notice in `tools/ddns-go-LICENSE.txt`. You can also read them offline under **About Sunbeam** on the web interface home page.
+
+> Copyright (c) 2020 jeessy
 
 ## License
 

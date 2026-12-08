@@ -108,6 +108,17 @@
     "working_dir_desc": "Pracovní adresář, který má být předán procesu. Některé aplikace například používají pracovní adresář k vyhledávání konfiguračních souborů. Pokud není nastaven, bude Sunshine implicitně nastaven na nadřazený adresář příkazu"
   },
   "config": {
+    "ddns": {
+      "onChange": "Aktualizovat při změně IP",
+      "onChangeHint": "Kontrola při spuštění Sunbeam a změně adresy. Proces po kontrole skončí a při chybě pokus zopakuje. Všechny adresy musí pocházet ze síťových adaptérů. Vypnutím zapnete pravidelné kontroly.",
+      "watching": "Sledování změn IP",
+      "checkingNow": "Kontrola DNS",
+      "retryScheduled": "Čekání na další pokus",
+      "noAddress": "Žádná dostupná adresa",
+      "timedOut": "Vypršel časový limit",
+      "addressChanged": "Adresa adaptéru se změnila",
+      "watchFailed": "Zkontrolujte ddns-once.exe nebo zapněte pravidelné kontroly."
+    },
     "adapter_name": "Název adaptéru",
     "adapter_name_desc_linux_1": "Ruční zadání GPU, která se má použít pro snímání.",
     "adapter_name_desc_linux_2": "najít všechna zařízení schopná VAAPI",

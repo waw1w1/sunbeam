@@ -241,6 +241,21 @@ TEST_F(ConfigPersistenceTest, ParsesFp16SdrGammaEncodedOption) {
   EXPECT_FALSE(config::video.fp16_sdr_gamma_encoded);
 }
 
+/** @brief Automatic FEC and pacing are independent and preserve the manual value. */
+TEST_F(ConfigPersistenceTest, ParsesIndependentNetworkControls) {
+  const auto apps = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps.string();
+  config::apply_config_for_test("auto_fec = enabled\npacket_pacing = disabled\nfec_percentage = 0\n");
+  EXPECT_TRUE(config::stream.auto_fec);
+  EXPECT_FALSE(config::stream.packet_pacing);
+  EXPECT_EQ(0, config::stream.fec_percentage);
+  config::apply_config_for_test("auto_fec = disabled\npacket_pacing = enabled\nfec_percentage = 20\n");
+  EXPECT_FALSE(config::stream.auto_fec);
+  EXPECT_TRUE(config::stream.packet_pacing);
+  EXPECT_EQ(20, config::stream.fec_percentage);
+}
+
 /**
  * @brief Verify the DSCP tagging option parses enabled and disabled values.
  */

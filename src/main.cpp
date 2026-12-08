@@ -43,6 +43,7 @@
 #include "nvhttp.h"
 #include "platform/permissions.h"
 #ifdef _WIN32
+  #include "platform/windows/ddns.h"
   #include "platform/windows/misc.h"
 #endif
 #include "process.h"
@@ -487,6 +488,10 @@ int main(int argc, char *argv[]) {
 
     return -1;
   }
+
+#ifdef _WIN32
+  ddns::start();
+#endif
 
   std::unique_ptr<platf::deinit_t> mDNS;
   auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {

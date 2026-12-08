@@ -5,8 +5,8 @@ It coalesces bursts of changes and rechecks the file every ten seconds in case a
 If directory notifications are unavailable, the host polls every 250 ms.
 The sender pins a validated immutable bundle for one frame. It keeps the socket,
 encoder, original rate guard, FEC, and session feedback state across updates.
-A missing file at startup uses original sending. A missing or rejected update
-leaves the running version alone. Publish Original explicitly to disable pacing.
+A missing or rejected update retains the last accepted policy. The Weak Network
+settings control FEC and packet pacing independently. See [configuration](configuration.md#auto_fec).
 No Moonlight changes are required.
 
 ## Publish from PowerShell
@@ -39,8 +39,9 @@ metric waited_percent waited 100 * sent /
 metric insufficient_per_1000_sent insufficient 1000 * sent /
 ```
 
-Use exactly one of `original` and `budget_us EXPRESSION`. Original keeps the
-existing batch size and adds no waits. Omit `batch` in adaptive mode to calculate
+Use exactly one of `original` and `budget_us EXPRESSION`. With pacing enabled,
+Original and an absent file use a built-in spread capped at 3 ms. Disable packet
+pacing in the web UI to remove extra waits. Omit `batch` in adaptive mode to calculate
 it from the new budget. Keep the network lines unchanged for diagnostics-only
 updates. Each bundle replaces the complete policy. Lines starting with # are comments.
 
@@ -70,38 +71,16 @@ stages and protocol changes still require a host rebuild and restart.
 
 ## Automatic network protection
 
-Run `./tools/stream-live.ps1 -Mode Automatic` to publish the four live rules
-from `tools/automatic.live`. Original restores fixed FEC and no extra pacing.
-Adaptive retains the earlier four-level pacing experiment. Use -Bundle for
-custom policies and -Mode Rollback for the previous accepted bundle.
+The sender applies the Weak Network controls to each published bundle. It accepts
+legacy `fec_pct`, `fec_extra` and `key_bonus` for compatibility but ignores them.
+Automatic FEC uses per-session receiver evidence and manual mode uses the saved
+percentage directly. Automatic mode compares against a fixed 20% baseline for
+`static_parity_packets`. A bundle cannot switch modes or restore disabled pacing.
 
-All four directives are optional and compiled with the rest of the bundle.
-The sender evaluates them before splitting a frame into FEC blocks.
-Replace any expression and republish without reconnecting. The sender retains
-its observations across policy changes. Give feedback several seconds to settle.
-
-| Directive | Output | When omitted |
-| --- | --- | --- |
-| congestion | A score from 0 to 1 | Zero |
-| smooth | A continuous fraction of the 72% spread ceiling, used by budget_us auto_us | Legacy levels when pacing is enabled |
-| fec_pct | Ordinary parity as a percentage of data packets, bounded to half through all of the configured rate | Configured rate, or 85% of it to fund standalone key_bonus |
-| key_bonus | Up to 30 extra percentage points above configured FEC for IDR and reference recovery frames | Same policy as ordinary frames |
-
-All expressions can read base (configured FEC percent), delay (filtered excess
-control RTT in milliseconds), backlog (fraction of dequeues with another frame
-pending), deficit and repair (reported insufficient and recoverable blocks per
-frame, respectively). The last two are partial feedback, bounded to one and
-smoothed every half second with a minimum denominator of eight frames. Silence
-decays the evidence. It does not prove lossless reception. RTT samples expire
-after three seconds. The other three directives also read busy, the congestion
-result. This is a heuristic and cannot identify the actual bottleneck.
-
-Zero configured FEC stays disabled. The host reserves at most 128 saved parity
-packets per client and spends them on priority frames. Costs include per-block
-rounding and negotiated minimum parity. An increase that would require a fifth
-block is reduced. Credit may cross a five-second window, so compare totals over
-an entire run. Switching to Original clears credit. The encoder bitrate stays
-unchanged. This guard does not cap instantaneous traffic.
+The `congestion` expression estimates pressure from excess RTT and queue backlog.
+The `smooth` expression controls spread when pacing is enabled. Both can read
+`deficit`, `repair`, `delay`, `backlog` and `base`. The sender retains its observations
+across policy changes. Packet rounding and client minima affect the actual overhead.
 
 The network object in each diagnostic window contains average busy and strength,
 ordinary_pct and priority_pct (requested rates before minimum parity), priority
@@ -153,23 +132,8 @@ The local log's Video repair totals are cumulative per client. Only client
 telemetry can establish actual delivered frames. A group that never arrives
 cannot be identified by a per-group bitmap alone.
 
-The optional live formula `fec_extra` is evaluated after ordinary and priority
-allocation. Its result adds 0–40 percentage points above the selected parity
-rate, capped at 100% and at four valid blocks. It is disabled for a zero FEC
-configuration. This deliberately exceeds the static parity budget without
-changing the negotiated encoder bitrate. It costs additional traffic. For
-example, `fec_pct base` plus `fec_extra 20` raises a 20% base to 40% (before
-rounding). Do not change the negotiated FEC config to run this experiment.
-Examine received frame counts, report sequence gaps, render gaps, RTT and
-the parity packet total before keeping higher redundancy.
-
-Use `./tools/stream-live.ps1 -Mode Quality` for the high-redundancy profile
-in `tools/quality.live`. With a 20% configured base it requests 60% parity.
-It distributes even small frames over a target of 48% of a frame interval
-or the larger automatic estimate, capped at 6 ms. This can increase traffic
-by roughly a third compared with 20% parity at the same video bitrate, before
-rounding, retransmissions and headers. It cannot guarantee delivery during
-an outage. Roll back if queueing, stalls or phone loss increase.
+Quality provides a pacing budget capped at 6 ms when pacing is enabled.
+Its older extra parity formula is ignored in both user modes.
 
 ## Automatic recovery
 
@@ -203,8 +167,8 @@ instantaneous limits, not cumulative counters.
 ## Responsive profile and repair observations
 
 Use `./tools/stream-live.ps1 -Mode Responsive` for an extra pacing target of
-at most 3 ms. This profile uses two additional inputs to the live smooth,
-fec_pct, fec_extra and key_bonus expressions. The load input tracks compressed
+at most 3 ms. The live smoothing expression can read load and phone_loss.
+The load input tracks compressed
 video and successfully submitted repair bytes over 125 ms intervals relative
 to the encoder target. It excludes parity, headers, unrelated traffic and
 audio, so it is not a direct measurement of capacity. The phone_loss input
@@ -222,9 +186,7 @@ entry per diagnostic window or the Moonlight repair session log. Compare deltas
 within one connection only. Client deadlines and host pacing budgets exclude
 unrelated network, scheduling, decoding and display latency.
 
-The Responsive preset scales with the negotiated frame interval, packet count,
-configured parity base and measured demand. At full video load it targets about
-60% of the configured base parity percentage before client minima and rounding.
+Responsive adjusts pacing to frame cadence and packet count.
 Its 3 ms host pacing ceiling is independent of frame rate and the Android
 12.2.17 repair deadline of min(RTT + 12 ms, 42 ms). These are waiting budgets,
 not a cap on input-to-display latency. Android 12.2.17 uses separate reliable

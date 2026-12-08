@@ -1,11 +1,14 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 
+import configTabs from '../../src_assets/common/assets/web/configs/config_tabs.json'
 import DisplayDeviceOptions from '../../src_assets/common/assets/web/configs/tabs/audiovideo/DisplayDeviceOptions.vue'
 import Advanced from '../../src_assets/common/assets/web/configs/tabs/Advanced.vue'
 import General from '../../src_assets/common/assets/web/configs/tabs/General.vue'
 import Inputs from '../../src_assets/common/assets/web/configs/tabs/Inputs.vue'
 import Network from '../../src_assets/common/assets/web/configs/tabs/Network.vue'
+import WeakNetwork from '../../src_assets/common/assets/web/configs/tabs/WeakNetwork.vue'
+import NvidiaNvencEncoder from '../../src_assets/common/assets/web/configs/tabs/encoders/NvidiaNvencEncoder.vue'
 
 const globalOptions = {
   mocks: {
@@ -25,6 +28,29 @@ const globalOptions = {
     Undo: true,
   },
 }
+
+describe('NVENC split frame encoding', () => {
+  const defaults = configTabs.find(tab => tab.id === 'nv').options
+
+  it('restores forced mode and writes only the selected NVENC split mode', async () => {
+    const config = { ...defaults, nvenc_split_encode: 'enabled', nvenc_preset: 7 }
+    const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'windows', config }, global: globalOptions })
+    const modes = wrapper.findAll('#nvenc_split_encode input[type=radio]')
+    expect(modes.map(input => input.element.value)).toEqual(['disabled', 'driver_decides', 'enabled'])
+    expect(modes[2].element.checked).toBe(true)
+    for (const mode of modes) {
+      expect(wrapper.get(`label[for="${mode.attributes('id')}"]`).text()).toBeTruthy()
+      await mode.setValue()
+      expect(config).toEqual({ ...defaults, nvenc_split_encode: mode.element.value, nvenc_preset: 7 })
+      expect(modes.filter(input => input.element.checked)).toHaveLength(1)
+    }
+  })
+
+  it('keeps the Windows-only control hidden on Linux', () => {
+    const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'linux', config: { ...defaults } }, global: globalOptions })
+    expect(wrapper.find('#nvenc_split_encode').exists()).toBe(false)
+  })
+})
 
 describe('configuration accessibility', () => {
   it('gives every global prep command input an accessible label', () => {
@@ -133,6 +159,26 @@ describe('network configuration', () => {
 })
 
 describe('FEC configuration', () => {
+  it('keeps the saved manual percentage while toggling each network feature independently', async () => {
+    const index = configTabs.findIndex(tab => tab.id === 'advanced')
+    const tab = configTabs[index + 1]
+    expect(tab.id).toBe('weak_network')
+    const config = { ...tab.options, fec_percentage: 27 }
+    const wrapper = mount(WeakNetwork, { props: { config }, global: { mocks: globalOptions.mocks } })
+    const advanced = mount(Advanced, { props: { config }, global: globalOptions })
+    const manual = advanced.get('#fec_percentage')
+    expect(manual.element.disabled).toBe(false)
+    await wrapper.get('#auto_fec').setValue(true)
+    expect(manual.element.disabled).toBe(true)
+    expect(config.packet_pacing).toBe('enabled')
+    await wrapper.get('#packet_pacing').setValue(false)
+    expect(config.auto_fec).toBe('enabled')
+    await wrapper.get('#auto_fec').setValue(false)
+    expect(manual.element.disabled).toBe(false)
+    expect(config.packet_pacing).toBe('disabled')
+    expect(config.fec_percentage).toBe(27)
+  })
+
   it.each([0, 1, 20, 99, 100])('accepts %i percent and updates the configuration', async percentage => {
     const config = { fec_percentage: 20 }
     const wrapper = mount(Advanced, {

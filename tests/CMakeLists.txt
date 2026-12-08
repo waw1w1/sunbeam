@@ -184,6 +184,11 @@ add_executable(${PROJECT_NAME}
         ${TEST_SOURCES}
         ${SUNSHINE_SOURCES})
 
+if(WIN32)
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/windows/ddns.cpp"
+            PROPERTIES COMPILE_DEFINITIONS "DDNS_GO_VERSION=\"${DDNS_GO_VERSION}\"")
+endif()
+
 # Copy integration-test fixtures to the build directory.
 # Preserve repository-relative paths for source and installed-test layouts.
 # Using configure_file ensures files are copied when they change between builds

@@ -108,6 +108,17 @@
     "working_dir_desc": "Sürece aktarılması gereken çalışma dizini. Örneğin, bazı uygulamalar yapılandırma dosyalarını aramak için çalışma dizinini kullanır. Ayarlanmazsa, Sunshine varsayılan olarak komutun üst dizinini kullanır"
   },
   "config": {
+    "ddns": {
+      "onChange": "IP değiştiğinde güncelle",
+      "onChangeHint": "Sunbeam başladığında ve adres değiştiğinde kontrol eder. İşlem her kontrolden sonra kapanır ve hatada yeniden denenir. Tüm adresler ağ bağdaştırıcılarından alınmalıdır. Düzenli kontrol için kapatın.",
+      "watching": "IP değişikliği bekleniyor",
+      "checkingNow": "DNS denetleniyor",
+      "retryScheduled": "Yeniden deneme bekleniyor",
+      "noAddress": "Kullanılabilir adres yok",
+      "timedOut": "Zaman aşımı",
+      "addressChanged": "Bağdaştırıcı adresi değişti",
+      "watchFailed": "ddns-once.exe dosyasını denetleyin veya düzenli kontrolü açın."
+    },
     "adapter_name": "Adaptör Adı",
     "adapter_name_desc_linux_1": "Yakalama için kullanılacak GPU'yu manuel olarak belirleyin.",
     "adapter_name_desc_linux_2": "VAAPI kullanabilen tüm cihazları bulmak için",

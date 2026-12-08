@@ -18,6 +18,7 @@
 
 # Fortran module files
 *.mod
+!/tools/ddns-once/go.mod
 *.smod
 
 # Compiled Static libraries
@@ -63,4 +64,11 @@ junit.xml
 venv/
 
 /MEMORY.md
+/credentials.csv
 /downloads/
+
+# Local Sunbeam installation, attachments and test output
+/sunshine部署/
+/.codex-attachments/
+/test_sunshine.log*
+/docs/sunshine_moonlight_joint_test_plan.md

@@ -9,6 +9,7 @@
 // standard includes
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -53,6 +54,40 @@ namespace {
     EXPECT_EQ(cache.stats().requested, 4);
     EXPECT_EQ(cache.stats().queued, 1);
     EXPECT_EQ(other.stats().queued, 0);
+  }
+
+  /** @brief Retries and uncached packets must not inflate the automatic loss estimate. */
+  TEST(VideoRepair, TracksFirstRequestsAcrossCacheGenerations) {
+    repair_t cache;
+    const auto now = repair_t::clock::now();
+    unsigned count = 0;
+    ASSERT_TRUE(cache.request(bitmap(0, 0), now, &count));
+    cache.remember(5, {}, "data", now);
+    ASSERT_TRUE(cache.request(bitmap(5, 3), now + 1ms, &count));
+    ASSERT_TRUE(cache.request(bitmap(5, 1), now + 6ms, &count));
+    EXPECT_EQ(1u, count);
+    cache.remember(5, {}, "new", now + 10ms);
+    ASSERT_TRUE(cache.request(bitmap(5, 1), now + 11ms, &count));
+    EXPECT_EQ(2u, count);
+  }
+
+  /** @brief A refused repair remains eligible once the wire budget has replenished. */
+  TEST(VideoRepair, DeniedCreditDoesNotSpendAnAttempt) {
+    repair_t cache;
+    stream::video_budget_t budget;
+    const auto t = repair_t::clock::now();
+    ASSERT_TRUE(cache.request(bitmap(0, 0), t));
+    cache.remember(3, {}, "data", t);
+    unsigned first = 0;
+    ASSERT_TRUE(cache.request(bitmap(3, 1), t, &first, &budget));
+    EXPECT_EQ(cache.stats().limited, 1u);
+    EXPECT_EQ(cache.stats().queued, 0u);
+    budget.frame(t, 8000, 100, 1000, 1, 0, [](int) {
+      return std::optional<int>(0);
+    });
+    ASSERT_TRUE(cache.request(bitmap(3, 1), t + 1ms, &first, &budget));
+    EXPECT_EQ(cache.stats().queued, 1u);
+    EXPECT_EQ(first, 1u);
   }
 
   TEST(VideoRepair, AcceptsAndroidEncoderBitmapAtWrap) {

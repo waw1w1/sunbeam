@@ -108,6 +108,17 @@
     "working_dir_desc": "Katalog roboczy, który powinien zostać przekazany do procesu. Na przykład, niektóre aplikacje używają katalogu roboczego do wyszukiwania plików konfiguracyjnych. Jeśli nie zostanie ustawiony, Sunshine domyślnie wybierze katalog nadrzędny polecenia"
   },
   "config": {
+    "ddns": {
+      "onChange": "Aktualizuj po zmianie IP",
+      "onChangeHint": "Sprawdza przy uruchomieniu Sunbeam i zmianie adresu. Proces kończy się po sprawdzeniu i ponawia próbę po błędzie. Wszystkie adresy muszą pochodzić z kart sieciowych. Wyłącz, aby sprawdzać okresowo.",
+      "watching": "Oczekiwanie na zmianę IP",
+      "checkingNow": "Sprawdzanie DNS",
+      "retryScheduled": "Oczekiwanie na ponowienie",
+      "noAddress": "Brak dostępnego adresu",
+      "timedOut": "Przekroczono limit czasu",
+      "addressChanged": "Zmieniono adres karty",
+      "watchFailed": "Sprawdź ddns-once.exe lub włącz sprawdzanie okresowe."
+    },
     "adapter_name": "Nazwa adaptera",
     "adapter_name_desc_linux_1": "Ręczne określenie procesora graficznego używanego do przechwytywania.",
     "adapter_name_desc_linux_2": "aby znaleźć wszystkie urządzenia obsługujące VAAPI",

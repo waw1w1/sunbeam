@@ -8,6 +8,28 @@ import { createI18n } from 'vue-i18n'
 import createSunshineI18n, { loadLocaleMessages } from '../../src_assets/common/assets/web/locale.js'
 
 describe('locale initialization', () => {
+  it('brands translated text and the English fallback without changing message keys', async () => {
+    const { messages } = await loadLocaleMessages('zh', async () => ({
+      config: { sunshine_name: 'Sunshine 与 Moonlight {name}' },
+    }))
+    expect(messages.zh.config.sunshine_name).toBe('Sunbeam 与 Moonbeam {name}')
+    expect(messages.en.index.description).toContain('Sunbeam')
+    expect(messages.en.index.description).toContain('Moonbeam')
+    expect(messages.en.config.packetsize_desc).toContain('Moonlight for Android/iOS')
+  })
+
+  it('loads the weak network settings in every bundled locale without fallback', async () => {
+    const files = import.meta.glob('../../src_assets/common/assets/web/public/assets/locale/*.json')
+    expect(Object.keys(files).length).toBeGreaterThan(1)
+    for (const [path, load] of Object.entries(files)) {
+      const locale = path.split('/').pop().replace('.json', '')
+      const { messages } = await loadLocaleMessages(locale, async () => (await load()).default)
+      for (const key of ['category_weak_network', 'auto_fec', 'auto_fec_desc', 'packet_pacing', 'packet_pacing_desc']) {
+        expect(messages[locale].config[key], `${locale}.${key}`).toMatch(/\S/)
+      }
+    }
+  })
+
   afterEach(() => {
     vi.unstubAllGlobals()
     vi.restoreAllMocks()

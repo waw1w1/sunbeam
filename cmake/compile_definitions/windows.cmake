@@ -1,4 +1,5 @@
 # windows specific compile definitions
+include("${CMAKE_SOURCE_DIR}/cmake/dependencies/ddns_go.cmake")
 
 add_compile_definitions(SUNSHINE_PLATFORM="windows")
 
@@ -73,6 +74,7 @@ set_target_properties(sunshine_rc_object PROPERTIES
 )
 
 set(PLATFORM_TARGET_FILES
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/ddns.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/publish.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/mtt_display.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/super_screen.cpp"
@@ -106,6 +108,8 @@ set(OPENSSL_LIBRARIES
 list(PREPEND PLATFORM_LIBRARIES
         ${CURL_STATIC_LIBRARIES}
         avrt
+        crypt32
+        dnsapi
         d3d11
         D3DCompiler
         dwmapi

@@ -10,6 +10,7 @@
   // standard includes
   #include <array>
   #include <bit>
+  #include <chrono>
   #include <cstdint>
   #include <cstring>
   #include <limits>
@@ -20,6 +21,7 @@
   #include "src/nvenc/nvenc_base.h"
   #include "src/nvenc/nvenc_d3d11.h"
   #include "src/nvenc/nvenc_utils.h"
+  #include "src/nvenc/stage_times.h"
 
 namespace video {
   bool init_nvenc_encoder(platf::nvenc_encode_device_t &encode_device, config_t client_config, int max_bitrate);
@@ -241,6 +243,23 @@ namespace {
     }
   };
 }  // namespace
+
+/**
+ * @brief Check window boundaries, averaging and reset after an idle period.
+ */
+TEST(NvencStageTimesTest, AveragesCompletedFramesAndRestartsAfterAnIdleGap) {
+  using namespace std::chrono_literals;
+  nvenc::stage_times times;
+  const nvenc::stage_times::clock::time_point t {};
+  EXPECT_FALSE(times.record({t, t + 1ms, t + 3ms, t + 6ms}));
+  auto result = times.record({t + 4988ms, t + 4991ms, t + 4995ms, t + 5s});
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, (std::array<double, 3> {2, 3, 4}));
+  EXPECT_FALSE(times.record({t + 20s, t + 20s, t + 20s, t + 20s}));
+  result = times.record({t + 25s, t + 25s, t + 25s, t + 25s});
+  ASSERT_TRUE(result);
+  EXPECT_EQ(*result, (std::array<double, 3> {}));
+}
 
 /**
  * @brief Preset selection forwards every supported GUID and both boundary fallbacks to the driver.

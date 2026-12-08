@@ -33,6 +33,7 @@
 #endif
 
 #ifdef _WIN32
+  #include "platform/windows/ddns.h"
   #include "platform/windows/misc.h"
   #include "platform/windows/utf_utils.h"
 
@@ -2616,6 +2617,35 @@ namespace confighttp {
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/update$"]["POST"] = updateClient;
+#ifdef _WIN32
+    auto handle_ddns = [](const resp_https_t &response, const req_https_t &request) {
+      if (!authenticate(response, request)) {
+        return;
+      }
+      const bool post = request->method == "POST";
+      if (post && (!check_content_type(response, request, "application/json") || !validate_csrf_token(response, request, get_client_id(request)))) {
+        return;
+      }
+      try {
+        nlohmann::json body;
+        if (post) {
+          if (request->content.size() > 65536) {
+            throw std::invalid_argument("size");
+          }
+          body = nlohmann::json::parse(request->content.string());
+          if (!body.is_object()) {
+            throw std::invalid_argument("body");
+          }
+        }
+        send_response(response, ddns::request(request->path.substr(10), body));
+      } catch (const std::exception &) {
+        // Parser and provider exceptions may contain credentials.
+        bad_request(response, "Invalid DDNS settings or worker unavailable");
+      }
+    };
+    server.resource["^/api/ddns/(config|status)$"]["GET"] = handle_ddns;
+    server.resource["^/api/ddns/(config|update|check)$"]["POST"] = handle_ddns;
+#endif
     server.resource["^/api/config$"]["GET"] = getConfig;
     server.resource["^/api/config$"]["POST"] = saveConfig;
     server.resource["^/api/configLocale$"]["GET"] = getLocale;

@@ -108,6 +108,17 @@
     "working_dir_desc": "プロセスに渡される作業ディレクトリ。たとえば、アプリケーションによっては、作業ディレクトリを使用して設定ファイルを検索します。 設定されていない場合、Sunshineはデフォルトでコマンドの親ディレクトリを使用します。"
   },
   "config": {
+    "ddns": {
+      "onChange": "IP 変更時に更新",
+      "onChangeHint": "Sunbeam の起動時とアドレス変更時に確認します。処理後に終了し、失敗時は再試行します。すべてのアドレスをネットワークアダプターから取得する必要があります。オフにすると定期的に確認します。",
+      "watching": "IP の変更を監視中",
+      "checkingNow": "DNS を確認中",
+      "retryScheduled": "再試行待ち",
+      "noAddress": "利用可能なアドレスがありません",
+      "timedOut": "タイムアウト",
+      "addressChanged": "アダプターのアドレスが変更されました",
+      "watchFailed": "ddns-once.exe を確認するか、定期確認に切り替えてください。"
+    },
     "adapter_name": "アダプター名",
     "adapter_name_desc_linux_1": "キャプチャに使用する GPU を手動で指定します。",
     "adapter_name_desc_linux_2": "VAAPIが可能なすべてのデバイスを検索する",

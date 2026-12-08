@@ -108,6 +108,17 @@
     "working_dir_desc": "這是要傳遞給處理程序的工作目錄。例如，有些應用程式會使用這個目錄來搜尋設定檔。如果沒有設定，Sunshine 會自動使用指令所在的目錄"
   },
   "config": {
+    "ddns": {
+      "onChange": "IP 變更時更新",
+      "onChangeHint": "Sunbeam 啟動時檢查一次，之後由 Windows 通知網卡位址變更。每次檢查後自動結束，失敗時重試。所有啟用的位址都須從本機網卡取得。關閉後定時檢查。",
+      "watching": "正在監聽 IP 變更",
+      "checkingNow": "檢查中",
+      "retryScheduled": "等待重試",
+      "noAddress": "網卡沒有可用的位址",
+      "timedOut": "檢查逾時",
+      "addressChanged": "網卡位址已變更",
+      "watchFailed": "無法監聽，請檢查 ddns-once.exe 或改用定時檢查。"
+    },
     "adapter_name": "顯示卡名稱",
     "adapter_name_desc_linux_1": "手動指定用於擷取的 GPU。",
     "adapter_name_desc_linux_2": "找出所有支援 VAAPI 的裝置",

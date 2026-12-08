@@ -108,6 +108,17 @@
     "working_dir_desc": "Den arbetskatalog som ska skickas till processen. Till exempel använder vissa program arbetskatalogen för att söka efter konfigurationsfiler. Om inte anges, kommer Sunshine standard till den överordnade katalogen i kommandot"
   },
   "config": {
+    "ddns": {
+      "onChange": "Uppdatera när IP-adressen ändras",
+      "onChangeHint": "Kontrollerar när Sunbeam startar och när adressen ändras. Processen avslutas efter kontrollen och försöker igen vid fel. Alla adresser måste hämtas från nätverkskort. Stäng av för periodiska kontroller.",
+      "watching": "Bevakar IP-ändringar",
+      "checkingNow": "Kontrollerar DNS",
+      "retryScheduled": "Väntar på nytt försök",
+      "noAddress": "Ingen användbar adress",
+      "timedOut": "Tidsgränsen överskreds",
+      "addressChanged": "Nätverksadressen har ändrats",
+      "watchFailed": "Kontrollera ddns-once.exe eller aktivera periodiska kontroller."
+    },
     "adapter_name": "Adapter namn",
     "adapter_name_desc_linux_1": "Ange manuellt en GPU som ska användas för att fånga.",
     "adapter_name_desc_linux_2": "att hitta alla enheter som kan VAAPI",

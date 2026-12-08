@@ -108,6 +108,17 @@
     "working_dir_desc": "Das Arbeitsverzeichnis, das an den Prozess übergeben werden soll. Zum Beispiel verwenden einige Anwendungen das Arbeitsverzeichnis, um nach Konfigurationsdateien zu suchen. Falls nicht gesetzt, wird Sunshine standardmäßig das übergeordnete Verzeichnis des Befehls verwenden"
   },
   "config": {
+    "ddns": {
+      "onChange": "Bei IP-Wechsel aktualisieren",
+      "onChangeHint": "Prüft beim Start von Sunbeam und bei Adressänderungen. Der Prozess endet nach jeder Prüfung. Fehler werden erneut versucht. Alle Adressen müssen von Netzwerkadaptern stammen. Ausschalten für regelmäßige Prüfungen.",
+      "watching": "Warten auf IP-Wechsel",
+      "checkingNow": "DNS wird geprüft",
+      "retryScheduled": "Neuer Versuch ausstehend",
+      "noAddress": "Keine nutzbare Adapteradresse",
+      "timedOut": "Zeitüberschreitung",
+      "addressChanged": "Adapteradresse geändert",
+      "watchFailed": "ddns-once.exe prüfen oder regelmäßige Prüfungen aktivieren."
+    },
     "adapter_name": "Adaptername",
     "adapter_name_desc_linux_1": "Geben Sie eine GPU für die Aufnahme manuell an.",
     "adapter_name_desc_linux_2": "um alle Geräte zu finden, die VAAPI nutzen können",

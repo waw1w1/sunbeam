@@ -62,7 +62,7 @@
             </ul>
           </template>
 
-          <div class="config-actions">
+          <div v-if="currentTab !== 'ddns'" class="config-actions">
             <button class="btn btn-primary" @click="save">
               <save :size="18" class="icon"></save>
               {{ $t('_common.save') }}
@@ -127,6 +127,9 @@
       </advanced>
 
       <weak-network v-if="currentTab === 'weak_network'" :config="config" />
+      <keep-alive>
+        <Ddns v-if="currentTab === 'ddns' && platform === 'windows'" />
+      </keep-alive>
 
       <container-encoders
         :current-tab="currentTab"
@@ -151,6 +154,7 @@
   import Files from './configs/tabs/Files.vue'
   import Advanced from './configs/tabs/Advanced.vue'
   import WeakNetwork from './configs/tabs/WeakNetwork.vue'
+  import Ddns from './configs/tabs/Ddns.vue'
   import AudioVideo from './configs/tabs/AudioVideo.vue'
   import ContainerEncoders from './configs/tabs/ContainerEncoders.vue'
   import {
@@ -203,6 +207,7 @@
       Files,
       Advanced,
       WeakNetwork,
+      Ddns,
       // They will be accessible via audio-video, container-encoders only.
       AudioVideo,
       ContainerEncoders,
@@ -277,6 +282,10 @@
         .then((r) => {
           this.config = r;
           this.platform = this.config.platform;
+          if (this.platform !== 'windows') {
+            this.tabs = this.tabs.filter(tab => tab.id !== 'ddns');
+            if (this.currentTab === 'ddns') this.currentTab = 'general';
+          }
 
           if (this.platform === "windows") {
             this.tabs = this.tabs.filter((el) => {
@@ -328,6 +337,7 @@
           'files': 'FileCog',
           'advanced': 'Sliders',
           'weak_network': 'NetworkIcon',
+          'ddns': 'NetworkIcon',
           'nv': 'Gpu',
           'amd': 'Gpu',
           'qsv': 'Gpu',
@@ -466,6 +476,7 @@
           let stripped_hash = hash.substring(1);
 
           this.tabs.forEach(tab => {
+            if (tab.id === stripped_hash) this.currentTab = tab.id;
             Object.keys(tab.options).forEach(key => {
               if (tab.id === stripped_hash || key === stripped_hash) {
                 this.currentTab = tab.id;

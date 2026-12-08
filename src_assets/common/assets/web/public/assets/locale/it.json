@@ -108,6 +108,17 @@
     "working_dir_desc": "La directory di lavoro che dovrebbe essere passata al processo. Per esempio, alcune applicazioni usano la directory di lavoro per cercare i file di configurazione. Se non impostato, Sunshine userà come predefinita la directory padre del comando"
   },
   "config": {
+    "ddns": {
+      "onChange": "Aggiorna al cambio di IP",
+      "onChangeHint": "Controlla all’avvio di Sunbeam e a ogni cambio di indirizzo. Il processo termina dopo ogni controllo e riprova in caso di errore. Tutti gli indirizzi devono provenire dalle schede di rete. Disattiva per i controlli periodici.",
+      "watching": "In attesa di cambi IP",
+      "checkingNow": "Verifica DNS",
+      "retryScheduled": "In attesa di riprovare",
+      "noAddress": "Nessun indirizzo disponibile",
+      "timedOut": "Tempo scaduto",
+      "addressChanged": "Indirizzo di rete cambiato",
+      "watchFailed": "Verifica ddns-once.exe o usa controlli periodici."
+    },
     "adapter_name": "Nome Adattatore",
     "adapter_name_desc_linux_1": "Specifica manualmente una GPU da usare per la cattura.",
     "adapter_name_desc_linux_2": "per trovare tutti i dispositivi con capacità VAAPI",

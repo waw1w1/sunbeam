@@ -12,6 +12,18 @@
                 It follows the same <a href="/assets/LICENSE.txt">GNU GPL version 3</a> terms and retains
                 upstream copyright and <a href="/assets/NOTICE.txt">third-party notices</a>.
             </p>
+            <h3 class="h5 mt-4">{{ chinese ? '内置 ddns-go' : 'Built-in ddns-go' }}</h3>
+            <p v-if="chinese">
+                在 <a href="/config#ddns">配置 → DDNS Go</a> 中开启动态域名解析。
+                家里的公网 IP 变化后，仍可用同一个域名连接。感谢 jeessy 和
+                <a :href="ddns">ddns-go</a> 项目贡献者。
+            </p>
+            <p v-else>
+                Enable dynamic DNS in <a href="/config#ddns">Configuration → DDNS Go</a>
+                to keep connecting with the same hostname when your home IP changes.
+                Thanks to jeessy and the <a :href="ddns">ddns-go</a> contributors.
+            </p>
+            <p class="mb-0 small">Copyright (c) 2020 jeessy · <a href="/assets/NOTICE.txt">{{ chinese ? 'MIT 许可证' : 'MIT License' }}</a></p>
             <h3 class="h5 mt-4">{{ chinese ? '虚拟 HID 键盘与鼠标' : 'Virtual HID keyboard and mouse' }}</h3>
             <p v-if="chinese">
                 Windows 版通过 <a :href="vhf">Nonary/libvirtualgamepad v0.1.0-beta.10</a>
@@ -63,5 +75,6 @@ import SimpleIcon from './SimpleIcon.vue'
 const { locale } = useI18n()
 const chinese = computed(() => locale.value.startsWith('zh'))
 const upstream = 'https://github.com/SunshineStream/Sunshine'
+const ddns = 'https://github.com/jeessy2/ddns-go'
 const vhf = 'https://github.com/Nonary/libvirtualgamepad/tree/5a3e4d222dd0b87556d4c564eb58b450ab579fb0'
 </script>

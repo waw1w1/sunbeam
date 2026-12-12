@@ -1491,6 +1491,7 @@ namespace nvhttp {
     if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0) {
       tree.put("root.SunshineLocalUpdateVersion", 1);
       tree.put("root.SunshineLocalUpdateStatsVersion", 1);
+      tree.put("root.SunshineLocalUpdateTimingVersion", 1);
       tree.put("root.SunshineAdaptiveUpdateVersion", 2);
       tree.put("root.SunshinePatternUpdateVersion", 3);
     }

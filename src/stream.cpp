@@ -1373,7 +1373,10 @@ namespace stream {
         if (sample->received || sample->committed || sample->resets || sample->superseded || sample->sequence % 5 == 0) {
           BOOST_LOG(info) << "Moonbeam renderer: seq=" << sample->sequence << " window_ms=" << sample->window_ms
                           << " rx=" << sample->received << " drawn=" << sample->drawn << " committed=" << sample->committed
-                          << " superseded=" << sample->superseded << " ack=" << sample->applied_sent << " ready=" << sample->ready_sent << " resets=" << sample->resets
+                          << " superseded=" << sample->superseded
+                          << (sample->timed ? " work_ms=" : " ack=") << (sample->timed ? sample->work_mean_us * 0.001 : sample->applied_sent)
+                          << (sample->timed ? " work_p95_ms=" : " ready=") << (sample->timed ? sample->work_p95_us * 0.001 : sample->ready_sent)
+                          << " resets=" << sample->resets
                           << " throttle=" << sample->throttle << " patch_ms=" << sample->patch_mean_us * 0.001 << " patch_p95_ms=" << sample->patch_p95_us * 0.001
                           << " video=" << sample->video_count << " video_ms=" << sample->video_mean_us * 0.001 << " video_p95_ms=" << sample->video_p95_us * 0.001;
         }

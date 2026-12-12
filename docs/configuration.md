@@ -2772,6 +2772,26 @@ percentile video processing time, and superseded updates. Durations are measured
 on the client in microseconds. A draw may complete in a later window than its
 arrival. Diagnostics alone cannot authorize a new update or stop a video refresh.
 
+Hosts accepting the second timing pair also advertise
+`SunshineLocalUpdateTimingVersion=1`. A version 3 renderer may then use
+version 2 of the same 64-byte sample. Words 6 and 7 (zero-based) replace the
+two attempt counters with the mean and 95th percentile for the same commits,
+excluding only a verified wait for the matching video picture. Words 10 and
+11 retain the original elapsed times. The wait begins when the UI has a
+complete drawing ready and ends at the decoder's presentation timestamp.
+Decompression, scheduling, late callbacks and drawing remain charged. A
+missing or inconsistent timestamp gives no credit.
+
+An overrun of the raw mean still stops intervening drawings immediately.
+For a healthy window containing only single-packet intervening draws, the
+sender can use the measured wait to qualify for the same recheck as a mild
+overrun. The allowance is capped by half the observed video time and 4 ms.
+Both remaining times must fit the ordinary drawing budget. The raw upper-tail
+limit, next-report confirmation, 1.5-second pause and congestion safeguards
+still apply. The host logs the second timing pair as `work_ms` and
+`work_p95_ms`. `mix_verified` counts the subset of `mix_rechecks` that
+required measured waiting. Version 1 feedback retains the original behavior.
+
 ### nvenc_vbv_increase
 
 <table>

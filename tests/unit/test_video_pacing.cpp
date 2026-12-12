@@ -992,7 +992,7 @@ namespace {
     first.patch_mean_us = 19100;
     first.patch_p95_us = 21100;
 
-    const auto check = [&](stream::renderer_sample_t a, stream::renderer_sample_t b, bool resume, auto delay, bool congested = false) {
+    const auto check = [&](stream::renderer_sample_t a, stream::renderer_sample_t b, bool resume, auto delay, bool congested = false, bool verified = false) {
       overlay_t channel(65, 33, 1392, 33962, 120);
       ASSERT_TRUE(channel.accept(ready, start, 844));
       auto initial = stream::renderer_sample_t {};
@@ -1015,6 +1015,7 @@ namespace {
       channel.observe_renderer(a, start + 1s);
       channel.prepare(start + 1200ms, &update);
       EXPECT_FALSE(update.interleaved);
+      EXPECT_EQ(channel.counters().verified, 0u);
       const auto reported = start + 1s + delay;
       ASSERT_TRUE(channel.accept(ready, reported, 844));
       channel.observe_renderer(b, reported);
@@ -1022,6 +1023,7 @@ namespace {
         channel.observe_video(20000, true, true, reported);
       }
       EXPECT_EQ(channel.counters().rechecks, unsigned(resume));
+      EXPECT_EQ(channel.counters().verified, unsigned(verified));
       if (delay == 1s) {
         channel.prepare(start + 2499ms, &update);
         EXPECT_FALSE(update.interleaved);
@@ -1062,6 +1064,43 @@ namespace {
     bad = first;
     bad.received = bad.committed = bad.drawn = 1;
     bad.patch_mean_us = bad.patch_p95_us = 46000;
+    check(bad, next, false, 1s);
+
+    // A measured wait can only qualify for a recheck. Even a fast drawing
+    // must pause and wait for confirmation, with no change to the raw limit.
+    auto timed = first;
+    timed.timed = true;
+    timed.patch_mean_us = 21000;
+    timed.patch_p95_us = 23500;
+    timed.work_mean_us = 8333;
+    timed.work_p95_us = 15200;
+    check(timed, next, true, 1s, false, true);
+    bad = timed;
+    bad.work_mean_us = 12400;
+    check(bad, next, true, 1s, false, true);
+    bad = timed;
+    bad.video_mean_us = 5000;
+    check(bad, next, false, 1s);
+    bad = next;
+    bad.committed = 0;
+    check(timed, bad, false, 1s);
+    bad = timed;
+    bad.work_mean_us = 18001;
+    check(bad, next, false, 1s);
+    bad = timed;
+    bad.patch_mean_us = 22001;
+    check(bad, next, false, 1s);
+    bad = timed;
+    bad.work_p95_us = 18001;
+    check(bad, next, false, 1s);
+    bad = timed;
+    bad.patch_p95_us = 27000;
+    check(bad, next, false, 1s);
+    bad = timed;
+    bad.superseded = 1;
+    check(bad, next, false, 1s);
+    bad = timed;
+    bad.timed = false;
     check(bad, next, false, 1s);
   }
 
@@ -1240,7 +1279,32 @@ namespace {
     EXPECT_EQ(result->patch_p95_us, 13000u);
     EXPECT_EQ(result->superseded, 2u);
     EXPECT_TRUE(sample::decode(feedback_packet({1, 1, 1000, 0, 0, 0, 0, 1, 0, UINT32_MAX}), 0));
-    for (const auto &[field, invalid] : {std::pair {0, 2u}, {2, 0u}, {2, 5001u}, {9, 33u}, {4, 100001u}, {13, UINT32_MAX}}) {
+    EXPECT_FALSE(result->timed);
+    EXPECT_EQ(result->applied_sent, 68u);
+    for (const auto &[field, invalid] : {std::pair {0, 3u}, {2, 0u}, {2, 5001u}, {9, 33u}, {4, 100001u}, {6, 100001u}, {13, UINT32_MAX}}) {
+      auto bad = fields;
+      bad[field] = invalid;
+      EXPECT_FALSE(sample::decode(feedback_packet(bad), {}));
+    }
+  }
+
+  /** @brief A second clock pair fits the v1 packet and must be bounded by the corresponding raw measurement. */
+  TEST(LocalUpdates, ValidatesMeasuredBaseWaitWithoutIncreasingFeedbackSize) {
+    using sample = stream::renderer_sample_t;
+    std::array<std::uint32_t, 16> fields {2, 1, 1000, 42, 41, 41, 8000, 13600, 0, 2, 19500, 21700, 78, 8540, 9870, 0};
+    const auto packet = feedback_packet(fields);
+    ASSERT_EQ(packet.size(), 64u);
+    const auto timed = sample::decode(packet, 0);
+    ASSERT_TRUE(timed);
+    EXPECT_TRUE(timed->timed);
+    EXPECT_EQ(timed->applied_sent, 0u);
+    EXPECT_EQ(timed->ready_sent, 0u);
+    EXPECT_EQ(timed->work_mean_us, 8000u);
+    EXPECT_EQ(timed->work_p95_us, 13600u);
+    EXPECT_EQ(timed->patch_mean_us, 19500u);
+    EXPECT_EQ(timed->patch_p95_us, 21700u);
+    EXPECT_TRUE(sample::decode(feedback_packet({2, 2, 1000}), 1));
+    for (const auto &[field, invalid] : {std::pair {5, 0u}, {6, 19501u}, {7, 21701u}, {10, UINT32_MAX}}) {
       auto bad = fields;
       bad[field] = invalid;
       EXPECT_FALSE(sample::decode(feedback_packet(bad), {}));

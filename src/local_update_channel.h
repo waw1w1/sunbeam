@@ -32,6 +32,8 @@ namespace stream {
     std::uint32_t patch_mean_us, patch_p95_us;  ///< Arrival to overlay submission callback.
     std::uint32_t video_count, video_mean_us, video_p95_us;  ///< Reference video timing on the same phone.
     std::uint32_t superseded;  ///< Updates replaced before drawing.
+    bool timed = false;  ///< Version 2 replaces two diagnostic counters with a second timing pair.
+    std::uint32_t work_mean_us = 0, work_p95_us = 0;  ///< Same commits with only confirmed base presentation waits removed.
 
     /** @brief Accept complete, fresh samples. Drawing and receipt can occur in different reporting windows. */
     static std::optional<renderer_sample_t> decode(std::string_view payload, std::optional<std::uint32_t> previous) {
@@ -42,11 +44,13 @@ namespace stream {
       for (std::size_t i = 0; i < values.size(); ++i) {
         values[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
       }
-      const auto [version, seq, ms, rx, draw, commit, sent, ready, reset, limit, mean, p95, frames, video_mean, video_p95, skipped] = values;
-      if (version != 1 || !ms || ms > 5000 || (previous && !network_feedback_t::newer(seq, *previous)) || (limit != UINT32_MAX && limit > 32) || std::max({rx, draw, commit, sent, ready, reset, frames, skipped}) > 100000 || std::max({mean, p95, video_mean, video_p95}) > 10000000) {
+      const auto [version, seq, ms, rx, draw, commit, first, second, reset, limit, mean, p95, frames, video_mean, video_p95, skipped] = values;
+      const bool timed = version == 2;
+      const bool invalid = timed ? first > mean || second > p95 || (!commit && (mean || p95)) : std::max(first, second) > 100000;
+      if ((version != 1 && !timed) || invalid || !ms || ms > 5000 || (previous && !network_feedback_t::newer(seq, *previous)) || (limit != UINT32_MAX && limit > 32) || std::max({rx, draw, commit, reset, frames, skipped}) > 100000 || std::max({mean, p95, video_mean, video_p95}) > 10000000) {
         return std::nullopt;
       }
-      return renderer_sample_t {seq, ms, rx, draw, commit, sent, ready, reset, limit, mean, p95, frames, video_mean, video_p95, skipped};
+      return renderer_sample_t {seq, ms, rx, draw, commit, timed ? 0 : first, timed ? 0 : second, reset, limit, mean, p95, frames, video_mean, video_p95, skipped, timed, timed ? first : 0, timed ? second : 0};
     }
   };
 
@@ -84,6 +88,7 @@ namespace stream {
       std::uint64_t foreground = 0;  ///< Snapshots sent over a confirmed, unchanged drawing.
       std::uint64_t interleaved = 0;  ///< Single-packet drawings admitted between moving pictures.
       std::uint64_t rechecks = 0;  ///< Long pauses shortened after the phone submitted all outstanding drawings.
+      std::uint64_t verified = 0;  ///< Rechecks that needed measured base waiting to qualify.
       std::uint64_t patch_pixels = 0, video_pixels = 0, compared_video = 0;  ///< V3 source changes, independent of video compression.
       std::uint64_t padding_saved = 0;  ///< FEC tail bytes omitted from successfully sent AV1 pictures.
     };
@@ -137,6 +142,7 @@ namespace stream {
         ready_until = {};
         recheck.reset();
         last_mixed = stats.interleaved;
+        last_snapshots = stats.snapshots;
         failed = base != 0;
         ++stats.resets;
         slow_draws = 0;
@@ -233,35 +239,43 @@ namespace stream {
       // for parity, but does not prove that the display fell behind.
       const auto inserted = stats.interleaved - last_mixed;
       const bool mixed = inserted != 0;
+      const bool only_mixed = inserted == stats.snapshots - last_snapshots;
       last_mixed = stats.interleaved;
+      last_snapshots = stats.snapshots;
       const auto video_wait = mixed && sample.video_count ? std::min(std::chrono::microseconds(sample.video_mean_us), std::chrono::duration_cast<std::chrono::microseconds>(draw_budget) / 2) : 0us;
-      // Arrival-to-commit for an intervening drawing includes the preceding
-      // video output. Keep the absolute mean limit and check the queue separately.
       const auto mean = std::chrono::microseconds(sample.patch_mean_us);
       const auto tail = std::chrono::microseconds(sample.patch_p95_us);
-      const bool late = mean > draw_budget || tail > draw_budget + video_wait;
       const bool smooth = sample.video_count && sample.video_p95_us && std::chrono::microseconds(sample.video_p95_us) <= draw_budget;
+      const bool stalled = mixed && sample.committed && std::max(mean, tail) > 45ms;
+      const bool backlog = sample.committed + 1 < sample.received || sample.superseded > 1;
+      const bool accounted = inserted >= 4 && inserted + 1 >= sample.received && inserted <= sample.received + 1 &&
+                             sample.committed >= 4 && sample.drawn + 1 >= sample.received && !backlog;
+      // Only credit time the phone spent with a finished drawing waiting
+      // for this exact video picture. Keep the raw tail and pressure limits.
+      const auto work = std::chrono::microseconds(sample.work_mean_us);
+      const bool measured = protocol == 3 && sample.timed && only_mixed && accounted && !stalled && sample.work_mean_us && sample.work_p95_us &&
+                            sample.committed <= sample.received + 1 && sample.video_count + 1 >= sample.received &&
+                            work < mean && work <= draw_budget && std::chrono::microseconds(sample.work_p95_us) <= draw_budget;
+      const auto base_wait = measured ? std::min({mean - work, video_wait / 2, 4000us}) : 0us;
+      const bool late = mean > draw_budget || tail > draw_budget + video_wait;
       // A report can end with one drawing waiting for its video base. Pause
       // immediately, but let the very next full report prove that it drained.
       // Neither a missing report nor a later heartbeat can release a stall.
       const bool clean = smooth && sample.video_mean_us && !sample.resets && !sample.superseded &&
-                         sample.window_ms >= 500 && sample.window_ms <= 1500 && mean <= draw_budget + 2ms;
+                         sample.window_ms >= 500 && sample.window_ms <= 1500 && mean <= draw_budget + std::max(2000us, base_wait);
       if (recheck) {
         const bool next = sample.sequence == recheck->sequence && now - recheck->since >= 500ms && now - recheck->since <= 1500ms;
         const bool drained = !mixed && sample.received <= 1 && sample.committed == sample.received + recheck->pending;
         if (clean && next && drained && tail <= draw_budget + 2ms) {
           defer_mixing = recheck->since + 1500ms;
           ++stats.rechecks;
+          stats.verified += recheck->measured;
         }
         recheck.reset();
       }
-      const bool stalled = mixed && sample.committed && std::max(mean, tail) > 45ms;
-      const bool backlog = sample.committed + 1 < sample.received || sample.superseded > 1;
       if (sample.resets || stalled || (sample.received >= 4 && (backlog || late))) {
-        const bool accounted = inserted >= 4 && inserted + 1 >= sample.received && inserted <= sample.received + 1 &&
-                               sample.committed >= 4 && sample.drawn + 1 >= sample.received && !backlog;
         if (clean && accounted && !stalled && mean > draw_budget && tail <= draw_budget + video_wait && now >= defer_mixing && now >= busy_until) {
-          recheck = recheck_t {now, sample.sequence + 1, sample.received > sample.committed};
+          recheck = recheck_t {now, sample.sequence + 1, sample.received > sample.committed, mean > draw_budget + 2ms};
         }
         defer_mixing = now + 5s;
       }
@@ -286,6 +300,7 @@ namespace stream {
       smooth_until = {};
       recheck.reset();
       last_mixed = stats.interleaved;
+      last_snapshots = stats.snapshots;
       failed = false;
       slow_draws = oversize = 0;
     }
@@ -518,6 +533,7 @@ namespace stream {
       clock::time_point since;  ///< Arrival of the report that stopped mixing.
       std::uint32_t sequence;  ///< Next expected report, including wraparound.
       bool pending;  ///< One submission may have crossed the reporting boundary.
+      bool measured;  ///< The first report needed the confirmed base wait for early recovery.
     };
 
     std::array<receipt_t, 64> history {};  ///< Keep recently retired metadata only, never their pixel contents.
@@ -536,6 +552,7 @@ namespace stream {
     clock::time_point protect_until {}, busy_until {};  ///< Fresh loss reports and pressure on the renderer or link.
     clock::time_point smooth_until {}, defer_mixing {};  ///< Recent healthy video timing and compositor backoff.
     std::uint64_t last_mixed = 0;  ///< Intervening drawings already accounted for at the previous phone report.
+    std::uint64_t last_snapshots = 0;  ///< Exclude windows which also carried continuous drawing sequences.
     std::optional<recheck_t> recheck;  ///< A timed follow-up never extends the normal backoff.
     local_update_fragments_t layout;  ///< Immutable split for the currently published snapshot.
     unsigned missing = 0;  ///< Pending selective retransmission mask for the latest drawing.

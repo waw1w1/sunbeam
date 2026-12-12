@@ -31,6 +31,7 @@ extern "C" {
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "local_update_channel.h"
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "nvenc/stage_times.h"
@@ -615,6 +616,11 @@ namespace video {
     /** @brief Report the result of comparing this encoder's actual converted inputs. */
     change_e change() const {
       return device->change;
+    }
+
+    /** @brief Access this encoder's bounded local update request and result on the capture thread. */
+    local_update_t &local_update() {
+      return device->local_update;
     }
 
     /** @brief Apply receiver-driven changes between submissions on the encoder thread. */
@@ -2574,6 +2580,13 @@ namespace video {
     const bool trace_nvenc = native != nullptr;
     auto rate = mail->event<unsigned>(mail::video_rate);
     const bool save_static = native && config::video.nv.static_saver && config::video.minimum_fps_target == 0;
+    auto *overlays = save_static && disp->width == config.width && disp->height == config.height && !disp->is_hdr() ?
+                       stream::session::local_updates(channel_data) :
+                       nullptr;
+    using overlay_decision = stream::local_update_channel_t::decision_e;
+    stream::local_update_channel_t::counters_t last_counts {};
+    unsigned patches = 0;
+    double patch_ms = 0;
     idle_control_t idle;
     auto report_start = std::chrono::steady_clock::now();
     auto previous_bytes = stream::session::video_bytes(channel_data);
@@ -2608,6 +2621,18 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
       const auto waiting = std::chrono::steady_clock::now();
+      const bool recovery = requested_idr_frame || repair_reference;
+      if (overlays) {
+        auto &update = native->local_update();
+        update.size = 0;
+        update.mode = !recovery ? overlays->prepare(waiting) : local_update_t::mode_e::off;
+        if (update.mode != local_update_t::mode_e::off) {
+          idle.prepare_overlay();
+          if (!idle.settled()) {
+            update.mode = local_update_t::mode_e::off;
+          }
+        }
+      }
       auto converting = waiting;
       auto change = change_e::unchanged;
       // Continue polling at normal cadence so control requests and input changes wake us promptly.
@@ -2650,12 +2675,41 @@ namespace video {
           const auto seconds = std::chrono::duration<double>(encoding - report_start).count();
           BOOST_LOG(info) << "NVENC static saver: encoded=" << submitted << " local=" << local_updates << " skipped=" << skipped
                           << " video_udp_mbps=" << (bytes - previous_bytes) * 8e-6 / seconds;
+          if (overlays) {
+            const auto counts = overlays->counters();
+            const auto sends = counts.packets - last_counts.packets;
+            const auto retries = counts.retries - last_counts.retries;
+            const auto applied = counts.applied - last_counts.applied;
+            if (patches || sends || counts.applied != last_counts.applied || counts.restored != last_counts.restored || counts.resets != last_counts.resets) {
+              BOOST_LOG(info) << "Moonbeam local updates: patches=" << patches << " sent=" << sends << " applied=" << applied
+                              << " retries=" << retries << " restored=" << counts.restored - last_counts.restored << " coalesced=" << counts.coalesced - last_counts.coalesced
+                              << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
+                              << " patch_ms=" << (patches ? patch_ms / patches : 0.0)
+                              << " queue_ms=" << (sends > retries ? (counts.queued_us - last_counts.queued_us) * 0.001 / (sends - retries) : 0.0)
+                              << " draw_ack_ms=" << (applied ? (counts.ack_us - last_counts.ack_us) * 0.001 / applied : 0.0) << " slow=" << counts.slow - last_counts.slow
+                              << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds;
+            }
+            last_counts = counts;
+            patches = 0;
+            patch_ms = 0;
+          }
           previous_bytes = bytes;
           report_start = encoding;
           submitted = skipped = local_updates = 0;
         }
-        const bool confirmed = change == change_e::unchanged && stream::session::video_submitted(channel_data, static_cast<std::uint32_t>(frame_nr - 1));
-        if (!idle.transmit(encoding, change, requested_idr_frame || repair_reference, confirmed)) {
+        const auto base_frame = static_cast<std::uint32_t>(frame_nr - 1);
+        const auto action = overlays ? overlays->submit(encoding, base_frame, change, native->local_update(), recovery) : overlay_decision::video;
+        if (action == overlay_decision::patch) {
+          stream::session::notify_local_update(channel_data);
+          ++patches;
+          patch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converting).count();
+          suppressed = false;
+          last_submission = encoding;
+          platf::enable_mouse_keys();
+          continue;
+        }
+        const bool confirmed = change == change_e::unchanged && stream::session::video_submitted(channel_data, base_frame);
+        if (action == overlay_decision::hold || !idle.transmit(encoding, change, recovery || action == overlay_decision::restore, confirmed)) {
           ++skipped;
           suppressed = true;
           continue;

@@ -43,6 +43,8 @@ if(SUNSHINE_COMPACT_FFMPEG AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64"
         message(STATUS "Using the full FFmpeg registry because source and bundle headers differ")
     endif()
 endif()
+find_package(ZLIB REQUIRED)
+list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ZLIB::ZLIB)
 set(CMAKE_FIND_LIBRARY_SUFFIXES ".dll")
 find_library(ZLIB ZLIB1)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES

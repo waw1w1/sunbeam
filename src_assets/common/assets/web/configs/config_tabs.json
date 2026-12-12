@@ -128,6 +128,7 @@
       "nvenc_twopass": "quarter_res",
       "nvenc_spatial_aq": "disabled",
       "nvenc_static_saver": "disabled",
+      "nvenc_local_updates": "disabled",
       "nvenc_vbv_increase": 0,
       "nvenc_realtime_hags": "enabled",
       "nvenc_split_encode": "driver_decides",

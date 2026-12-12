@@ -534,9 +534,10 @@ namespace platf::dxgi {
      *
      * @param img_base D3D image supplied by the capture backend.
      * @param difference Optional full-image comparison result for a persistent NVENC input.
+     * @param update Optional output for a negotiated local update on a matching desktop.
      * @return Conversion status.
      */
-    int convert(platf::img_t &img_base, ::video::change_e *difference = nullptr) {
+    int convert(platf::img_t &img_base, ::video::change_e *difference = nullptr, ::video::local_update_t *update = nullptr) {
       // Garbage collect mapped capture images whose weak references have expired
       for (auto it = img_ctx_map.begin(); it != img_ctx_map.end();) {
         if (it->second.img_weak.expired()) {
@@ -566,7 +567,7 @@ namespace platf::dxgi {
         }
 
         if (difference && !img.dummy) {
-          *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get());
+          *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get(), allow_tiles ? update : nullptr, local_update_cs_hlsl.get());
           if (*difference == ::video::change_e::unchanged) {
             // The persistent NVENC texture already contains this exact conversion.
             img_ctx.encoder_mutex->ReleaseSync(0);
@@ -661,6 +662,9 @@ namespace platf::dxgi {
       frame_texture->AddRef();
       output_texture.reset(frame_texture);
       comparison = {};  // A replacement encoder input must receive its own first conversion.
+      allow_tiles = width == display->width && height == display->height &&
+                    (display->display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED || display->display_rotation == DXGI_MODE_ROTATION_IDENTITY) &&
+                    !display->is_hdr() && !::video::colorspace_is_hdr(colorspace) && colorspace.colorspace == ::video::colorspace_e::rec709;
 
       auto status = S_OK;
 
@@ -1130,6 +1134,7 @@ namespace platf::dxgi {
     render_target_t out_Y_or_YUV_rtv;  ///< Out y or YUV rtv.
     render_target_t out_UV_rtv;  ///< Out UV rtv.
     frame_change_t comparison;  ///< Allocates GPU state only for the optional NVENC saver.
+    bool allow_tiles = false;  ///< Direct pixel coordinates require unscaled, unrotated SDR output.
     bool rtvs_cleared = false;  ///< Whether render-target views have been cleared for the frame.
 
     // d3d_img_t::id -> encoder_img_ctx_t
@@ -1357,6 +1362,7 @@ namespace platf::dxgi {
      */
     int convert(platf::img_t &img_base) override {
       // A hidden cursor can generate DXGI events that forward the identical image.
+      local_update.size = 0;
       const auto version = static_cast<img_d3d_t &>(img_base).image_version;
       if (version && version == last_converted) {
         change = ::video::change_e::unchanged;
@@ -1364,7 +1370,7 @@ namespace platf::dxgi {
       }
       change = ::video::change_e::unknown;
       const bool compare = config::video.nv.static_saver && config::video.minimum_fps_target == 0;
-      const int status = base.convert(img_base, compare ? &change : nullptr);
+      const int status = base.convert(img_base, compare ? &change : nullptr, &local_update);
       last_converted = status == 0 ? version : 0;
       return status;
     }

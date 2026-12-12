@@ -1,15 +1,43 @@
 /**
  * @file src/platform/windows/frame_change.h
- * @brief Compare consecutive composited desktop textures without downloading desktop pixels.
+ * @brief Compare composited desktop textures and optionally extract bounded lossless updates.
  */
 #pragma once
 
 // local includes
 #include "display.h"
+#include "local_update.h"
 
 namespace platf::dxgi {
   /** @brief Encoder-local GPU comparison. A missing or failed comparison always sends the frame. */
   class frame_change_t {
+    using update_t = ::video::local_update_t;  ///< Optional overlay output.
+
+    /** @brief One compute kernel with its own typed output and staging buffer. */
+    struct kernel_t {
+      /** @brief Create the shader and exactly the number of output words it may write. */
+      bool init(ID3D11Device *device, ID3DBlob *code, UINT words) {
+        D3D11_BUFFER_DESC buffer {};
+        buffer.ByteWidth = words * sizeof(UINT);
+        buffer.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = DXGI_FORMAT_R32_UINT;
+        uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements = words;
+        if (!code || FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)) || FAILED(device->CreateBuffer(&buffer, nullptr, &data)) || FAILED(device->CreateUnorderedAccessView(data.get(), &uav, &output))) {
+          return false;
+        }
+        buffer.Usage = D3D11_USAGE_STAGING;
+        buffer.BindFlags = 0;
+        buffer.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        return SUCCEEDED(device->CreateBuffer(&buffer, nullptr, &readback));
+      }
+
+      buf_t data, readback;  ///< Kernel output and its CPU-readable copy.
+      util::safe_ptr<ID3D11ComputeShader, &Release<ID3D11ComputeShader>> shader;  ///< Group comparison kernel.
+      util::safe_ptr<ID3D11UnorderedAccessView, &Release<ID3D11UnorderedAccessView>> output;  ///< Typed output view.
+    };
+
   public:
     /**
      * @brief Compare the locked texture with the previous conversion on this encoder.
@@ -18,10 +46,15 @@ namespace platf::dxgi {
      * @param code Compiled comparison shader, or null if unavailable.
      * @param input Composited source, prior to RGB conversion.
      * @param view View also used by the conversion shaders.
+     * @param update Optional result relative to the most recent normal video frame.
+     * @param tile_code Optional compacting shader, used only on compatible SDR inputs.
      * @return Scope of the change, or unknown if comparison is unavailable.
      */
-    ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view) {
+    ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr) {
       using enum ::video::change_e;
+      if (update) {
+        update->size = 0;
+      }
       if (disabled) {
         return unknown;
       }
@@ -47,29 +80,36 @@ namespace platf::dxgi {
         return full;
       }
 
+      const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code);
+      const bool extending = extract && update->mode == update_t::mode_e::extend;
+      auto &kernel = extract ? tiles : count;
       const UINT zero[4] {};
-      context->ClearUnorderedAccessViewUint(output.get(), zero);
-      ID3D11ShaderResourceView *sources[] {view, reference.get()};
-      context->CSSetShaderResources(0, 2, sources);
-      context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-      context->CSSetShader(shader.get(), nullptr, 0);
+      context->ClearUnorderedAccessViewUint(kernel.output.get(), zero);
+      ID3D11ShaderResourceView *sources[] {view, reference.get(), extending ? base_view.get() : reference.get()};
+      context->CSSetShaderResources(0, extract ? 3 : 2, sources);
+      context->CSSetUnorderedAccessViews(0, 1, &kernel.output, nullptr);
+      context->CSSetShader(kernel.shader.get(), nullptr, 0);
       const UINT columns = (width + 15) / 16;
       const UINT rows = (height + 15) / 16;
       context->Dispatch(columns, rows, 1);
-      ID3D11ShaderResourceView *empty[2] {};
+      ID3D11ShaderResourceView *empty[3] {};
       ID3D11UnorderedAccessView *none = nullptr;
-      context->CSSetShaderResources(0, 2, empty);
+      context->CSSetShaderResources(0, extract ? 3 : 2, empty);
       context->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
       context->CSSetShader(nullptr, nullptr, 0);
-      context->CopyResource(readback.get(), counter.get());
+      context->CopyResource(kernel.readback.get(), kernel.data.get());
       D3D11_MAPPED_SUBRESOURCE result {};
-      if (FAILED(context->Map(readback.get(), 0, D3D11_MAP_READ, 0, &result))) {
+      if (FAILED(context->Map(kernel.readback.get(), 0, D3D11_MAP_READ, 0, &result))) {
         disabled = true;
         return unknown;
       }
-      const auto changed = *static_cast<const UINT *>(result.pData);
-      context->Unmap(readback.get(), 0);
+      const auto *words = static_cast<const std::uint32_t *>(result.pData);
+      const auto changed = words[0];
       const bool large = changed * 8 >= columns * rows;
+      if (extract && changed && !large && words[1] <= update_t::max_tiles) {
+        packer.encode(*update, width, height, {words + 2, words[1] * update_t::tile_words});
+      }
+      context->Unmap(kernel.readback.get(), 0);
       // A 60 Hz application on a 120 Hz desktop often alternates motion and exact repeats.
       // Only bypass comparisons after a run of genuinely different images.
       motion = large ? motion + 1 : 0;
@@ -80,6 +120,11 @@ namespace platf::dxgi {
       }
       if (!changed) {
         return unchanged;
+      }
+      if (extract && !extending && update->size) {
+        // Retain the exact RGB base while continuing to keep a current fallback video texture.
+        std::swap(previous, base);
+        std::swap(reference, base_view);
       }
       context->CopyResource(previous.get(), input);
       return large ? full : local;
@@ -98,30 +143,31 @@ namespace platf::dxgi {
       desc.MiscFlags = 0;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.CPUAccessFlags = 0;
-      if (FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)) || FAILED(device->CreateTexture2D(&desc, nullptr, &previous)) || FAILED(device->CreateShaderResourceView(previous.get(), nullptr, &reference))) {
+      return count.init(device, code, 1) && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &previous)) && SUCCEEDED(device->CreateShaderResourceView(previous.get(), nullptr, &reference));
+    }
+
+    /** @brief Only allocate a second reference after an eligible receiver has reported a rendered frame. */
+    bool tiles_available(ID3D11Device *device, ID3DBlob *code) {
+      if (base_view) {
+        return true;
+      }
+      if (tiles_disabled || !code || format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return false;
       }
-      D3D11_BUFFER_DESC buffer {};
-      buffer.ByteWidth = sizeof(UINT);
-      buffer.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-      D3D11_UNORDERED_ACCESS_VIEW_DESC uav {};
-      uav.Format = DXGI_FORMAT_R32_UINT;
-      uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-      uav.Buffer.NumElements = 1;
-      if (FAILED(device->CreateBuffer(&buffer, nullptr, &counter)) || FAILED(device->CreateUnorderedAccessView(counter.get(), &uav, &output))) {
-        return false;
-      }
-      buffer.Usage = D3D11_USAGE_STAGING;
-      buffer.BindFlags = 0;
-      buffer.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      return SUCCEEDED(device->CreateBuffer(&buffer, nullptr, &readback));
+      D3D11_TEXTURE2D_DESC desc {};
+      previous->GetDesc(&desc);
+      tiles_disabled = !tiles.init(device, code, 2 + update_t::max_tiles * update_t::tile_words) ||
+                       FAILED(device->CreateTexture2D(&desc, nullptr, &base)) || FAILED(device->CreateShaderResourceView(base.get(), nullptr, &base_view));
+      return !tiles_disabled;
     }
 
     texture2d_t previous;  ///< Last compared RGB input.
     shader_res_t reference;  ///< View of the retained RGB input.
-    buf_t counter, readback;  ///< Number of changed groups on GPU and staging copy.
-    util::safe_ptr<ID3D11ComputeShader, &Release<ID3D11ComputeShader>> shader;  ///< Group comparison kernel.
-    util::safe_ptr<ID3D11UnorderedAccessView, &Release<ID3D11UnorderedAccessView>> output;  ///< Typed counter view.
+    texture2d_t base;  ///< Most recent video picture while a local update is visible.
+    shader_res_t base_view;  ///< Immutable source for independent, loss-tolerant deltas.
+    kernel_t count, tiles;  ///< Ordinary static detection and negotiated tile collection.
+    local_update_encoder_t packer;  ///< Encoder-local compression scratch.
+    bool tiles_disabled = false;  ///< Preserve ordinary static savings when tile allocation fails.
     UINT width = 0, height = 0;  ///< Dimensions of the retained input.
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  ///< Format of the retained input.
     unsigned motion = 0;  ///< Consecutive large changes.

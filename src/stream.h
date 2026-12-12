@@ -22,6 +22,7 @@ namespace stream {
   constexpr auto AUDIO_STREAM_PORT = 11;  ///< GameStream base-port offset used for the audio UDP stream.
 
   struct session_t;
+  class local_update_channel_t;
 
   /**
    * @brief Stream configuration shared by capture and network senders.
@@ -107,6 +108,12 @@ namespace stream {
 
     /** @brief Check for a current Moonbeam acknowledgment of this exact video frame. */
     bool video_submitted(session_t *session, std::uint32_t frame);
+
+    /** @brief Access this session's lossless overlay channel when the control protocol supports it. */
+    local_update_channel_t *local_updates(session_t *session);
+
+    /** @brief Wake the control thread after placing a new lossless snapshot in its mailbox. */
+    void notify_local_update(session_t *session);
 
     /** @brief Cumulative sent video UDP payload, including FEC, encryption and retransmits when savings are enabled. */
     std::uint64_t video_bytes(session_t *session);

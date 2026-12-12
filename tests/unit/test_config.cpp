@@ -373,6 +373,11 @@ TEST_F(ConfigPersistenceTest, StaticSaverIsIndependentOfQuality) {
   ASSERT_EQ(file_handler::write_file(apps.string().c_str(), "{}"), 0);
   config::stream.file_apps = apps.string();
   EXPECT_FALSE(nvenc::nvenc_config {}.static_saver);
+  EXPECT_FALSE(nvenc::nvenc_config {}.local_updates);
+  config::apply_config_for_test("nvenc_local_updates = enabled\n");
+  EXPECT_TRUE(config::video.nv.local_updates);
+  config::apply_config_for_test("nvenc_local_updates = disabled\n");
+  EXPECT_FALSE(config::video.nv.local_updates);
   config::apply_config_for_test("nvenc_static_saver = enabled\nnvenc_twopass = full_res\nnvenc_preset = 7\nminimum_fps_target = 30\n");
   EXPECT_TRUE(config::video.nv.static_saver);
   EXPECT_EQ(config::video.minimum_fps_target, 30);

@@ -27,9 +27,13 @@
 #include "globals.h"
 #include "input.h"
 #include "live_modules.h"
+#include "local_update_channel.h"
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef _WIN32
+  #include "platform/windows/control_wake.h"
+#endif
 #include "process.h"
 #include "stream.h"
 #include "stream_adaptation.h"
@@ -399,6 +403,11 @@ namespace stream {
      */
     int bind(net::af_e address_family, std::uint16_t port) {
       _host = net::host_create(address_family, _addr, port);
+#ifdef _WIN32
+      if (_host && config::video.nv.local_updates && config::video.nv.static_saver && !wake.init(_host->socket)) {
+        BOOST_LOG(warning) << "Local update notifications unavailable, using timed control service";
+      }
+#endif
 
       return !(bool) _host;
     }
@@ -423,9 +432,9 @@ namespace stream {
     /**
      * @brief Visit each active control server session.
      *
-     * @param timeout Maximum time to wait for the operation.
+     * @param interactive Whether a renderer is ready for low-latency desktop updates.
      */
-    void iterate(std::chrono::milliseconds timeout);
+    void iterate(bool interactive);
 
     /**
      * @brief Call the handler for a given control stream message.
@@ -480,6 +489,9 @@ namespace stream {
     sync_util::sync_t<std::map<net::peer_t, session_t *>> _peer_to_session;  ///< Peer to session.
 
     ENetAddress _addr;  ///< Local ENet address used by the control channel.
+#ifdef _WIN32
+    platf::control_wake_t wake;  ///< Let the encoder interrupt the incoming network wait.
+#endif
     net::host_t _host;  ///< ENet host object that owns the control socket.
   };
 
@@ -509,6 +521,7 @@ namespace stream {
     video_pacing_t pacing;  ///< Independent video pacing for this client.
     video_repair_t repair;  ///< Short-lived packet cache scoped to this connection.
     adaptation_t adaptation;  ///< Per-client link observations and parity budget.
+    std::unique_ptr<local_update_channel_t> overlays;  ///< Optional V2 session mailbox, owned until both workers exit.
     std::atomic<std::uint64_t> video_bytes {0};  ///< UDP payload including parity and repairs for idle reporting.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
@@ -571,6 +584,7 @@ namespace stream {
       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
       client_fec_feedback_t client_fec_feedback;  ///< Deduplication state for inbound FEC reports.
       enet_uint32 last_rtt_ack = 0;  ///< ENet ACK timestamp of the last control RTT observation.
+      bool local_renderer = false;  ///< Log only the first negotiated renderer for this session.
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
@@ -824,9 +838,22 @@ namespace stream {
     }
   }
 
-  void control_server_t::iterate(std::chrono::milliseconds timeout) {
+  void control_server_t::iterate(bool interactive) {
     ENetEvent event;
-    auto res = enet_host_service(_host.get(), &event, (enet_uint32) timeout.count());
+    enet_uint32 timeout = interactive ? 1 : 150;
+#ifdef _WIN32
+    if (interactive && wake) {
+      timeout = 0;
+    }
+#endif
+    auto res = enet_host_service(_host.get(), &event, timeout);
+#ifdef _WIN32
+    if (res == 0 && !timeout) {
+      if (wake.wait(_host->socket)) {
+        res = enet_host_service(_host.get(), &event, 0);
+      }
+    }
+#endif
 
     if (res > 0) {
       auto session = get_session(event.peer, event.data);
@@ -1207,6 +1234,48 @@ namespace stream {
     return 0;
   }
 
+  /** @brief Mirror enet_peer_send's single-packet limit before accepting an overlay on the encoder thread. */
+  static unsigned local_payload_limit(net::peer_t peer) {
+    const auto reserved = sizeof(ENetProtocolHeader) + sizeof(ENetProtocolSendFragment) +
+                          (peer->host->checksum ? sizeof(enet_uint32) : 0) + local_update_channel_t::envelope;
+    return peer->mtu > reserved ? static_cast<unsigned>(peer->mtu - reserved) : 0;
+  }
+
+  /**
+   * @brief Send a self-contained desktop snapshot on the control thread using the existing V2 cipher.
+   * @param session Negotiated Moonbeam session.
+   * @param body Network-order 0x5514 body, never split across datagrams.
+   * @return True if the encrypted packet was admitted to the peer's independent ENet channel.
+   */
+  static bool send_local_update(session_t *session, std::string_view body) {
+    const auto peer = session->control.peer;
+    if (!peer || peer->channelCount <= local_update_channel_t::channel || body.size() > video::local_update_t::capacity || body.size() > local_payload_limit(peer)) {
+      return false;
+    }
+    std::array<unsigned char, sizeof(control_header_v2) + video::local_update_t::capacity> message;
+    boost::endian::store_little_u16(message.data(), local_update_channel_t::type);
+    boost::endian::store_little_u16(message.data() + 2, static_cast<std::uint16_t>(body.size()));
+    std::memcpy(message.data() + sizeof(control_header_v2), body.data(), body.size());
+    const auto wire = body.size() + local_update_channel_t::overhead;
+    if (config::stream.auto_fec && !session->adaptation.budget.repair(local_update_channel_t::clock::now(), wire)) {
+      return false;
+    }
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(message.size()) + crypto::cipher::tag_size> encrypted;
+    const auto payload = encode_control(session, {reinterpret_cast<const char *>(message.data()), sizeof(control_header_v2) + body.size()}, encrypted);
+    if (payload.empty()) {
+      return false;
+    }
+    // Every snapshot replaces the previous one. Never queue reliable stale pixels behind a loss.
+    net::packet_t packet {enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_UNSEQUENCED)};
+    if (!packet || enet_peer_send(peer, local_update_channel_t::channel, packet.get())) {
+      return false;
+    }
+    packet.release();
+    session->broadcast_ref->control_server.flush();
+    session->adaptation.resent(wire);
+    return true;
+  }
+
   /**
    * @brief Run the broadcast control-channel worker thread.
    *
@@ -1242,6 +1311,17 @@ namespace stream {
     server->map(network_feedback_t::type, [](session_t *session, const std::string_view &payload) {
       if (session->config.controlProtocolType == 13 && (config::stream.auto_fec || config::video.nv.static_saver)) {
         session->adaptation.receiver.accept(payload, network_feedback_t::clock::now());
+      }
+    });
+
+    server->map(local_update_channel_t::feedback, [](session_t *session, const std::string_view &payload) {
+      if (session->overlays && session->control.peer && session->control.peer->channelCount > local_update_channel_t::channel) {
+        const auto limit = local_payload_limit(session->control.peer);
+        const auto now = local_update_channel_t::clock::now();
+        if (session->overlays->accept(payload, now, limit) && !session->control.local_renderer && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
+          session->control.local_renderer = true;
+          BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit;
+        }
       }
     });
 
@@ -1447,6 +1527,7 @@ namespace stream {
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool servicing_overlays = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1514,6 +1595,11 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+            if (session->overlays) {
+              servicing_overlays |= session->overlays->service(local_update_channel_t::clock::now(), session->control.peer->roundTripTime, [session](std::string_view body) {
+                return send_local_update(session, body);
+              });
+            }
           }
 
           ++pos;
@@ -1526,7 +1612,9 @@ namespace stream {
         break;
       }
 
-      server->iterate(150ms);
+      // The encoder produces overlays independently of incoming input. Keep the original
+      // wait for clients without a live renderer, including all legacy Moonlight clients.
+      server->iterate(servicing_overlays);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -2527,6 +2615,16 @@ namespace stream {
       return session && session->adaptation.receiver.submitted(frame, network_feedback_t::clock::now());
     }
 
+    local_update_channel_t *local_updates(session_t *session) {
+      return session ? session->overlays.get() : nullptr;
+    }
+
+    void notify_local_update(session_t *session) {
+#ifdef _WIN32
+      session->broadcast_ref->control_server.wake.notify();
+#endif
+    }
+
     std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session) {
       return session ? session->diagnostics : nullptr;
     }
@@ -2672,6 +2770,11 @@ namespace stream {
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
+#ifdef _WIN32
+      if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0 && config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+        session->overlays = std::make_unique<local_update_channel_t>(config.monitor.width, config.monitor.height, config.packetsize, config.monitor.bitrate, config.monitor.framerate);
+      }
+#endif
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);

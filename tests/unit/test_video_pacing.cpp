@@ -16,6 +16,7 @@
 #include <string>
 
 // local includes
+#include "src/local_update_channel.h"
 #include "src/stream_adaptation.h"
 #include "src/thread_safe.h"
 #include "src/video_idle.h"
@@ -399,10 +400,12 @@ TEST(VideoIdle, RefinesStaticTextThenSleepsUntilAChange) {
   using enum video::change_e;
   video::idle_control_t idle;
   auto t = video::idle_control_t::clock::time_point {100s};
+  EXPECT_FALSE(idle.settled());
   for (int i = 0; i < 60; ++i) {
     EXPECT_TRUE(idle.transmit(t, i == 0 ? full : unchanged, false, true));
     t += 8ms;
   }
+  EXPECT_TRUE(idle.settled());
   t -= 8ms;
   for (auto delay : {32ms, 64ms, 128ms}) {
     t += delay;
@@ -415,6 +418,7 @@ TEST(VideoIdle, RefinesStaticTextThenSleepsUntilAChange) {
   EXPECT_FALSE(idle.transmit(t + 1ms, unchanged, false, true));
   EXPECT_TRUE(idle.transmit(t + 2ms, local, false, true));
   EXPECT_TRUE(idle.transmit(t + 3ms, unchanged, true, true));
+  EXPECT_FALSE(idle.settled());
   EXPECT_TRUE(idle.transmit(t + 4ms, unchanged, false, true));
   EXPECT_TRUE(idle.transmit(t + 5ms, unknown, false, true));
 }
@@ -455,6 +459,198 @@ TEST(VideoIdle, KeepsRefreshingUnconfirmedFrames) {
   EXPECT_TRUE(idle.transmit(end + 252ms, unchanged, false, true));
   EXPECT_TRUE(idle.transmit(end + 275ms, unchanged, false, true));
 }
+
+namespace {
+  using overlay_t = stream::local_update_channel_t;
+  using mode_e = video::local_update_t::mode_e;
+  using decision_e = overlay_t::decision_e;
+
+  /** @brief Serialize the six big-endian fields emitted by Moonbeam Android. */
+  std::string overlay_status(unsigned status, unsigned seq = 0, unsigned base = 101, unsigned width = 65, unsigned height = 33) {
+    return feedback_packet({1, status, seq, base, width, height}).substr(0, 24);
+  }
+
+  /** @brief Generate a header-only update restoring the unmodified base. */
+  video::local_update_t clear_update(mode_e mode = mode_e::start) {
+    video::local_update_t result;
+    result.mode = mode;
+    result.size = result.header;
+    result.data[3] = 1;
+    result.data[13] = 65;
+    result.data[15] = 33;
+    return result;
+  }
+
+  /** @brief Compare actual Android control vectors with the host parser, including a lost intermediate ACK. */
+  TEST(LocalUpdates, AndroidRendererFeedbackAndClear) {
+    using enum video::change_e;
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    const auto start = overlay_t::clock::time_point {30s};
+    EXPECT_EQ(channel.prepare(start), mode_e::off);
+    EXPECT_EQ(channel.submit(start, 101, local, clear_update(), false), decision_e::video);
+    EXPECT_FALSE(channel.accept("", start));
+    EXPECT_FALSE(channel.accept(overlay_status(1) + "x", start));
+    auto wrong = overlay_status(1);
+    wrong[3] = 2;
+    EXPECT_FALSE(channel.accept(wrong, start));
+    EXPECT_FALSE(channel.accept(overlay_status(4), start));
+    EXPECT_FALSE(channel.accept(overlay_status(1, 5), start));
+    EXPECT_FALSE(channel.accept(overlay_status(1, 0, 0), start));
+    EXPECT_FALSE(channel.accept(overlay_status(1, 0, 101, 64), start));
+    EXPECT_FALSE(channel.accept(overlay_status(1, 0, 101, 65, 32), start));
+    EXPECT_FALSE(channel.accept(overlay_status(2, 1), start));
+    ASSERT_TRUE(channel.accept(overlay_status(1), start));
+    EXPECT_EQ(channel.prepare(start), mode_e::start);
+    EXPECT_EQ(channel.submit(start, 0, local, clear_update(), false), decision_e::video);
+    for (unsigned i = 1; i <= 10; ++i) {
+      const auto now = start + i * 8ms;
+      ASSERT_EQ(channel.submit(now, 101, local, clear_update(channel.prepare(now)), false), decision_e::patch);
+      EXPECT_EQ(channel.prepare(now), mode_e::extend);
+      EXPECT_FALSE(channel.accept(overlay_status(2, i), now));
+      ASSERT_TRUE(channel.service(now + 1ms, 12, [i](std::string_view body) {
+        EXPECT_EQ(body.size(), 20u);
+        EXPECT_EQ(body, feedback_packet({1, i, 101, 0x00410021, 0}).substr(0, 20));
+        return true;
+      }));
+      if (i == 5) {
+        EXPECT_TRUE(channel.accept(overlay_status(2, 4), now + 2ms));
+      }
+    }
+    EXPECT_FALSE(channel.accept(overlay_status(2, 10, 100), start + 81ms));
+    EXPECT_FALSE(channel.accept(overlay_status(2, 11), start + 81ms));
+    EXPECT_TRUE(channel.accept(overlay_status(2, 9), start + 82ms));
+    EXPECT_FALSE(channel.accept(overlay_status(2, 9), start + 83ms));
+    EXPECT_TRUE(channel.accept(overlay_status(2, 10), start + 86ms));
+    EXPECT_EQ(channel.submit(start + 2s, 101, unchanged, {}, false), decision_e::hold);
+    EXPECT_TRUE(channel.service(start + 2s, 15, [](auto) {
+      ADD_FAILURE() << "Already drawn";
+      return false;
+    }));
+    const auto totals = channel.counters();
+    EXPECT_EQ(totals.queued_us, 10000u);
+    EXPECT_EQ(totals.packets, 10u);
+    EXPECT_EQ(totals.bytes, 480u);
+    EXPECT_EQ(totals.applied, 3u);
+    EXPECT_EQ(totals.ack_us, 26000u);
+    EXPECT_EQ(channel.submit(start + 2500ms, 101, unchanged, {}, false), decision_e::restore);
+    EXPECT_EQ(channel.prepare(start + 2500ms), mode_e::off);
+    EXPECT_FALSE(channel.accept(overlay_status(1), start + 2600ms));
+  }
+
+  /** @brief Missed changes cannot consume the recovery window forever. */
+  TEST(LocalUpdates, RetriesOnlyNewestThenRestoresOnIdleOrDuringMotion) {
+    using enum video::change_e;
+    const auto start = overlay_t::clock::time_point {30s};
+    for (const auto change : {local, unchanged}) {
+      overlay_t channel(65, 33, 1392, 33962, 120);
+      ASSERT_TRUE(channel.accept(overlay_status(1), start));
+      EXPECT_EQ(channel.submit(start, 101, local, clear_update(), false), decision_e::patch);
+      EXPECT_EQ(channel.submit(start + 2ms, 101, local, clear_update(mode_e::extend), false), decision_e::patch);
+      auto send = [](std::string_view body) {
+        EXPECT_EQ(body[7], 2);
+        return true;
+      };
+      for (auto delay : {1ms, 3ms, 18ms, 20ms, 37ms, 41ms}) {
+        EXPECT_TRUE(channel.service(start + delay, 5, send));
+      }
+      EXPECT_EQ(channel.counters().packets, 3u);
+      EXPECT_EQ(channel.counters().coalesced, 1u);
+      EXPECT_EQ(channel.counters().retries, 2u);
+      EXPECT_FALSE(channel.accept(overlay_status(2, 1), start + 42ms));
+      EXPECT_EQ(channel.submit(start + 44ms, 101, change, clear_update(mode_e::extend), false), change == local ? decision_e::patch : decision_e::hold);
+      EXPECT_FALSE(channel.service(start + 45ms, 10, send));
+      EXPECT_EQ(channel.submit(start + 45ms, 101, change, {}, false), decision_e::restore);
+      EXPECT_EQ(channel.counters().restored, 1u);
+      EXPECT_EQ(channel.counters().expired, 1u);
+      EXPECT_EQ(channel.prepare(start + 999ms), mode_e::off);
+      EXPECT_EQ(channel.prepare(start + 1100ms), mode_e::off);
+      EXPECT_TRUE(channel.accept(overlay_status(1, 0, 102), start + 1100ms));
+      EXPECT_EQ(channel.prepare(start + 1100ms), mode_e::start);
+      EXPECT_FALSE(channel.accept(overlay_status(2, 2), start + 1101ms));
+    }
+  }
+
+  /** @brief A repeatedly stalled UI returns to video, even if each individual confirmation beats its deadline. */
+  TEST(LocalUpdates, FallsBackAfterSlowDrawsWithoutConfusingNetworkRttWithDrawTime) {
+    const auto t = overlay_t::clock::time_point {20s};
+    overlay_t channel(65, 33, 1024, 45000, 120);
+    ASSERT_TRUE(channel.accept(overlay_status(1), t));
+    for (unsigned i = 1; i <= 8; ++i) {
+      const auto now = t + 55ms * i;
+      ASSERT_EQ(channel.submit(now, 101, video::change_e::local, clear_update(channel.prepare(now)), false), decision_e::patch);
+      ASSERT_TRUE(channel.service(now, i <= 4 ? 26 : 7, [](auto) {
+        return true;
+      }));
+      ASSERT_TRUE(channel.accept(overlay_status(2, i), now + 32ms));
+      EXPECT_EQ(channel.counters().slow, i == 8 ? 1u : 0u);
+    }
+    EXPECT_EQ(channel.submit(t + 480ms, 101, video::change_e::unchanged, {}, false), decision_e::restore);
+    EXPECT_FALSE(channel.accept(overlay_status(1, 0, 102), t + 3s));
+    EXPECT_TRUE(channel.accept(overlay_status(1, 0, 102), t + 4s));
+    EXPECT_EQ(channel.prepare(t + 4s), mode_e::start);
+  }
+
+  /** @brief Negotiation extends the initial text refinement once, without delaying changed inputs. */
+  TEST(LocalUpdates, PreservesDetailOnAReferenceThatWillRemainOnScreen) {
+    video::idle_control_t idle;
+    const auto t = overlay_t::clock::time_point {5s};
+    for (unsigned i = 0; i < 84; ++i) {
+      if (i >= 20) {
+        idle.prepare_overlay();
+      }
+      EXPECT_FALSE(idle.settled());
+      EXPECT_TRUE(idle.transmit(t + 8ms * i, i == 0 ? video::change_e::full : video::change_e::unchanged, false, true));
+    }
+    idle.prepare_overlay();
+    EXPECT_TRUE(idle.settled());
+  }
+
+  /** @brief Every form of reference damage must get back to normal video without a new desktop event. */
+  TEST(LocalUpdates, GuardReferenceLifetimeAndTransportBudget) {
+    using enum video::change_e;
+    const auto t = overlay_t::clock::time_point {10s};
+    overlay_t insufficient(65, 33, 1024, 50, 120);
+    ASSERT_TRUE(insufficient.accept(overlay_status(1), t));
+    EXPECT_EQ(insufficient.prepare(t), mode_e::off);
+    overlay_t small_mtu(65, 33, 1392, 45000, 120);
+    ASSERT_TRUE(small_mtu.accept(overlay_status(1), t, 844));
+    auto packet = clear_update();
+    packet.size = 845;
+    EXPECT_EQ(small_mtu.submit(t, 101, local, packet, false), decision_e::video);
+    EXPECT_EQ(small_mtu.counters().rejected, 0u);
+    --packet.size;
+    EXPECT_EQ(small_mtu.submit(t, 101, local, packet, false), decision_e::patch);
+    for (unsigned i = 1; i <= 4; ++i) {
+      packet.size = 845;
+      packet.mode = small_mtu.prepare(t + i * 8ms);
+      EXPECT_EQ(small_mtu.submit(t + i * 8ms, 100 + i, local, packet, false), decision_e::video);
+    }
+    EXPECT_EQ(small_mtu.prepare(t + 91ms), mode_e::off);
+    EXPECT_EQ(small_mtu.prepare(t + 92ms), mode_e::start);
+    for (unsigned reason = 0; reason < 7; ++reason) {
+      overlay_t channel(65, 33, 1024, 45000, 120);
+      ASSERT_TRUE(channel.accept(overlay_status(1), t));
+      auto large = clear_update();
+      large.size = 925;
+      EXPECT_EQ(channel.submit(t, 101, local, large, false), decision_e::video);
+      EXPECT_EQ(channel.submit(t, 101, local, clear_update(mode_e::extend), false), decision_e::video);
+      ASSERT_EQ(channel.submit(t, 101, local, clear_update(), false), decision_e::patch);
+      if (reason == 0) {
+        EXPECT_TRUE(channel.accept(overlay_status(3, 9), t + 1ms));
+      } else if (reason == 1) {
+        EXPECT_FALSE(channel.service(t + 1ms, 12, [](auto) {
+          return false;
+        }));
+      } else if (reason == 2) {
+        EXPECT_TRUE(channel.accept(overlay_status(1, 0, 102), t + 1ms));
+      }
+      const auto change = reason == 5 ? full : reason == 6 ? local :
+                                                             unchanged;
+      EXPECT_EQ(channel.submit(t + 2ms, reason == 4 ? 102 : 101, change, {}, reason == 3), reason < 5 ? decision_e::restore : decision_e::video);
+      EXPECT_EQ(channel.submit(t + 3ms, 102, unchanged, {}, false), decision_e::video);
+    }
+  }
+}  // namespace
 
 /** @brief Missing, stale, failed and mismatched submissions cannot silence the video channel. */
 TEST(VideoIdle, RequiresExactFreshConfirmation) {

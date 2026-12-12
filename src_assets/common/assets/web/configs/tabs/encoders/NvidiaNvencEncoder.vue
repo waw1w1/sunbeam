@@ -69,6 +69,13 @@ const splitModes = [
               default="false"
     ></Checkbox>
 
+    <Checkbox v-if="platform === 'windows'" class="mb-3"
+              id="nvenc_local_updates"
+              locale-prefix="config"
+              v-model="config.nvenc_local_updates"
+              default="false"
+    ></Checkbox>
+
     <!-- Spatial AQ -->
     <Checkbox class="mb-3"
               id="nvenc_spatial_aq"

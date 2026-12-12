@@ -65,6 +65,7 @@ namespace nvenc {
     // Enable split-frame encoding if the gpu has multiple NVENC hardware clusters
     nvenc_split_frame_encoding split_frame_encoding = nvenc_split_frame_encoding::driver_decides;  ///< Split frame encoding.
     bool static_saver = false;  ///< Suppress redundant desktop updates after quality refinement on Windows.
+    bool local_updates = false;  ///< Allow lossless changes on a confirmed Moonbeam video surface.
   };
 
 }  // namespace nvenc

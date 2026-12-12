@@ -52,6 +52,10 @@ describe('NVENC split frame encoding', () => {
     expect(config.nvenc_static_saver).toBe('disabled')
     wrapper.getComponent('#nvenc_static_saver').vm.$emit('update:modelValue', 'enabled')
     expect(config.nvenc_static_saver).toBe('enabled')
+    expect(config.nvenc_local_updates).toBe('disabled')
+    wrapper.getComponent('#nvenc_local_updates').vm.$emit('update:modelValue', 'enabled')
+    expect(config.nvenc_local_updates).toBe('enabled')
+    expect(config.nvenc_static_saver).toBe('enabled')
     expect(config.nvenc_split_encode).toBe('three')
     expect(config.nvenc_twopass).toBe('full_res')
   })
@@ -60,6 +64,7 @@ describe('NVENC split frame encoding', () => {
     const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'linux', config: { ...defaults } }, global: globalOptions })
     expect(wrapper.find('#nvenc_split_encode').exists()).toBe(false)
     expect(wrapper.find('#nvenc_static_saver').exists()).toBe(false)
+    expect(wrapper.find('#nvenc_local_updates').exists()).toBe(false)
   })
 })
 

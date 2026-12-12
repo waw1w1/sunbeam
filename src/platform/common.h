@@ -684,6 +684,7 @@ namespace platf {
     virtual bool init_encoder(const video::config_t &client_config, const video::sunshine_colorspace_t &colorspace) = 0;
 
     ::video::change_e change = ::video::change_e::unknown;  ///< Result of the latest successful conversion.
+    ::video::local_update_t local_update;  ///< Optional independent SDR desktop changes.
     nvenc::nvenc_encoder *nvenc = nullptr;  ///< NVENC encoder instance owned by the encode device.
   };
 

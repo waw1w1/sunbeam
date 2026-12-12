@@ -23,6 +23,9 @@
 
 // local includes
 #include <src/network.h>
+#ifdef _WIN32
+  #include <src/platform/windows/control_wake.h>
+#endif
 #include <src/stream_client_feedback.h>
 
 namespace stream {
@@ -266,3 +269,31 @@ TEST(ClientFecFeedbackTests, ExpiresFramesOutsideTheDeduplicationWindow) {
   EXPECT_TRUE(feedback.accept(fec_report(611)));
   EXPECT_FALSE(feedback.accept(fec_report(356, 1, 2)));
 }
+
+#ifdef _WIN32
+/** @brief A patch wakes the control owner directly. Reading the notification must leave incoming data intact. */
+TEST(ControlPacketTests, WakesForBothNewPixelsAndNormalInput) {
+  using boost::asio::ip::udp;
+  boost::asio::io_context io;
+  platf::control_wake_t wake;
+  EXPECT_FALSE(wake.init(INVALID_SOCKET));
+  EXPECT_FALSE(wake);
+  wake.notify();
+  udp::socket receiver(io, {boost::asio::ip::address_v4::loopback(), 0});
+  udp::socket sender(io, udp::v4());
+  const auto socket = receiver.native_handle();
+  ASSERT_TRUE(wake.init(socket));
+  EXPECT_TRUE(wake);
+  wake.notify();
+  wake.notify();
+  EXPECT_TRUE(wake.wait(socket));
+  EXPECT_FALSE(wake.wait(socket));
+  const std::array<char, 3> data {'a', 'b', 'c'};
+  ASSERT_EQ(sender.send_to(boost::asio::buffer(data), receiver.local_endpoint()), data.size());
+  ASSERT_TRUE(wake.wait(socket));
+  std::array<char, 3> copy {};
+  udp::endpoint source;
+  ASSERT_EQ(receiver.receive_from(boost::asio::buffer(copy), source), copy.size());
+  EXPECT_EQ(data, copy);
+}
+#endif

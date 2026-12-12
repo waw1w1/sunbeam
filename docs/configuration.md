@@ -2582,12 +2582,39 @@ Windows native NVENC can compare composited desktop pictures on the GPU before e
 Set `nvenc_static_saver = enabled` and leave `minimum_fps_target = 0` to opt in.
 The default is `disabled`. A positive minimum frame rate takes precedence.
 
-All detected changes, including cursor motion, go through the normal encoder. Startup,
+By default all detected changes, including cursor motion, go through the normal encoder. Startup,
 large updates and recovery requests retain normal refreshes to sharpen fine detail.
 Once the picture settles, an up-to-date decoder submission report from Moonbeam allows
 video to pause until the next change. Without that confirmation the host continues
 sending occasional refreshes. Audio and control traffic continue. Low video FPS and
 long gaps in client telemetry during intentional idle intervals are expected.
+
+### nvenc_local_updates
+
+Set `nvenc_local_updates = enabled` with `nvenc_static_saver = enabled` and
+`minimum_fps_target = 0` to allow small lossless desktop updates. The default is
+`disabled`. The Windows native NVENC path requires a one-to-one, unrotated, 8-bit
+RGB capture and SDR Rec. 709 output. Both 8-bit and 10-bit video can carry the base.
+Moonbeam Android 12.2.31 or later needs Android 10 or newer, a hardware accelerated
+overlay and reliable video presentation callbacks. Other clients retain normal video.
+
+Sunbeam advertises `SunshineLocalUpdateVersion=1` and waits for a renderer heartbeat
+on encrypted control V2. The host allows extra video refinement before using a still
+base. Each 0x5514 packet describes all changed pixels relative to one numbered video
+frame. It carries a version, sequence, video frame, visible dimensions, tile count
+and zero reserved field in network order (three 32-bit and four 16-bit integers).
+The zlib body contains up to 96 sorted tiles with 16-bit x and y coordinates followed
+by 16 × 16 RGBA pixels. Transparent pixels reveal the video base. Zero tiles clear
+the overlay and have no compressed body. Updates must fit a single control packet.
+
+The six 32-bit network-order fields in 0x5515 are version, status (1 ready, 2 drawn,
+3 reset), sequence, video frame, width and height. Each update replaces the previous
+one. The sender retries only the latest update. A missing draw confirmation, repeated
+slow draws, a surface reset, reference recovery or a change that cannot fit sends
+the latest image through the regular encoder. Video frame numbers advance only for
+video. The host logs encrypted update bytes separately from video UDP payload.
+`draw_ack_ms` includes the return path from the phone. Neither figure measures
+input-to-display latency.
 
 ### nvenc_vbv_increase
 

@@ -18,6 +18,7 @@
 
   // lib includes
   #include <d3dcompiler.h>
+  #include <zlib.h>
 
   // local includes
   #include <src/crypto.h>
@@ -117,6 +118,118 @@ namespace {
     dxgi::frame_change_t unavailable;
     EXPECT_EQ(unavailable.compare(device.get(), context.get(), nullptr, texture.get(), view.get()), unknown);
     EXPECT_EQ(unavailable.compare(device.get(), context.get(), code.get(), texture.get(), view.get()), unknown);
+  }
+
+  /** @brief Decode real GPU output, including a dropped update, a move, a clear and an incomplete edge tile. */
+  TEST(WindowsFrameChange, LosslessSnapshotsFollowTheVideoBaseAcrossDroppedUpdates) {
+    using enum video::change_e;
+    using update_t = video::local_update_t;
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+    dxgi::blob_t code, tiles;
+    const auto root = std::filesystem::path {SUNSHINE_SHADERS_DIR};
+    ASSERT_EQ(D3DCompileFromFile((root / "frame_change_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &code, nullptr), S_OK);
+    ASSERT_EQ(D3DCompileFromFile((root / "local_update_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &tiles, nullptr), S_OK);
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = 513;
+    desc.Height = 513;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dxgi::texture2d_t texture;
+    dxgi::shader_res_t view;
+    ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &texture), S_OK);
+    ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &view), S_OK);
+    const std::vector<std::uint32_t> base(desc.Width * desc.Height, 0xff101010);
+    auto pixels = base;
+    dxgi::frame_change_t detector;
+    update_t update;
+    const auto check = [&](update_t::mode_e mode, bool enable = true) {
+      context->UpdateSubresource(texture.get(), 0, nullptr, pixels.data(), desc.Width * 4, 0);
+      update.mode = mode;
+      return detector.compare(device.get(), context.get(), code.get(), texture.get(), view.get(), &update, enable ? tiles.get() : nullptr);
+    };
+    using enum update_t::mode_e;
+    EXPECT_EQ(check(off), full);
+    EXPECT_EQ(check(start, false), unchanged);
+    pixels.back() = 0xff010203;
+    EXPECT_EQ(check(start), local);
+    ASSERT_GT(update.size, update.header);
+    EXPECT_EQ(check(extend), unchanged);
+    EXPECT_EQ(update.size, 0u);
+    // Skip the first snapshot completely. The second must include both changes.
+    pixels[desc.Width + 17] = 0xff345678;
+    pixels[desc.Width + 18] = 0xff000000;
+    EXPECT_EQ(check(extend), local);
+    ASSERT_GT(update.size, update.header);
+    ASSERT_EQ(update.data[17], 2);
+    std::array<unsigned char, 2 * 1028> unpacked {};
+    uLongf length = unpacked.size();
+    ASSERT_EQ(uncompress(unpacked.data(), &length, update.data.data() + update.header, update.size - update.header), Z_OK);
+    ASSERT_EQ(length, unpacked.size());
+    std::array<unsigned char, 2 * 1028> expected {};
+    expected[1] = 16;
+    std::memcpy(expected.data() + 4 + 17 * 4, "\x34\x56\x78\xff\0\0\0\xff", 8);
+    std::memcpy(expected.data() + 1028, "\x02\0\x02\0\x01\x02\x03\xff", 8);
+    EXPECT_EQ(expected, unpacked);
+    pixels.back() = base.back();
+    EXPECT_EQ(check(extend), local);
+    EXPECT_EQ(update.data[17], 1);
+    pixels = base;
+    EXPECT_EQ(check(extend), local);
+    EXPECT_EQ(update.size, update.header);
+    EXPECT_EQ(update.data[17], 0);
+    for (unsigned i = 0; i < 97; ++i) {
+      pixels[(i / 32 * desc.Width + i % 32) * 16] ^= 1;
+    }
+    EXPECT_EQ(check(extend), local);
+    EXPECT_EQ(update.size, 0u);
+    // A forced video picture must become the next base, including all 97 changed tiles.
+    pixels[2] ^= 0x100;
+    EXPECT_EQ(check(start), local);
+    EXPECT_EQ(update.data[17], 1);
+    std::fill(pixels.begin(), pixels.end(), 0xff123456);
+    EXPECT_EQ(check(extend), full);
+    EXPECT_EQ(update.size, 0u);
+    dxgi::texture2d_t resized;
+    dxgi::shader_res_t resized_view;
+    --desc.Width;
+    ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &resized), S_OK);
+    ASSERT_EQ(device->CreateShaderResourceView(resized.get(), nullptr, &resized_view), S_OK);
+    EXPECT_EQ(detector.compare(device.get(), context.get(), code.get(), resized.get(), resized_view.get(), &update, tiles.get()), unknown);
+    EXPECT_EQ(update.size, 0u);
+    EXPECT_EQ(check(start), unknown);
+  }
+
+  /** @brief No truncation, duplicate positions or lossy reduction when a snapshot exceeds the wire cap. */
+  TEST(WindowsFrameChange, RejectsUnrepresentableOrOversizedSnapshots) {
+    dxgi::local_update_encoder_t encoder;
+    video::local_update_t update;
+    std::array<std::uint32_t, 514> words {};
+    EXPECT_TRUE(encoder.encode(update, 65, 33, {}));
+    EXPECT_EQ(update.size, update.header);
+    EXPECT_FALSE(encoder.encode(update, 0, 33, words));
+    EXPECT_FALSE(encoder.encode(update, 65, 65536, words));
+    EXPECT_FALSE(encoder.encode(update, 65, 33, std::span {words}.first(3)));
+    EXPECT_FALSE(encoder.encode(update, 65, 33, words));
+    words[0] = 1;
+    EXPECT_FALSE(encoder.encode(update, 65, 33, words));
+    words[0] = 80;
+    EXPECT_FALSE(encoder.encode(update, 65, 33, words));
+    words[0] = 16;
+    EXPECT_TRUE(encoder.encode(update, 65, 33, words));
+    std::uint32_t seed = 713;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      if (i % 257) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        words[i] = seed | 0xff000000;
+      }
+    }
+    EXPECT_FALSE(encoder.encode(update, 65, 33, words));
+    EXPECT_EQ(update.size, 0u);
   }
 
   /// RGB channels stored as raw IEEE binary16 values for an scRGB texture.

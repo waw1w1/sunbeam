@@ -2633,17 +2633,23 @@ missing statistics and other formats keep the standard refinement policy. These
 measurements estimate convergence without a second encode or an extra frame queue.
 
 For a version 3 renderer, an extra case handles a moving window alternating with
-tiny edits. After warm-up the host must observe repeated pairs of sharp video
-pictures where the edit alone costs at least two thirds of the previous motion
-picture. Only a single control packet affecting at most 1/1,024 of the source
-pixels can replace one intermediate picture. The next capture always returns
+tiny edits. After warm-up the host must observe four pairs of sharp video
+pictures where the edit alone costs over 60% of the previous motion picture and
+over a third of the nominal picture budget. Only a single control packet affecting
+at most 1/1,024 of the source pixels can replace one intermediate picture.
+The next capture always returns
 to video, including an idle timeout. This path requires fresh renderer timing
 and pauses on congestion, superseded draws, excessive picture cost or high
 quantization. It leaves the stream frame rate, CBR target and VBV size intact.
 NVENC's internal frame-rate estimate for the next eligible motion picture is
-reduced by one eighth to account for the skipped submission. Rate reductions
-from network feedback take precedence. The host logs these single updates as
-`interleaved`. Actual savings vary with content and the receiver.
+reduced by approximately one twelfth to account for the skipped submission.
+Rate reductions from network feedback take precedence. The host logs eligible
+cycles as `mix_checks`, cycles deferred by congestion or renderer feedback as
+`mix_deferred`, and actual intervening sends as `interleaved`.
+The phone's control throttle alone does not establish forward
+link congestion. A drawing between two video frames may have to wait for the
+preceding picture. Bound the average time and allow for the observed video
+output time when checking the tail. Actual savings vary with content and the receiver.
 
 On a matching SDR NV12 or P010 desktop, Sunbeam also updates the retained NVENC
 input in place. The GPU collects changes relative to the preceding capture,
@@ -2711,7 +2717,7 @@ the corresponding repeat. The host can split around exceptions and combine
 patterns, fills and literal edits in one snapshot. A large area alone never
 forces an independent video stream or a new video reference frame.
 
-When the pattern stays in place and only a small foreground moves, the host
+After three consecutive small foreground edits over the pattern, the host
 can retain one more RGB texture. It never waits for a drawing to be confirmed.
 With a valid acknowledgment, bit 1 of the flags selects a foreground over that
 confirmed drawing. If it was itself a foreground, reuse only its original
@@ -2720,7 +2726,9 @@ An empty foreground has flags 2 and a valid reference and exposes just the
 background. Bitmap indices still address commands of the referenced drawing
 itself. The receiver keeps one flat background per foreground, with no chain of
 prior foregrounds. Without a usable reference the host can still draw from the
-original video picture. Advancing video retires both layers.
+original video picture. If a large part of the background starts moving again,
+the host compares that same capture directly against the video picture before
+deciding how to send it. Advancing video retires both layers.
 
 The six 32-bit network-order fields in 0x5515 are version, status (1 ready, 2 drawn,
 3 reset, 4 missing fragments in v2 or v3), sequence, video frame, width and height.

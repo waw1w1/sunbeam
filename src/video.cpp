@@ -2608,6 +2608,7 @@ namespace video {
     });
     stream::local_update_channel_t::counters_t last_counts {};
     unsigned patches = 0;
+    unsigned mix_checks = 0, mix_deferred = 0;
     double patch_ms = 0;
     idle_control_t idle;
     av1_refinement_t detail;
@@ -2654,10 +2655,15 @@ namespace video {
         update.changed_pixels = 0;
         update.interleaved = false;
         update.mode = !recovery ? overlays->prepare(waiting, &update) : local_update_t::mode_e::off;
-        update.interleaved &= measure_detail && update.mode == local_update_t::mode_e::start && cadence.ready();
         if (update.mode != local_update_t::mode_e::off) {
           idle.prepare_overlay();
           update.refining = update.adaptive && measure_detail ? detail.refining(!idle.settled()) : !idle.settled();
+          if (measure_detail && update.refining && update.mode == local_update_t::mode_e::start && cadence.ready()) {
+            ++mix_checks;
+            mix_deferred += !update.interleaved;
+          } else {
+            update.interleaved = false;
+          }
           if (update.refining && !update.adaptive) {
             update.mode = local_update_t::mode_e::off;
           }
@@ -2727,6 +2733,7 @@ namespace video {
                               << " patterned=" << counts.patterned - last_counts.patterned
                               << " foreground=" << counts.foreground - last_counts.foreground
                               << " interleaved=" << counts.interleaved - last_counts.interleaved
+                              << " mix_checks=" << mix_checks << " mix_deferred=" << mix_deferred
                               << " patch_changed_pct=" << (snapshots ? (counts.patch_pixels - last_counts.patch_pixels) * percent / snapshots : 0.0)
                               << " compared_video=" << compared << " video_changed_pct=" << (compared ? (counts.video_pixels - last_counts.video_pixels) * percent / compared : 0.0)
                               << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied
@@ -2735,7 +2742,7 @@ namespace video {
                               << " padding_saved_mbps=" << (counts.padding_saved - last_counts.padding_saved) * 8e-6 / seconds;
             }
             last_counts = counts;
-            patches = 0;
+            patches = mix_checks = mix_deferred = 0;
             patch_ms = 0;
           }
           previous_bytes = bytes;

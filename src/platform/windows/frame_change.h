@@ -163,7 +163,7 @@ namespace platf::dxgi {
       const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code, adaptive);
       const bool extending = extract && update->mode == update_t::mode_e::extend;
       if (!extending || !update->patterns) {
-        candidate = confirmed = 0;
+        candidate = confirmed = small_edits = 0;
       } else if (candidate) {
         if (rectangles.shares_background(update->reference, candidate)) {
           confirmed = update->reference;
@@ -171,7 +171,7 @@ namespace platf::dxgi {
         // Complete drawings can still be in flight when the first foreground
         // arrives. Use only a confirmed reference which retains this exact base.
         if (update->serial - (confirmed ? confirmed : candidate) > update_t::history) {
-          candidate = confirmed = 0;
+          candidate = confirmed = small_edits = 0;
         } else if (confirmed) {
           update->reference = confirmed;
           update->background = candidate;
@@ -204,6 +204,17 @@ namespace platf::dxgi {
       const auto *words = static_cast<const std::uint32_t *>(result.pData);
       const auto changed = words[0];
       const bool large = changed * 8 >= columns * rows;
+      if (candidate && changed * 8 >= background_tiles) {
+        // A cursor-only capture can arrive between two moving gradients.
+        // Compare a returning animation against the original video once,
+        // before modifying either RGB texture or publishing any drawing.
+        candidate = small_edits = 0;
+        if (confirmed) {
+          confirmed = 0;
+          context->Unmap(kernel.readback.get(), 0);
+          return compare(device, context, code, input, view, update, tile_code);
+        }
+      }
       if (extract && changed && adaptive) {
         update->changed_tiles = words[1];
         const auto length = adaptive_update_encoder_t::words(width, height);
@@ -225,8 +236,12 @@ namespace platf::dxgi {
         return unchanged;
       }
       if (extending && !candidate && update->size && update->pattern_count && !update->refining && changed * 8 < update->changed_tiles) {
-        // A large pattern has stopped moving. Keep one possible RGB backing, but
-        // continue sending independent drawings until the phone confirms it.
+        ++small_edits;
+      } else {
+        small_edits = 0;
+      }
+      if (small_edits == 3) {
+        // Keep a backing only after consecutive small edits. Never wait for its ACK.
         if (!background_view && !backing_failed) {
           previous->GetDesc(&desc);
           backing_failed = FAILED(device->CreateTexture2D(&desc, nullptr, &background)) ||
@@ -235,6 +250,7 @@ namespace platf::dxgi {
         if (background_view) {
           context->CopyResource(background.get(), input);
           candidate = update->serial;
+          background_tiles = update->changed_tiles;
         }
       }
       const bool preserve = extract && !extending && update->size;
@@ -296,6 +312,7 @@ namespace platf::dxgi {
     texture2d_t background;  ///< One optional settled pattern and its surrounding RGB desktop.
     shader_res_t background_view;  ///< Used only after a matching draw acknowledgment.
     std::uint32_t candidate = 0, confirmed = 0;  ///< Background and latest confirmed update using that background.
+    unsigned small_edits = 0, background_tiles = 0;  ///< Qualifying run and the coverage to compare against on resume.
     bool backing_failed = false;  ///< Preserve independent drawings if the extra texture is unavailable.
     kernel_t count, tiles, grid;  ///< Static detection, legacy tiles and adaptive grid.
     local_update_encoder_t packer;  ///< Encoder-local compression scratch.

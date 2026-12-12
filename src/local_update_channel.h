@@ -226,7 +226,16 @@ namespace stream {
     void observe_renderer(const renderer_sample_t &sample, clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
-      if (sample.resets || sample.throttle < 32 || (sample.received >= 4 && (sample.committed + 1 < sample.received || sample.superseded > 1 || std::chrono::microseconds(sample.patch_p95_us) > draw_budget))) {
+      // The phone's ENet throttle applies to its return path. It still calls
+      // for parity, but does not prove that the display fell behind.
+      const bool mixed = stats.interleaved != last_mixed;
+      last_mixed = stats.interleaved;
+      const auto video_wait = mixed && sample.video_count ? std::min(std::chrono::microseconds(sample.video_mean_us), std::chrono::duration_cast<std::chrono::microseconds>(draw_budget) / 2) : 0us;
+      // Arrival-to-commit for an intervening drawing includes the preceding
+      // video output. Keep the absolute mean limit and check the queue separately.
+      const bool late = std::chrono::microseconds(sample.patch_mean_us) > draw_budget ||
+                        std::chrono::microseconds(sample.patch_p95_us) > draw_budget + video_wait;
+      if (sample.resets || (sample.received >= 4 && (sample.committed + 1 < sample.received || sample.superseded > 1 || late))) {
         defer_mixing = now + 5s;
       }
       if (sample.video_count && sample.video_p95_us && std::chrono::microseconds(sample.video_p95_us) <= draw_budget) {
@@ -237,7 +246,7 @@ namespace stream {
       if (sample.throttle < 32) {
         protect_until = now + 2s;
       }
-      if ((sample.committed >= 4 && std::chrono::microseconds(sample.patch_p95_us) > draw_budget) || (sample.received >= 8 && sample.superseded > sample.received / 2)) {
+      if ((sample.committed >= 4 && late) || (sample.received >= 8 && sample.superseded > sample.received / 2)) {
         busy_until = now + 1500ms;
       }
     }
@@ -490,6 +499,7 @@ namespace stream {
     unsigned frame_budget = 0, video_cost = 0;  ///< Negotiated wire cap and moving average of non-key pictures.
     clock::time_point protect_until {}, busy_until {};  ///< Fresh loss reports and pressure on the renderer or link.
     clock::time_point smooth_until {}, defer_mixing {};  ///< Recent healthy video timing and compositor backoff.
+    std::uint64_t last_mixed = 0;  ///< Intervening drawings already accounted for at the previous phone report.
     local_update_fragments_t layout;  ///< Immutable split for the currently published snapshot.
     unsigned missing = 0;  ///< Pending selective retransmission mask for the latest drawing.
     bool requested = false, drawn = false;  ///< One request per serial and actual render progress on this base.

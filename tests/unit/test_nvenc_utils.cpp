@@ -467,7 +467,7 @@ TEST(NvencRateControlTest, DrawingSlotKeepsBitCeilingsAndRestoresNominalTiming) 
   ASSERT_TRUE(encoder.set_mixed_cadence(true));
   ASSERT_TRUE(encoder.set_mixed_cadence(true));
   EXPECT_EQ(driver.changes, 1);
-  EXPECT_EQ(driver.fps, 105u);
+  EXPECT_EQ(driver.fps, 110u);
   EXPECT_EQ(driver.rate_control.averageBitRate, 30000000u);
   EXPECT_EQ(driver.rate_control.vbvBufferSize, 250000u);
   ASSERT_TRUE(encoder.set_mixed_cadence(false));

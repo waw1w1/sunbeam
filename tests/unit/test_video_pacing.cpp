@@ -513,7 +513,7 @@ TEST(VideoIdle, InterleavesOnlyRepeatedSharpMotionWithExpensiveSmallEdits) {
   broad();
   EXPECT_FALSE(cadence.ready());
   // Even a sharp result is not useful when it costs as much as the original pair.
-  video::av1_cadence_t costly(8000000, 35000);
+  video::av1_cadence_t costly(8000000, 28000);
   for (unsigned i = 0; i < 31; ++i) {
     costly.observe(full, 600000, 43, 5500000, 12000);
     costly.observe(local, 500, 36, 5000000, 10000);
@@ -934,6 +934,41 @@ namespace {
     phone.video_p95_us = 25000;
     channel.observe_renderer(phone, now + 7s);
     channel.prepare(now + 7s, &update);
+    EXPECT_FALSE(update.interleaved);
+  }
+
+  /** @brief Throttle on the ACK link does not imply a blocked renderer or require stopping the forward path. */
+  TEST(LocalUpdates, UsesActualPresentationPressureOnAnAsymmetricLink) {
+    using enum video::change_e;
+    const auto t = overlay_t::clock::time_point {20s};
+    const auto ready = feedback_packet({3, 1, 0, 101, 65, 33}).substr(0, 24);
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    ASSERT_TRUE(channel.accept(ready, t, 844));
+    stream::renderer_sample_t phone {};
+    phone.video_count = 60;
+    phone.video_mean_us = 8500;
+    phone.video_p95_us = 10600;
+    phone.throttle = 6;
+    channel.observe_renderer(phone, t);
+    video::local_update_t update;
+    update.mode = channel.prepare(t, &update);
+    ASSERT_TRUE(update.interleaved);
+    update.size = 82;
+    update.data[3] = 3;
+    ASSERT_EQ(channel.submit(t, 101, local, update, false), decision_e::patch);
+    ASSERT_TRUE(channel.service(t, 14, [](auto) {
+      return true;
+    }));
+    EXPECT_EQ(channel.submit(t + 8ms, 101, full, {}, false), decision_e::video);
+    phone.committed = phone.received = 12;
+    phone.patch_mean_us = 17200;
+    phone.patch_p95_us = 22500;
+    channel.observe_renderer(phone, t + 1s);
+    channel.prepare(t + 1s, &update);
+    EXPECT_TRUE(update.interleaved);
+    // The same timing without waiting for a video base is a genuine slow draw.
+    channel.observe_renderer(phone, t + 2s);
+    channel.prepare(t + 2s, &update);
     EXPECT_FALSE(update.interleaved);
   }
 

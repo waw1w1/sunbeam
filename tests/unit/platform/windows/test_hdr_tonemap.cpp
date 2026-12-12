@@ -531,8 +531,15 @@ namespace {
         ASSERT_EQ(update.size, update.adaptive_header + 11u);
         EXPECT_EQ(header[update.adaptive_header + 8], 6);
         EXPECT_EQ(boost::endian::load_big_u32(header + 20), update.reference);
-        // This large stationary drawing can now become a background. No
-        // foreground may rely on it until its own ACK arrives.
+        // One small edit, even if immediately acknowledged, cannot turn a
+        // moving gradient into a background. Three consecutive edits can.
+        for (const auto c : {0xffaa0011u, base.back()}) {
+          update.reference = update.serial;
+          pixels.back() = c;
+          ASSERT_EQ(compare(extend), video::change_e::local);
+          EXPECT_EQ(update.background, 0u);
+          EXPECT_GT(update.pattern_count, 0u);
+        }
         const auto background = update.serial;
         pixels.back() = 0xffaa0011;
         EXPECT_EQ(compare(extend), video::change_e::local);
@@ -555,6 +562,23 @@ namespace {
           EXPECT_EQ(header[19], 2);
           EXPECT_EQ(boost::endian::load_big_u32(header + 20), i == 0 ? background : update.reference);
           EXPECT_EQ(update.changed_pixels, 1u);
+        }
+        // Motion returning over the backing must be compared against the
+        // original video before the encoder can replace the lossless layer.
+        update.reference = update.serial;
+        pixels.back() = base.back();
+        for (unsigned y = 16; y < 256; ++y) {
+          std::fill_n(pixels.begin() + y * width, 368, 0xff450020 + (y % 2 ? y : 2 * y));
+        }
+        ASSERT_EQ(compare(extend), video::change_e::full);
+        EXPECT_EQ(update.background, 0u);
+        EXPECT_EQ(update.changed_pixels, 368u * 240);
+        EXPECT_GT(update.pattern_count, 0u);
+        ASSERT_GT(update.size, update.adaptive_header);
+        for (auto i = 0u; i < 3; ++i) {
+          update.reference = update.serial;
+          pixels.back() = 0xff00aaf0 + i;
+          EXPECT_EQ(compare(extend), video::change_e::local);
         }
         update.serial += update.history;
         update.reference = 0;

@@ -24,7 +24,7 @@ namespace video {
 
     /** @brief Require real full-rate pairs first. No estimates from an isolated change or a fresh IDR. */
     bool ready() const {
-      return warm >= 60 && pairs >= 6 && motion && !following;
+      return warm >= 60 && pairs >= 4 && motion && !following;
     }
 
     /** @brief A drawing can replace exactly one intermediate picture. */
@@ -40,29 +40,35 @@ namespace video {
 
     /** @brief Use actual pixels, independent of how scattered the dirty tiles are. */
     bool moving(std::uint32_t changed) const {
-      return changed && changed >= pixels / 40 && changed <= pixels / 4;
+      return changed && changed >= pixels / 100 && changed <= pixels / 4;
     }
 
     /** @brief Learn from actual non-key video outputs and stop on excess cost or unfinished detail. */
     void observe(change_e change, std::uint32_t changed, std::uint32_t qp, std::uint32_t satd, std::size_t size) {
       const bool spaced = following;
       following = false;
-      if (!qp || !satd || !size || change == change_e::unknown || (spaced && size + 1024 >= pair_bytes)) {
+      if (!qp || !satd || !size || change == change_e::unknown) {
         warm = pairs = motion = pair_bytes = 0;
         return;
       }
       warm = std::min(60u, warm + 1);
-      if (qp > 60 || satd > pixels || size > bytes || changed > pixels / 4) {
+      // A spike disarms mixing until another run of full-rate pairs. It
+      // does not invalidate the encoder's original warm-up like an IDR.
+      if ((spaced && size + 1024 >= pair_bytes) || qp > 60 || satd > pixels || size > bytes || changed > pixels / 4) {
         pairs = motion = pair_bytes = 0;
         return;
       }
       const bool sharp = qp <= 52 && size <= bytes * (spaced ? 9ull : 8ull) / 10;
       if (sharp && moving(changed)) {
-        if (motion && pairs) {
+        if (spaced) {
+          // The last real motion output stayed sharp and below its measured
+          // pair cost. Count that success as well as the full-rate observations.
+          pairs = std::min(12u, pairs + 1);
+        } else if (motion && pairs) {
           --pairs;
         }
         motion = static_cast<std::uint32_t>(size);
-      } else if (sharp && motion && changed && changed <= pixels / 1024 && size * 3 >= motion * 2ull && size > 2048) {
+      } else if (sharp && motion && changed && changed <= pixels / 1024 && size > bytes / 3 && size * 5 > motion * 3ull && size > 2048) {
         // Do not replace cheap repeat pictures, such as scrolling text. Learn
         // a conservative pair budget before any assisted motion submission.
         const auto cost = motion + static_cast<std::uint32_t>(size);

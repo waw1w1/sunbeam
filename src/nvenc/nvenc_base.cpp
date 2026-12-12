@@ -745,7 +745,7 @@ namespace NVENC_NAMESPACE {
       // A drawing used an entire capture slot. Give the next picture only a
       // fraction of that headroom, keeping both the CBR and VBV ceilings intact.
       auto &fps = params.reInitEncodeParams.frameRateNum;
-      fps -= fps / 8;
+      fps -= fps / 12;
     }
     if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &params))) {
       return false;

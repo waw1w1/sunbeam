@@ -2699,7 +2699,7 @@ namespace video {
             const auto retries = counts.retries - last_counts.retries;
             const auto applied = counts.applied - last_counts.applied;
             const auto retired = counts.retired - last_counts.retired;
-            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets || counts.costly != last_counts.costly || counts.credit_denied != last_counts.credit_denied) {
+            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets || counts.costly != last_counts.costly || counts.credit_denied != last_counts.credit_denied || counts.padding_saved != last_counts.padding_saved) {
               BOOST_LOG(info) << "Moonbeam local updates: patches=" << patches << " sent=" << sends << " applied=" << applied
                               << " retries=" << retries << " restored=" << counts.restored - last_counts.restored << " coalesced=" << counts.coalesced - last_counts.coalesced
                               << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
@@ -2711,7 +2711,8 @@ namespace video {
                               << " snapshots=" << snapshots << " broad=" << counts.broad - last_counts.broad
                               << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied
                               << " referenced=" << counts.referenced - last_counts.referenced << " video_cheaper=" << counts.costly - last_counts.costly
-                              << " parity=" << counts.parity - last_counts.parity << " repaired=" << counts.repairs - last_counts.repairs;
+                              << " parity=" << counts.parity - last_counts.parity << " repaired=" << counts.repairs - last_counts.repairs
+                              << " padding_saved_mbps=" << (counts.padding_saved - last_counts.padding_saved) * 8e-6 / seconds;
             }
             last_counts = counts;
             patches = 0;

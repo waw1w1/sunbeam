@@ -41,6 +41,8 @@ namespace stream {
      * @return Maximum data shards in one 8-bit Reed-Solomon block.
      */
     int max_data_shards(int percentage);
+    /** @brief Collect data and parity datagrams using the production segmentation runs. */
+    std::vector<std::string> test_video_wire(std::string_view frame, size_t blocksize, unsigned parity, bool compact, size_t batch);
     /** @brief Invoke the production FEC sender with one reusable buffer. */
     std::vector<std::string> test_encode_blocks(const std::vector<std::string> &frames, size_t blocksize, size_t percentage, size_t minimum);
   }  // namespace fec
@@ -53,6 +55,54 @@ TEST(StreamFecTests, PreservesVideoShardLimits) {
   EXPECT_EQ(stream::fec::max_data_shards(0), 255);
   EXPECT_EQ(stream::fec::max_data_shards(20), 212);
   EXPECT_EQ(stream::fec::max_data_shards(100), 127);
+}
+
+/** @brief A short final AV1 packet restores the original bytes after any single data loss. */
+TEST(StreamFecTests, CompactTailKeepsParityAndReconstructsDroppedDataExactly) {
+  constexpr size_t block = 1408;
+  for (const auto length : {41u, 1407u, 1408u, 1441u, 2815u, 39457u}) {
+    std::string frame(length, '\0');
+    for (unsigned i = 0; i < length; ++i) {
+      frame[i] = static_cast<char>((i * 17 + i / 256) & 255);
+    }
+    frame.back() = '\0';  // A real final zero byte must be kept.
+    const auto n = (length + block - 1) / block;
+    for (const auto pct : {0u, 10u, 60u}) {
+      const auto padded = stream::fec::test_video_wire(frame, block, pct, false, 64);
+      for (const auto batch : {1u, 2u, 4u, 64u}) {
+        auto wire = stream::fec::test_video_wire(frame, block, pct, true, batch);
+        ASSERT_EQ(wire.size(), padded.size());
+        ASSERT_GE(wire.size(), n);
+        std::string joined;
+        for (size_t i = 0; i < wire.size(); ++i) {
+          EXPECT_EQ(wire[i].size(), i + 1 == n ? length - (n - 1) * block : block);
+          if (i < n) {
+            joined += wire[i];
+          }
+          wire[i].resize(block, '\0');
+          EXPECT_EQ(wire[i], padded[i]);
+        }
+        EXPECT_EQ(joined, frame);
+        if (pct && batch == 4) {
+          auto rs = reed_solomon_new(static_cast<int>(n), static_cast<int>(wire.size() - n));
+          ASSERT_NE(rs, nullptr);
+          for (size_t lost = 0; lost < n; ++lost) {
+            auto received = wire;
+            received[lost].assign(block, '\0');
+            std::vector<std::uint8_t> missing(wire.size());
+            missing[lost] = 1;
+            std::vector<std::uint8_t *> parts;
+            for (auto &shard : received) {
+              parts.push_back(reinterpret_cast<std::uint8_t *>(shard.data()));
+            }
+            EXPECT_EQ(reed_solomon_decode(rs, parts.data(), missing.data(), static_cast<int>(wire.size()), block), 0);
+            EXPECT_EQ(received[lost], padded[lost]);
+          }
+          reed_solomon_release(rs);
+        }
+      }
+    }
+  }
 }
 
 /** @brief Compare reused parity matrices and padded tails with fresh Reed-Solomon output. */

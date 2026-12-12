@@ -88,9 +88,14 @@ namespace platf::dxgi {
     };
 
   public:
+    /** @brief One word of changed rows and columns per 256 by 256 pixels of encoder input. */
+    static unsigned damage_words(unsigned width, unsigned height) {
+      return ((width + 255) / 256) * ((height + 255) / 256);
+    }
+
     /** @brief Size the typed GPU result for every visible group plus a bounded bitmap arena. */
     static unsigned words(unsigned width, unsigned height) {
-      return grid_start + 2 * ((width + 15) / 16) * ((height + 15) / 16) + update_t::max_pixels;
+      return grid_start + 2 * ((width + 15) / 16) * ((height + 15) / 16) + update_t::max_pixels + damage_words(width, height);
     }
 
     /**

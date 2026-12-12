@@ -80,6 +80,7 @@ namespace stream {
       std::uint64_t snapshots = 0, parity = 0, repairs = 0;  ///< First sends, XOR packets and selectively resent data packets.
       std::uint64_t referenced = 0, broad = 0, costly = 0;  ///< Reused drawings, broad patches and video cost wins.
       std::uint64_t beyond_legacy = 0, credit_denied = 0;  ///< Larger than v1's grid and shared budget refusals.
+      std::uint64_t padding_saved = 0;  ///< FEC tail bytes omitted from successfully sent AV1 pictures.
     };
 
     /** @brief Reserve room for protocol overhead and never enlarge the smallest ordinary video datagram. */
@@ -197,9 +198,10 @@ namespace stream {
     }
 
     /** @brief Learn typical transported non-key picture size without encoding a second version of the frame. */
-    void observe_video(std::uint64_t bytes, bool protect, bool congested, clock::time_point now) {
+    void observe_video(std::uint64_t bytes, bool protect, bool congested, clock::time_point now, std::uint64_t omitted = 0) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
+      stats.padding_saved += omitted;
       if (bytes) {
         const auto sample = static_cast<unsigned>(std::min<std::uint64_t>(bytes, 65536));
         video_cost = video_cost ? (7 * video_cost + sample + 4) / 8 : sample;

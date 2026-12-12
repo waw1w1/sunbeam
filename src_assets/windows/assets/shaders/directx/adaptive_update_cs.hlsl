@@ -53,8 +53,14 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
     GroupMemoryBarrierWithGroupSync();
 
     if (index == 0) {
-        if ((dirty & 1) != 0)
+        if ((dirty & 1) != 0) {
             InterlockedAdd(results[0], 1);
+            // Track changed columns and rows within each 256x256 area. Include
+            // restoration to the video base, even when the new layer is empty.
+            uint cell = (group.y >> 4) * ((width + 255) >> 8) + (group.x >> 4);
+            uint mask = (1u << (group.x & 15)) | (65536u << (group.y & 15));
+            InterlockedOr(results[261 + 2 * grid + 16384 + cell], mask);
+        }
         if ((dirty & 2) != 0)
             InterlockedOr(results[3], 1);
         if (pixel.x == 0 && pixel.y == 0) {

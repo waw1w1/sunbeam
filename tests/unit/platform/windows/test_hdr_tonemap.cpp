@@ -68,6 +68,92 @@ namespace {
 namespace {
   namespace dxgi = platf::dxgi;
 
+  /** @brief Keep two distant edits independent, include filter neighbors and cover screen edges exactly. */
+  TEST(WindowsFrameChange, ConversionRectsKeepDistantMotionSeparate) {
+    dxgi::conversion_damage_t damage;
+    std::array<std::uint32_t, dxgi::conversion_damage_t::bins * 4> bounds {};
+    damage.collect(bounds.data(), 1280, 720);
+    EXPECT_EQ(damage.count, 0u);
+    bounds = {1280, 720, 320, 160, 960, 720, 480, 160, 16, 16, 1280, 720};
+    damage.collect(bounds.data(), 1280, 720);
+    ASSERT_EQ(damage.count, 2u);
+    EXPECT_EQ(damage.regions[0].left, 0);
+    EXPECT_EQ(damage.regions[0].right, 482);
+    EXPECT_EQ(damage.regions[0].bottom, 162);
+    EXPECT_EQ(damage.regions[1].left, 1262);
+    EXPECT_EQ(damage.regions[1].top, 702);
+    EXPECT_EQ(damage.regions[1].right, 1280);
+    EXPECT_EQ(damage.regions[1].bottom, 720);
+    bounds = {1280, 720, 1280, 720};
+    damage.collect(bounds.data(), 1280, 720);
+    EXPECT_EQ(damage.count, 0u);
+  }
+
+  /** @brief Scissoring must preserve all other samples, including the half-resolution UV plane. */
+  TEST(WindowsFrameChange, PartialConversionTouchesOnlyTheRequestedLumaAndChromaTexels) {
+    dxgi::device_t device;
+    dxgi::device_ctx_t ctx;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &ctx), S_OK);
+    constexpr char source[] =
+      "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0, 1); }"
+      "float ps() : SV_Target { return 1.0; }";
+    dxgi::blob_t vs_code, ps_code;
+    ASSERT_EQ(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs_code, nullptr), S_OK);
+    ASSERT_EQ(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps_code, nullptr), S_OK);
+    dxgi::vs_t vs;
+    dxgi::ps_t ps;
+    ASSERT_EQ(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &vs), S_OK);
+    ASSERT_EQ(device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps), S_OK);
+    ctx->VSSetShader(vs.get(), nullptr, 0);
+    ctx->PSSetShader(ps.get(), nullptr, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D11_RASTERIZER_DESC state {};
+    state.FillMode = D3D11_FILL_SOLID;
+    state.CullMode = D3D11_CULL_NONE;
+    state.DepthClipEnable = TRUE;
+    state.ScissorEnable = TRUE;
+    dxgi::raster_state_t clip;
+    ASSERT_EQ(device->CreateRasterizerState(&state, &clip), S_OK);
+    ctx->RSSetState(clip.get());
+    dxgi::conversion_damage_t damage;
+    damage.count = 2;
+    damage.regions[0] = {0, 0, 8, 6};
+    damage.regions[1] = {20, 14, 32, 24};
+    for (unsigned factor : {1u, 2u}) {
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = 32 / factor;
+      desc.Height = 24 / factor;
+      desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+      desc.Format = DXGI_FORMAT_R8_UNORM;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      dxgi::texture2d_t target, result;
+      dxgi::render_target_t rtv;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &target), S_OK);
+      ASSERT_EQ(device->CreateRenderTargetView(target.get(), nullptr, &rtv), S_OK);
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.BindFlags = 0;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &result), S_OK);
+      const float clear[4] {};
+      ctx->ClearRenderTargetView(rtv.get(), clear);
+      ctx->OMSetRenderTargets(1, &rtv, nullptr);
+      const D3D11_VIEWPORT vp {0, 0, float(desc.Width), float(desc.Height), 0, 1};
+      ctx->RSSetViewports(1, &vp);
+      damage.draw(ctx.get(), factor == 2);
+      ctx->OMSetRenderTargets(0, nullptr, nullptr);
+      ctx->CopyResource(result.get(), target.get());
+      D3D11_MAPPED_SUBRESOURCE map {};
+      ASSERT_EQ(ctx->Map(result.get(), 0, D3D11_MAP_READ, 0, &map), S_OK);
+      for (unsigned y = 0; y < desc.Height; ++y) {
+        for (unsigned x = 0; x < desc.Width; ++x) {
+          const bool changed = (x * factor < 8 && y * factor < 6) || (x * factor >= 20 && y * factor >= 14);
+          EXPECT_EQ(static_cast<const std::uint8_t *>(map.pData)[y * map.RowPitch + x], changed ? 255 : 0);
+        }
+      }
+      ctx->Unmap(result.get(), 0);
+    }
+  }
+
   /** @brief The real GPU comparison must preserve even a one-level change in the final partial group. */
   TEST(WindowsFrameChange, DetectsEveryVisibleDifferenceAndReprimesAfterMotion) {
     using enum video::change_e;
@@ -310,10 +396,21 @@ namespace {
     EXPECT_EQ(update.size, 0u);
     pixels.back() ^= 1;
     ASSERT_EQ(check(start), local);
+    ASSERT_EQ(detector.damage.count, 1u);
+    EXPECT_EQ(detector.damage.regions[0].left, 510);
+    EXPECT_EQ(detector.damage.regions[0].right, 513);
     EXPECT_EQ(update.size, 44u);
     EXPECT_EQ(boost::endian::load_big_u16(body), 512u);
     EXPECT_EQ(boost::endian::load_big_u16(body + 2), 512u);
     EXPECT_EQ(boost::endian::load_big_u16(body + 4), 1u);
+    // A pixel returning to its video value is transparent in the new drawing
+    // but it must still update the NVENC texture used for immediate recovery.
+    pixels.back() ^= 1;
+    ASSERT_EQ(check(extend), local);
+    EXPECT_EQ(update.size, 32u);
+    EXPECT_EQ(detector.damage.count, 1u);
+    EXPECT_EQ(check(extend), unchanged);
+    EXPECT_EQ(detector.damage.count, 0u);
   }
 
   /** @brief Exercise both index paths and the format bounds without needing a physical large monitor. */

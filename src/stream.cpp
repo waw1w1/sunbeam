@@ -523,6 +523,7 @@ namespace stream {
     adaptation_t adaptation;  ///< Per-client link observations and parity budget.
     std::unique_ptr<local_update_channel_t> overlays;  ///< Optional V2 session mailbox, owned until both workers exit.
     std::atomic<std::uint64_t> video_bytes {0};  ///< UDP payload including parity and repairs for idle reporting.
+    std::atomic<bool> compact_av1 {false};  ///< A negotiated Moonbeam receiver can restore omitted FEC tail zeros.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
 
@@ -929,6 +930,7 @@ namespace stream {
 
       size_t blocksize;  ///< Bytes reserved for the payload portion of each shard.
       size_t prefixsize;  ///< Bytes reserved before each shard payload for protocol headers.
+      size_t padding = 0;  ///< Trailing FEC zeros omitted only from the final data shard.
       std::vector<char> shards;  ///< Reusable zero-padded tail and parity storage.
       std::vector<char> headers;  ///< Optional encrypted prefixes.
       std::vector<uint8_t *> shards_p;  ///< Reusable Reed-Solomon pointer table.
@@ -963,10 +965,23 @@ namespace stream {
       size_t size() const {
         return nr_shards;
       }
+
+      /** @brief Authenticated and transmitted payload length, excluding the encryption prefix. */
+      size_t wire_size(size_t index) const {
+        return index + 1 == data_shards ? blocksize - padding : blocksize;
+      }
+
+      /** @brief Split a scheduled send only where an unequal datagram needs its own socket call. */
+      size_t run(size_t first, size_t count) const {
+        if (!padding || first >= data_shards) {
+          return count;
+        }
+        return first + 1 == data_shards ? 1 : std::min(count, data_shards - 1 - first);
+      }
     };
 
     /** @brief Build a block in sender-owned storage. Views survive until the next synchronous batch completes. */
-    static void encode(fec_t &out, std::string_view payload, size_t blocksize, size_t pct, size_t minimum, size_t prefixsize) {
+    static void encode(fec_t &out, std::string_view payload, size_t blocksize, size_t pct, size_t minimum, size_t prefixsize, bool compact = false) {
       const auto full = payload.size() / blocksize;
       const auto tail = payload.size() % blocksize;
       const auto data = full + (tail != 0);
@@ -980,6 +995,7 @@ namespace stream {
       out.nr_shards = data + parity;
       out.percentage = pct && parity == minimum && (data * pct + 99) / 100 < minimum ? 100 * parity / data : pct;
       out.blocksize = blocksize;
+      out.padding = compact && tail ? blocksize - tail : 0;
       out.prefixsize = prefixsize;
       out.headers.resize(out.nr_shards * prefixsize);
       out.shards.resize((parity + (tail != 0)) * blocksize);
@@ -1000,6 +1016,27 @@ namespace stream {
       }
     }
 #ifdef SUNSHINE_TESTS
+    /** @brief Collect actual datagram bodies and segmentation runs with or without optional tail trimming. */
+    std::vector<std::string> test_video_wire(std::string_view frame, size_t blocksize, unsigned parity, bool compact, size_t batch) {
+      fec_t block {};
+      encode(block, frame, blocksize, parity, 1, 32, compact);
+      std::vector<std::string> wire;
+      for (size_t first = 0; first < block.size();) {
+        const auto end = std::min(block.size(), first + batch);
+        while (first < end) {
+          const auto count = block.run(first, end - first);
+          if (count == 0 || first + count > end) {
+            return {};
+          }
+          const auto size = block.wire_size(first);
+          for (size_t i = 0; i < count; ++i) {
+            wire.emplace_back(block.data(first++), size);
+          }
+        }
+      }
+      return wire;
+    }
+
     /** @brief Return the data and parity bytes after reusing a sender buffer across several frames. */
     std::vector<std::string> test_encode_blocks(const std::vector<std::string> &frames, size_t blocksize, size_t percentage, size_t minimum) {
       fec_t block {};
@@ -1318,8 +1355,10 @@ namespace stream {
         const auto now = local_update_channel_t::clock::now();
         if (session->overlays->accept(payload, now, limit) && !session->control.local_renderer && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
           session->control.local_renderer = true;
+          const auto version = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()));
+          session->compact_av1.store(version == 2 && session->config.monitor.videoFormat == 2, std::memory_order_relaxed);
           BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit
-                          << " version=" << boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()));
+                          << " version=" << version;
         }
       }
     });
@@ -1878,6 +1917,7 @@ namespace stream {
       }
       auto lowseq = session->video.lowseq;
       std::uint64_t sent_bytes = 0;
+      std::uint64_t omitted_bytes = 0;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
       std::vector<uint8_t> payload_with_replacements;
@@ -2069,7 +2109,9 @@ namespace stream {
 
           frame_fec_latency_logger.first_point_now();
           // If video encryption is enabled, we allocate space for the encryption header before each shard
-          fec::encode(shards, current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          const bool compact = blockIndex + 1 == fec_blocks_needed && session->compact_av1.load(std::memory_order_relaxed);
+          fec::encode(shards, current_payload, blocksize, fecPercentage, session->config.minRequiredFecPackets, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0, compact);
+          omitted_bytes += shards.padding;
           frame_fec_latency_logger.second_point_now_and_log();
 
           auto peer_address = session->video.peer.address();
@@ -2133,7 +2175,7 @@ namespace stream {
               auto *prefix = (video_packet_enc_prefix_t *) shards.prefix(x);
               prefix->frameNumber = (std::uint32_t) packet->frame_index();
               std::copy(std::begin(iv), std::end(iv), prefix->iv.begin());
-              session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag.data(), (uint8_t *) inspect, &iv);
+              session->video.cipher->encrypt(std::string_view {(char *) inspect, shards.wire_size(x)}, prefix->tag.data(), (uint8_t *) inspect, &iv);
             }
 
             if (x - next_shard_to_send + 1 >= send_batch_size || x + 1 == shards.size()) {
@@ -2171,28 +2213,33 @@ namespace stream {
               }
 
               size_t current_batch_size = x - next_shard_to_send + 1;
-              batch_info.block_offset = next_shard_to_send;
-              batch_info.block_count = current_batch_size;
 
               if (session->repair.enabled()) {
                 session->repair.remember_batch(static_cast<std::uint16_t>(lowseq + next_shard_to_send), current_batch_size, video_repair_t::clock::now(), [&](size_t offset) {
                   const auto index = next_shard_to_send + offset;
                   const auto prefix = shards.prefixsize ? std::string_view {shards.prefix(index), shards.prefixsize} : std::string_view {};
-                  return std::pair {prefix, std::string_view {shards.data(index), shards.blocksize}};
+                  return std::pair {prefix, std::string_view {shards.data(index), shards.wire_size(index)}};
                 });
               }
 
               frame_send_batch_latency_logger.first_point_now();
-              // Use a batched send if it's supported on this platform
-              if (!platf::send_batch(batch_info)) {
-                // Batched send is not available, so send each packet individually
-                BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                for (auto y = 0; y < current_batch_size; y++) {
+              // Keep the same pacing deadline and parity layout. Only the short data
+              // packet is excluded from fixed-stride UDP segmentation.
+              for (auto first = next_shard_to_send; first <= x;) {
+                const auto count = shards.run(first, x + 1 - first);
+                batch_info.block_offset = first;
+                batch_info.block_count = count;
+                if (shards.wire_size(first) == shards.blocksize && platf::send_batch(batch_info)) {
+                  sent_bytes += count * (shards.blocksize + shards.prefixsize);
+                  first += count;
+                  continue;
+                }
+                for (const auto end = first + count; first < end; ++first) {
                   auto send_info = platf::send_info_t {
-                    shards.prefix(next_shard_to_send + y),
+                    shards.prefix(first),
                     shards.prefixsize,
-                    shards.data(next_shard_to_send + y),
-                    shards.blocksize,
+                    shards.data(first),
+                    shards.wire_size(first),
                     (uintptr_t) sock.native_handle(),
                     peer_address,
                     session->video.peer.port(),
@@ -2200,13 +2247,11 @@ namespace stream {
                   };
 
                   if (platf::send(send_info)) {
-                    sent_bytes += shards.blocksize + shards.prefixsize;
+                    sent_bytes += shards.wire_size(first) + shards.prefixsize;
                   } else {
                     send_failed = true;
                   }
                 }
-              } else {
-                sent_bytes += current_batch_size * (shards.blocksize + shards.prefixsize);
               }
               if (blockIndex + 1 == fec_blocks_needed && x + 1 == shards.size()) {
                 last_send = diagnostics::clock::now();
@@ -2237,8 +2282,10 @@ namespace stream {
         session->video.lowseq = lowseq;
         if (config::video.nv.static_saver) {
           session->video_bytes.fetch_add(sent_bytes, std::memory_order_relaxed);
-          if (session->overlays && !send_failed && !packet->is_idr() && !packet->after_ref_frame_invalidation) {
-            session->overlays->observe_video(sent_bytes, pacing.protection.percentage > 0, hints.congested, dequeued);
+          if (session->overlays && !send_failed) {
+            // Keep the same patch selection and parity budget as before compaction.
+            const bool ordinary = !packet->is_idr() && !packet->after_ref_frame_invalidation;
+            session->overlays->observe_video(ordinary ? sent_bytes + omitted_bytes : 0, ordinary && pacing.protection.percentage > 0, ordinary && hints.congested, dequeued, omitted_bytes);
           }
         }
         if (config::stream.auto_fec && packet->is_idr() && !send_failed && (hints.received_kbps || hints.recovery)) {

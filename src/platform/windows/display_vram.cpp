@@ -576,6 +576,9 @@ namespace platf::dxgi {
           }
         }
 
+        // Keep the original AV1 reference chain and the same full-size viewport.
+        // A new target, dummy picture or missing comparison always receives a complete conversion.
+        const bool partial = difference && update && update->adaptive && rtvs_cleared && scissor && comparison.damage.count;
         auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
           device_ctx->PSSetShaderResources(0, 1, &input);
 
@@ -586,7 +589,11 @@ namespace platf::dxgi {
           auto viewport_count = (format == DXGI_FORMAT_R16_UINT) ? 3 : 1;
           assert(viewport_count <= y_or_yuv_viewports.size());
           device_ctx->RSSetViewports(viewport_count, y_or_yuv_viewports.data());
-          device_ctx->Draw(3 * viewport_count, 0);  // vertex shader will spread vertices across viewports
+          if (partial) {
+            comparison.damage.draw(device_ctx.get(), false);
+          } else {
+            device_ctx->Draw(3 * viewport_count, 0);  // vertex shader will spread vertices across viewports
+          }
 
           // Draw UV if needed
           if (out_UV_rtv) {
@@ -595,7 +602,11 @@ namespace platf::dxgi {
             device_ctx->VSSetShader(convert_UV_vs.get(), nullptr, 0);
             device_ctx->PSSetShader(img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? convert_UV_fp16_ps.get() : convert_UV_ps.get(), nullptr, 0);
             device_ctx->RSSetViewports(1, &uv_viewport);
-            device_ctx->Draw(3, 0);
+            if (partial) {
+              comparison.damage.draw(device_ctx.get(), true);
+            } else {
+              device_ctx->Draw(3, 0);
+            }
           }
         };
 
@@ -609,7 +620,13 @@ namespace platf::dxgi {
         }
 
         // Draw captured frame
+        if (partial) {
+          device_ctx->RSSetState(scissor.get());
+        }
         draw(img_ctx.encoder_input_res, out_Y_or_YUV_viewports, out_UV_viewport);
+        if (partial) {
+          device_ctx->RSSetState(nullptr);
+        }
 
         // Release encoder mutex to allow capture code to reuse this image
         img_ctx.encoder_mutex->ReleaseSync(0);
@@ -666,6 +683,17 @@ namespace platf::dxgi {
       allow_tiles = width == display->width && height == display->height &&
                     (display->display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED || display->display_rotation == DXGI_MODE_ROTATION_IDENTITY) &&
                     !display->is_hdr() && !::video::colorspace_is_hdr(colorspace) && colorspace.colorspace == ::video::colorspace_e::rec709;
+      scissor.reset();
+      if (allow_tiles && config::video.nv.local_updates && !(width % 2 || height % 2) && (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010)) {
+        D3D11_RASTERIZER_DESC state {};
+        state.FillMode = D3D11_FILL_SOLID;
+        state.CullMode = D3D11_CULL_BACK;
+        state.DepthClipEnable = TRUE;
+        state.ScissorEnable = TRUE;
+        if (FAILED(device->CreateRasterizerState(&state, &scissor))) {
+          BOOST_LOG(warning) << "Unable to restrict desktop conversion. Using the complete input surface.";
+        }
+      }
 
       auto status = S_OK;
 
@@ -1135,6 +1163,7 @@ namespace platf::dxgi {
     render_target_t out_Y_or_YUV_rtv;  ///< Out y or YUV rtv.
     render_target_t out_UV_rtv;  ///< Out UV rtv.
     frame_change_t comparison;  ///< Allocates GPU state only for the optional NVENC saver.
+    raster_state_t scissor;  ///< Clip only matching SDR 4:2:0 inputs.
     bool allow_tiles = false;  ///< Direct pixel coordinates require unscaled, unrotated SDR output.
     bool rtvs_cleared = false;  ///< Whether render-target views have been cleared for the frame.
 

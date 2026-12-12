@@ -2631,6 +2631,20 @@ defer partial coverage beyond the usual 60 pictures, up to 144. Startup, recover
 missing statistics and other formats keep the standard refinement policy. These
 measurements estimate convergence without a second encode or an extra frame queue.
 
+On a matching SDR NV12 or P010 desktop, Sunbeam also updates the retained NVENC
+input in place. The GPU collects changes relative to the preceding capture,
+including erased overlays. It converts up to eight separate rectangles with a
+small margin for color subsampling, while leaving the other texels untouched.
+The hardware encoder still receives the full-size texture and keeps its existing
+reference pictures. An unavailable comparison or a new surface uses a full draw.
+
+After a version 2 renderer handshake, an AV1 session can omit the zero padding
+on the last video data packet. The sender computes parity with the original
+zero-filled shard and encrypts only the transmitted bytes. The receiver restores
+zeros before FEC recovery. The repair cache retains the exact transmitted packet.
+Parity, timing and local update selection keep the original conservative budget.
+`padding_saved_mbps` reports omitted bytes from successful original video sends.
+
 Each v2 fragment starts with the following 32-byte header in network order.
 
 | Byte offset | Fields |

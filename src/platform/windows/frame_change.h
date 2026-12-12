@@ -4,12 +4,83 @@
  */
 #pragma once
 
+// standard includes
+#include <bit>
+
 // local includes
 #include "adaptive_update.h"
 #include "display.h"
 #include "local_update.h"
 
 namespace platf::dxgi {
+  /** @brief Bounds relative to the last RGB capture for the persistent NVENC input, independent of overlay coverage. */
+  struct conversion_damage_t {
+    static constexpr unsigned bins = 8;  ///< At most four columns by two rows of separate clips.
+    std::array<D3D11_RECT, bins> regions {};  ///< Even-aligned luma rectangles including chroma filter neighbors.
+    unsigned count = 0;  ///< Empty selects the ordinary full-surface draw.
+
+    /** @brief Reduce projected GPU masks to a bounded number of draws for widely separated edits. */
+    void read(const std::uint32_t *mask, unsigned width, unsigned height) {
+      std::array<std::uint32_t, bins * 4> bounds {};
+      for (unsigned y = 0; y < height; y += 256) {
+        for (unsigned x = 0; x < width; x += 256) {
+          const auto bits = *mask++;
+          if (bits) {
+            const auto cols = bits & 0xffffu, rows = bits >> 16;
+            auto *r = bounds.data() + 4 * ((y * 2 / height) * 4 + x * 4 / width);
+            r[0] = std::max(r[0], width - x - 16u * std::countr_zero(cols));
+            r[1] = std::max(r[1], height - y - 16u * std::countr_zero(rows));
+            r[2] = std::max(r[2], x + 16u * std::bit_width(cols));
+            r[3] = std::max(r[3], y + 16u * std::bit_width(rows));
+          }
+        }
+      }
+      collect(bounds.data(), width, height);
+    }
+
+    /** @brief Collect changed groups, combining nearby draws only when the extra work is small. */
+    void collect(const std::uint32_t *bounds, unsigned width, unsigned height) {
+      count = 0;
+      const auto area = [](D3D11_RECT r) {
+        return (r.right - r.left) * (r.bottom - r.top);
+      };
+      for (unsigned i = 0; i < bins; ++i, bounds += 4) {
+        if (!bounds[0]) {
+          continue;
+        }
+        const auto w = static_cast<LONG>(width), h = static_cast<LONG>(height);
+        // The UV pass samples horizontally adjacent RGB texels. Refresh one
+        // extra chroma sample on each side, even for a single boundary pixel.
+        D3D11_RECT r {std::max(0L, w - LONG(bounds[0]) - 2), std::max(0L, h - LONG(bounds[1]) - 2), std::min(w, LONG(bounds[2]) + 2), std::min(h, LONG(bounds[3]) + 2)};
+        for (unsigned j = 0; j < count;) {
+          const auto &other = regions[j];
+          const D3D11_RECT merged {std::min(other.left, r.left), std::min(other.top, r.top), std::max(other.right, r.right), std::max(other.bottom, r.bottom)};
+          if (area(merged) <= area(other) + area(r) + 4096) {
+            r = merged;
+            regions[j] = regions[--count];
+            j = 0;
+          } else {
+            ++j;
+          }
+        }
+        regions[count++] = r;
+      }
+      if (count == 1 && static_cast<unsigned>(area(regions[0])) == width * height) {
+        count = 0;
+      }
+    }
+
+    /** @brief Draw the original full viewport clipped to the matching luma or chroma texels. */
+    void draw(ID3D11DeviceContext *context, bool chroma) const {
+      for (unsigned i = 0; i < count; ++i) {
+        const auto &r = regions[i];
+        const D3D11_RECT uv {r.left / 2, r.top / 2, r.right / 2, r.bottom / 2};
+        context->RSSetScissorRects(1, chroma ? &uv : &r);
+        context->Draw(3, 0);
+      }
+    }
+  };
+
   /** @brief Encoder-local GPU comparison. A missing or failed comparison always sends the frame. */
   class frame_change_t {
     using update_t = ::video::local_update_t;  ///< Optional overlay output.
@@ -40,6 +111,8 @@ namespace platf::dxgi {
     };
 
   public:
+    conversion_damage_t damage;  ///< Regions to refresh in the retained YUV texture for this comparison only.
+
     /**
      * @brief Compare the locked texture with the previous conversion on this encoder.
      * @param device Encoder's D3D11 device.
@@ -53,6 +126,7 @@ namespace platf::dxgi {
      */
     ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr) {
       using enum ::video::change_e;
+      damage.count = 0;
       if (update) {
         update->size = 0;
         update->changed_tiles = 0;
@@ -113,7 +187,9 @@ namespace platf::dxgi {
       const bool large = changed * 8 >= columns * rows;
       if (extract && changed && adaptive) {
         update->changed_tiles = words[1];
-        rectangles.encode(*update, width, height, {words, adaptive_update_encoder_t::words(width, height)});
+        const auto length = adaptive_update_encoder_t::words(width, height);
+        damage.read(words + length - adaptive_update_encoder_t::damage_words(width, height), width, height);
+        rectangles.encode(*update, width, height, {words, length});
       } else if (extract && changed && !large && words[1] <= update_t::max_tiles) {
         packer.encode(*update, width, height, {words + 2, words[1] * update_t::tile_words});
       }
@@ -129,12 +205,22 @@ namespace platf::dxgi {
       if (!changed) {
         return unchanged;
       }
-      if (extract && !extending && update->size) {
+      const bool preserve = extract && !extending && update->size;
+      if (preserve) {
         // Retain the exact RGB base while continuing to keep a current fallback video texture.
         std::swap(previous, base);
         std::swap(reference, base_view);
       }
-      context->CopyResource(previous.get(), input);
+      if (!preserve && damage.count) {
+        for (unsigned i = 0; i < damage.count; ++i) {
+          const auto &r = damage.regions[i];
+          const D3D11_BOX box {UINT(r.left), UINT(r.top), 0, UINT(r.right), UINT(r.bottom), 1};
+          context->CopySubresourceRegion(previous.get(), 0, box.left, box.top, 0, input, 0, &box);
+        }
+      } else {
+        // The spare texture swapped in above may contain an unrelated older frame.
+        context->CopyResource(previous.get(), input);
+      }
       return large ? full : local;
     }
 

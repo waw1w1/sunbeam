@@ -2616,6 +2616,20 @@ video. The host logs encrypted update bytes separately from video UDP payload.
 `draw_ack_ms` includes the return path from the phone. Neither figure measures
 input-to-display latency.
 
+The sender tracks late confirmations separately when a newer picture has already
+replaced the overlay. They never advance the current base. Fresh draw confirmations
+keep the renderer active between heartbeats. The stall deadline remains in force
+during the first few draws, even while the compositor warms up.
+
+With `SunshineLocalUpdateStatsVersion=1`, Moonbeam Android 12.2.32 and later can
+send a 0x5516 diagnostics sample. Its sixteen network-order 32-bit fields are
+version, sequence, window length in milliseconds, updates received, drawn and
+committed, draw and readiness reports attempted, resets, ENet throttle, mean
+and 95th percentile local processing time, video sample count, mean and 95th
+percentile video processing time, and superseded updates. Durations are measured
+on the client in microseconds. A draw may complete in a later window than its
+arrival. Diagnostics alone cannot authorize a new update or stop a video refresh.
+
 ### nvenc_vbv_increase
 
 <table>

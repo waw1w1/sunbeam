@@ -585,6 +585,7 @@ namespace stream {
       client_fec_feedback_t client_fec_feedback;  ///< Deduplication state for inbound FEC reports.
       enet_uint32 last_rtt_ack = 0;  ///< ENet ACK timestamp of the last control RTT observation.
       bool local_renderer = false;  ///< Log only the first negotiated renderer for this session.
+      std::optional<std::uint32_t> renderer_sequence;  ///< Last valid local renderer diagnostics serial.
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
@@ -1325,6 +1326,22 @@ namespace stream {
       }
     });
 
+    server->map(renderer_sample_t::type, [](session_t *session, const std::string_view &payload) {
+      if (!session->overlays) {
+        return;
+      }
+      if (const auto sample = renderer_sample_t::decode(payload, session->control.renderer_sequence)) {
+        session->control.renderer_sequence = sample->sequence;
+        if (sample->received || sample->committed || sample->resets || sample->superseded || sample->sequence % 5 == 0) {
+          BOOST_LOG(info) << "Moonbeam renderer: seq=" << sample->sequence << " window_ms=" << sample->window_ms
+                          << " rx=" << sample->received << " drawn=" << sample->drawn << " committed=" << sample->committed
+                          << " superseded=" << sample->superseded << " ack=" << sample->applied_sent << " ready=" << sample->ready_sent << " resets=" << sample->resets
+                          << " throttle=" << sample->throttle << " patch_ms=" << sample->patch_mean_us * 0.001 << " patch_p95_ms=" << sample->patch_p95_us * 0.001
+                          << " video=" << sample->video_count << " video_ms=" << sample->video_mean_us * 0.001 << " video_p95_ms=" << sample->video_p95_us * 0.001;
+        }
+      }
+    });
+
     // Moonlight sends v1 measurements only after discovering the serverinfo capability.
     server->map(diagnostics::telemetry_type, [](session_t *session, const std::string_view &payload) {
       if (!session->diagnostics || !session->diagnostics->record_telemetry(payload)) {
@@ -1332,6 +1349,9 @@ namespace stream {
       }
       const auto *words = reinterpret_cast<const unsigned char *>(payload.data());
       const auto loss = boost::endian::load_big_u32(words + 48);
+      if (session->overlays) {
+        session->overlays->observe_rtt(boost::endian::load_big_u32(words + 32), local_update_channel_t::clock::now());
+      }
       session->adaptation.phone(loss);
       session->adaptation.automatic.phone(loss, boost::endian::load_big_u32(words + 16), boost::endian::load_big_u32(words + 52));
       if (config::stream.auto_fec) {

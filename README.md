@@ -62,7 +62,7 @@ Open **Configuration → Weak Network Optimization** in the web interface to con
 
 On Windows, **Configuration → NVIDIA NVENC Encoder → Save bandwidth on static screens** is optional. Leave **Minimum FPS Target** at 0. The host sends changed pictures immediately and skips identical pictures after text has sharpened. With decoder confirmation from Moonbeam, a still screen can pause video entirely. Audio and control traffic continue. Low frame rates and long video gaps are expected while the screen is still.
 
-With Moonbeam Android 12.2.31 or later, **Send small desktop changes losslessly** can also send small changes such as cursor motion or typed characters on an unscaled, unrotated SDR desktop. Large changes, oversized updates and slow renderer feedback return to normal video. Disable just this option to retain static screen savings. Video FPS excludes these updates. Moonbeam can pin the incoming bitrate on the stream.
+With Moonbeam Android 12.2.31 or later, **Send small desktop changes losslessly** can also send small changes such as cursor motion or typed characters on an unscaled, unrotated SDR desktop. Large changes, oversized updates and slow renderer feedback return to normal video. Disable just this option to retain static screen savings. Moonbeam can pin the incoming bitrate on the stream. Starting with 12.2.32, the video and local update rates are counted separately and can reach zero when the desktop is still.
 
 Open **Troubleshooting → Stream diagnostics** to review capture, encoding, and transmission times on the PC. With a Moonbeam Android build that reports diagnostics, you can also compare packet arrivals and frame submissions over the same time window. Client frame loss and network packet loss measure different things.
 

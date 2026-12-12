@@ -66,7 +66,7 @@ Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立�
 
 Windows 原生 NVENC 可在 **配置 → NVIDIA NVENC 编码器** 开启 **Save bandwidth on static screens**（静止画面省流），保持最低帧率目标为 0。静止后先保留细节优化帧，再跳过重复画面。收到 Moonbeam 的解码提交确认后，完全静止时可暂停发送视频。音频和控制数据照常传输。
 
-搭配 Moonbeam Android 12.2.31 或更高版本，还可以开启 **Send small desktop changes losslessly**（局部无损更新）。在分辨率匹配、无旋转的 SDR 桌面上，光标移动、文字输入等小变化可以单独发送。大范围运动、更新过大或手机绘制跟不上时自动恢复普通视频。只关闭这一项即可保留静止省流。视频帧率不计局部更新，手机端可在 **串流控制岛 → 状态** 钉选实时流量。
+搭配 Moonbeam Android 12.2.31 或更高版本，还可以开启 **Send small desktop changes losslessly**（局部无损更新）。在分辨率匹配、无旋转的 SDR 桌面上，光标移动、文字输入等小变化可以单独发送。大范围运动、更新过大或手机绘制跟不上时自动恢复普通视频。只关闭这一项即可保留静止省流。手机端可在 **串流控制岛 → 状态** 钉选实时流量。12.2.32 起，普通视频帧率与局部更新频率分开统计，静止时读数可降至 0。
 
 遇到卡顿时，可在 **故障排除 → Stream diagnostics（串流诊断）** 查看电脑的采集、编码和发送耗时。使用支持诊断回传的 Moonbeam Android 时，还能对照同一时间段的收包和画面提交情况。客户端丢帧率和网络丢包率是两个不同的指标。
 

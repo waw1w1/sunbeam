@@ -2584,6 +2584,11 @@ namespace video {
                        stream::session::local_updates(channel_data) :
                        nullptr;
     using overlay_decision = stream::local_update_channel_t::decision_e;
+    auto retire_overlay = util::fail_guard([overlays] {
+      if (overlays) {
+        overlays->retire();
+      }
+    });
     stream::local_update_channel_t::counters_t last_counts {};
     unsigned patches = 0;
     double patch_ms = 0;
@@ -2680,13 +2685,15 @@ namespace video {
             const auto sends = counts.packets - last_counts.packets;
             const auto retries = counts.retries - last_counts.retries;
             const auto applied = counts.applied - last_counts.applied;
-            if (patches || sends || counts.applied != last_counts.applied || counts.restored != last_counts.restored || counts.resets != last_counts.resets) {
+            const auto retired = counts.retired - last_counts.retired;
+            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets) {
               BOOST_LOG(info) << "Moonbeam local updates: patches=" << patches << " sent=" << sends << " applied=" << applied
                               << " retries=" << retries << " restored=" << counts.restored - last_counts.restored << " coalesced=" << counts.coalesced - last_counts.coalesced
                               << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
                               << " patch_ms=" << (patches ? patch_ms / patches : 0.0)
                               << " queue_ms=" << (sends > retries ? (counts.queued_us - last_counts.queued_us) * 0.001 / (sends - retries) : 0.0)
                               << " draw_ack_ms=" << (applied ? (counts.ack_us - last_counts.ack_us) * 0.001 / applied : 0.0) << " slow=" << counts.slow - last_counts.slow
+                              << " retired=" << retired << " retired_ack_ms=" << (retired ? (counts.retired_us - last_counts.retired_us) * 0.001 / retired : 0.0)
                               << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds;
             }
             last_counts = counts;

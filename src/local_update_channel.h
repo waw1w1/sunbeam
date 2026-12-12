@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string_view>
 
 // lib includes
@@ -20,6 +21,33 @@
 #include "video_idle.h"
 
 namespace stream {
+  /** @brief Optional per-second draw timing measured entirely on the Moonbeam client. */
+  struct renderer_sample_t {
+    static constexpr std::uint16_t type = 0x5516;  ///< Client diagnostics on authenticated control V2.
+    std::uint32_t sequence, window_ms;  ///< Report serial and measurement interval.
+    std::uint32_t received, drawn, committed;  ///< Received updates, draw calls and completed submissions.
+    std::uint32_t applied_sent, ready_sent, resets, throttle;  ///< Feedback attempts and ENet throttle, or UINT32_MAX.
+    std::uint32_t patch_mean_us, patch_p95_us;  ///< Arrival to overlay submission callback.
+    std::uint32_t video_count, video_mean_us, video_p95_us;  ///< Reference video timing on the same phone.
+    std::uint32_t superseded;  ///< Updates replaced before drawing.
+
+    /** @brief Accept complete, fresh samples. Drawing and receipt can occur in different reporting windows. */
+    static std::optional<renderer_sample_t> decode(std::string_view payload, std::optional<std::uint32_t> previous) {
+      std::array<std::uint32_t, 16> values {};
+      if (payload.size() != values.size() * 4) {
+        return std::nullopt;
+      }
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + i * 4);
+      }
+      const auto [version, seq, ms, rx, draw, commit, sent, ready, reset, limit, mean, p95, frames, video_mean, video_p95, skipped] = values;
+      if (version != 1 || !ms || ms > 5000 || (previous && !network_feedback_t::newer(seq, *previous)) || (limit != UINT32_MAX && limit > 32) || std::max({rx, draw, commit, sent, ready, reset, frames, skipped}) > 100000 || std::max({mean, p95, video_mean, video_p95}) > 10000000) {
+        return std::nullopt;
+      }
+      return renderer_sample_t {seq, ms, rx, draw, commit, sent, ready, reset, limit, mean, p95, frames, video_mean, video_p95, skipped};
+    }
+  };
+
   /** @brief Single latest-value mailbox between the encoder and the ENet control thread. */
   class local_update_channel_t {
   public:
@@ -45,6 +73,7 @@ namespace stream {
       std::uint64_t applied = 0, restored = 0, coalesced = 0;  ///< Applied reports, forced video and superseded unsent snapshots.
       std::uint64_t rejected = 0, resets = 0, expired = 0;  ///< Transport failures, client resets and lost draw progress.
       std::uint64_t ack_us = 0, slow = 0;  ///< Time to renderer confirmation and switches triggered by slow draws.
+      std::uint64_t retired = 0, retired_us = 0;  ///< Draws confirmed after a newer video base or acknowledgment.
       std::uint64_t queued_us = 0;  ///< Accumulated encoder-to-control delay on first sends.
     };
 
@@ -87,10 +116,10 @@ namespace stream {
         cooldown = now + 1s;
         return true;
       }
-      if (w != width || h != height || !frame || now < cooldown) {
+      if (w != width || h != height || !frame) {
         return false;
       }
-      if (status == 1 && !seq) {
+      if (status == 1 && !seq && now >= cooldown) {
         // The ENet control MTU is independent of the (often larger) RTP packet size.
         limit = std::min(limit, body_limit);
         if (base && network_feedback_t::newer(frame, base)) {
@@ -99,24 +128,60 @@ namespace stream {
         ready_until = now + 2500ms;
         return true;
       }
-      const auto &receipt = history[seq % history.size()];
-      if (status != 2 || !seq || !base || frame != base || !sent || failed || receipt.sequence != seq || now < receipt.time || network_feedback_t::newer(seq, sent) || !network_feedback_t::newer(seq, acknowledged)) {
+      auto &receipt = history[seq % history.size()];
+      if (status != 2 || !seq || receipt.sequence != seq || frame != receipt.frame || now < receipt.time || now - receipt.time > 500ms) {
         return false;
+      }
+      receipt.sequence = 0;  // Account for a given submission once, including duplicate feedback on a retry.
+      const auto elapsed = now - receipt.time;
+      const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+      // A normal video frame often replaces a patch before its ACK crosses the network.
+      // Count that draw, but never let it advance or reactivate an unrelated video base.
+      if (frame != base || !sent || failed || now < cooldown || network_feedback_t::newer(seq, sent) || !network_feedback_t::newer(seq, acknowledged)) {
+        ++stats.retired;
+        stats.retired_us += elapsed_us;
+        return true;
       }
       acknowledged = seq;
       progress = now;
+      ready_until = now + 2500ms;
       ++stats.applied;
-      const auto elapsed = now - receipt.time;
-      stats.ack_us += std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+      stats.ack_us += elapsed_us;
       // The ACK includes the return trip. A persistently late compositor should get
       // ordinary video instead of accumulating work on the phone's UI thread.
-      slow_draws = elapsed > receipt.rtt + draw_budget ? slow_draws + 1 : 0;
+      if (now - last_draw > 100ms) {
+        slow_draws = 0;
+      }
+      last_draw = now;
+      if (warmup) {
+        --warmup;
+      } else {
+        slow_draws = elapsed > receipt.rtt + draw_budget ? slow_draws + 1 : 0;
+      }
       if (slow_draws >= 4) {
         ++stats.slow;
         failed = true;
         cooldown = now + 3s;
       }
       return true;
+    }
+
+    /** @brief Use the phone's recent control measurement when the host's ACK interval understates network time. */
+    void observe_rtt(std::uint32_t hundredths, clock::time_point now) {
+      if (hundredths && hundredths <= 6000) {
+        std::lock_guard lock(mutex);
+        client_rtt = std::chrono::milliseconds((hundredths + 50) / 100);
+        client_sample = now;
+      }
+    }
+
+    /** @brief Stop retransmission when the encoder or its capture device is replaced. Retain the session serial. */
+    void retire() {
+      std::lock_guard lock(mutex);
+      base = 0;
+      ready_until = {};
+      failed = false;
+      slow_draws = oversize = 0;
     }
 
     /** @brief Avoid GPU work on legacy clients, during the warm-up and while recovering. */
@@ -222,7 +287,11 @@ namespace stream {
         ++stats.retries;
       } else {
         stats.queued_us += std::chrono::duration_cast<std::chrono::microseconds>(now - queued).count();
-        history[sequence % history.size()] = {sequence, queued, rtt};
+        if (!last_send.time_since_epoch().count() || now - last_send > 500ms) {
+          warmup = 4;
+        }
+        const auto network = now - client_sample < 2s ? std::max(client_rtt, rtt) : rtt;
+        history[sequence % history.size()] = {sequence, base, queued, network};
         deadline = std::max(45ms, rtt + 30ms);
       }
       sent = sequence;
@@ -248,12 +317,16 @@ namespace stream {
     /** @brief Only actually transmitted serials may advance the renderer watermark. */
     struct receipt_t {
       std::uint32_t sequence = 0;  ///< Sent snapshot serial.
+      std::uint32_t frame = 0;  ///< Video base that must match this specific report.
       clock::time_point time {};  ///< First submission, retained across retries.
       std::chrono::milliseconds rtt {};  ///< Recent network round-trip estimate at submission.
     };
 
-    std::array<receipt_t, 32> history {};  ///< Several in-flight draws at high refresh rates.
+    std::array<receipt_t, 64> history {};  ///< Keep recently retired metadata only, never their pixel contents.
     std::chrono::milliseconds deadline {45}, draw_budget {};  ///< Maximum stall and normal compositor allowance.
+    std::chrono::milliseconds client_rtt {};  ///< Network component of a phone draw acknowledgment.
+    clock::time_point client_sample {}, last_draw {};  ///< Freshness of latency and renderer progress.
+    unsigned warmup = 0;  ///< Do not treat the first few compositor starts as sustained slow drawing.
     unsigned slow_draws = 0;  ///< Successive acknowledgments exceeding two display intervals plus jitter.
     unsigned oversize = 0;  ///< Recent candidates too large for an independent overlay.
     clock::time_point video_only_until {};  ///< Short backoff during high-entropy local motion.

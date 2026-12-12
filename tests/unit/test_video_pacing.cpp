@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
 
 // local includes
 #include "src/local_update_channel.h"
@@ -532,8 +533,10 @@ namespace {
     EXPECT_EQ(totals.bytes, 480u);
     EXPECT_EQ(totals.applied, 3u);
     EXPECT_EQ(totals.ack_us, 26000u);
-    EXPECT_EQ(channel.submit(start + 2500ms, 101, unchanged, {}, false), decision_e::restore);
-    EXPECT_EQ(channel.prepare(start + 2500ms), mode_e::off);
+    // The last actual draw at +86 ms supersedes the initial heartbeat.
+    EXPECT_EQ(channel.submit(start + 2585ms, 101, unchanged, {}, false), decision_e::hold);
+    EXPECT_EQ(channel.submit(start + 2586ms, 101, unchanged, {}, false), decision_e::restore);
+    EXPECT_EQ(channel.prepare(start + 2586ms), mode_e::off);
     EXPECT_FALSE(channel.accept(overlay_status(1), start + 2600ms));
   }
 
@@ -648,6 +651,83 @@ namespace {
                                                              unchanged;
       EXPECT_EQ(channel.submit(t + 2ms, reason == 4 ? 102 : 101, change, {}, reason == 3), reason < 5 ? decision_e::restore : decision_e::video);
       EXPECT_EQ(channel.submit(t + 3ms, 102, unchanged, {}, false), decision_e::video);
+    }
+  }
+
+  /** @brief A draw receipt can arrive after video has replaced it. Count it once without authorizing a new base. */
+  TEST(LocalUpdates, AccountsForPreviousDrawsWithoutReactivatingTheRetiredBase) {
+    using enum video::change_e;
+    overlay_t channel(65, 33, 1024, 45000, 120);
+    const auto t = overlay_t::clock::time_point {10s};
+    const auto sent = [](auto) {
+      return true;
+    };
+    ASSERT_TRUE(channel.accept(overlay_status(1), t));
+    ASSERT_EQ(channel.submit(t, 101, local, clear_update(), false), decision_e::patch);
+    ASSERT_TRUE(channel.service(t, 10, sent));
+    ASSERT_EQ(channel.submit(t + 8ms, 101, local, {}, false), decision_e::video);
+    ASSERT_EQ(channel.submit(t + 16ms, 102, local, clear_update(), false), decision_e::patch);
+    ASSERT_TRUE(channel.service(t + 16ms, 10, sent));
+    EXPECT_FALSE(channel.accept(overlay_status(2, 1, 102), t + 24ms));
+    EXPECT_TRUE(channel.accept(overlay_status(2, 1, 101), t + 25ms));
+    EXPECT_FALSE(channel.accept(overlay_status(2, 1, 101), t + 26ms));
+    EXPECT_EQ(channel.counters().retired, 1u);
+    EXPECT_EQ(channel.counters().retired_us, 25000u);
+    EXPECT_EQ(channel.counters().applied, 0u);
+    EXPECT_EQ(channel.submit(t + 61ms, 102, unchanged, {}, false), decision_e::restore);
+    EXPECT_TRUE(channel.accept(overlay_status(2, 2, 102), t + 62ms));
+    EXPECT_EQ(channel.counters().retired, 2u);
+    EXPECT_EQ(channel.prepare(t + 2s), mode_e::off);
+    ASSERT_TRUE(channel.accept(overlay_status(1, 0, 103), t + 2s));
+    ASSERT_EQ(channel.submit(t + 2s, 103, local, clear_update(), false), decision_e::patch);
+    ASSERT_TRUE(channel.service(t + 2s, 10, sent));
+    channel.retire();
+    EXPECT_EQ(channel.prepare(t + 2s), mode_e::off);
+    EXPECT_FALSE(channel.service(t + 2030ms, 10, sent));
+    EXPECT_TRUE(channel.accept(overlay_status(2, 3, 103), t + 2030ms));
+    EXPECT_EQ(channel.prepare(t + 2030ms), mode_e::off);
+  }
+
+  /** @brief Phone RTT accounts for the return trip and a real draw renews the surface during a lost heartbeat. */
+  TEST(LocalUpdates, UsesFreshPhoneRttAndRenderProgressWithoutWaitingForFeedback) {
+    const auto start = overlay_t::clock::time_point {3s};
+    overlay_t channel(65, 33, 1024, 45000, 120);
+    ASSERT_TRUE(channel.accept(overlay_status(1), start));
+    channel.observe_rtt(1400, start + 1900ms);
+    channel.observe_rtt(0, start + 1901ms);
+    channel.observe_rtt(UINT32_MAX, start + 1902ms);
+    for (unsigned i = 1; i <= 10; ++i) {
+      const auto now = start + 2s + i * 65ms;
+      ASSERT_EQ(channel.submit(now, 101, video::change_e::local, clear_update(channel.prepare(now)), false), decision_e::patch);
+      ASSERT_TRUE(channel.service(now, 5, [](auto) {
+        return true;
+      }));
+      ASSERT_TRUE(channel.accept(overlay_status(2, i), now + (i <= 4 ? 36ms : 29ms)));
+    }
+    EXPECT_EQ(channel.counters().applied, 10u);
+    EXPECT_EQ(channel.counters().slow, 0u);
+    EXPECT_EQ(channel.prepare(start + 4800ms), mode_e::extend);
+    EXPECT_EQ(channel.prepare(start + 5200ms), mode_e::off);
+  }
+
+  /** @brief Parse optional timing from Android, including idle samples, rollover and unknown throttle. */
+  TEST(LocalUpdates, ValidatesRendererSamplesIndependentlyFromDeliveryAcknowledgments) {
+    using sample = stream::renderer_sample_t;
+    std::array<std::uint32_t, 16> fields {1, 0, 1000, 70, 68, 69, 68, 1, 0, 32, 9750, 13000, 50, 8250, 11100, 2};
+    const auto packet = feedback_packet(fields);
+    EXPECT_FALSE(sample::decode(packet.substr(0, 63), {}));
+    EXPECT_FALSE(sample::decode(packet, 0));
+    const auto result = sample::decode(packet, UINT32_MAX);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->committed, 69u);
+    EXPECT_EQ(result->video_count, 50u);
+    EXPECT_EQ(result->patch_p95_us, 13000u);
+    EXPECT_EQ(result->superseded, 2u);
+    EXPECT_TRUE(sample::decode(feedback_packet({1, 1, 1000, 0, 0, 0, 0, 1, 0, UINT32_MAX}), 0));
+    for (const auto &[field, invalid] : {std::pair {0, 2u}, {2, 0u}, {2, 5001u}, {9, 33u}, {4, 100001u}, {13, UINT32_MAX}}) {
+      auto bad = fields;
+      bad[field] = invalid;
+      EXPECT_FALSE(sample::decode(feedback_packet(bad), {}));
     }
   }
 }  // namespace

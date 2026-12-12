@@ -14,7 +14,7 @@
 #include "video_idle.h"
 
 namespace video {
-  /** @brief Learn whether small edits alternate with already sharp motion at a sustainable cost. */
+  /** @brief Learn whether small edits recur between sharp motion pictures at a sustainable cost. */
   class av1_cadence_t {
   public:
     /** @brief Use the actual image size and per-picture share of the capped encoder target. */
@@ -64,9 +64,12 @@ namespace video {
           // The last real motion output stayed sharp and below its measured
           // pair cost. Count that success as well as the full-rate observations.
           pairs = std::min(12u, pairs + 1);
-        } else if (motion && pairs) {
+        } else if (motion && pairs && run >= 4) {
           --pairs;
         }
+        // A desktop animation can advance several times per small edit.
+        // Keep the measured pairs across short runs, then age them out.
+        run = motion ? std::min(4u, run + 1) : 1;
         motion = static_cast<std::uint32_t>(size);
       } else if (sharp && motion && changed && changed <= pixels / 1024 && size > bytes / 3 && size * 5 > motion * 3ull && size > 2048) {
         // Do not replace cheap repeat pictures, such as scrolling text. Learn
@@ -86,7 +89,8 @@ namespace video {
 
   private:
     const std::uint32_t pixels, bytes;  ///< Desktop area and nominal encoded bytes per capture.
-    unsigned warm = 0, pairs = 0;  ///< Non-key pictures and observed sharp alternating pairs.
+    unsigned warm = 0, pairs = 0;  ///< Non-key pictures and observed sharp motion/edit pairs.
+    unsigned run = 0;  ///< Consecutive sharp motion pictures, valid only while motion is nonzero.
     std::uint32_t motion = 0, pair_bytes = 0;  ///< Last broad picture and observed two-picture cost.
     bool following = false;  ///< Set between the drawing and its mandatory successor.
   };

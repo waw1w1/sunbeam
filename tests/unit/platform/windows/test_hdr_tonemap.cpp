@@ -637,6 +637,62 @@ namespace {
     EXPECT_FALSE(encoder.encode(update, 128, 128, gpu));
   }
 
+  /** @brief An intervening drawing can retry a near miss without changing any pixels or already fitting packets. */
+  TEST(WindowsFrameChange, CompressesBorderlineEditsLosslesslyWithinOnePacket) {
+    dxgi::adaptive_update_encoder_t encoder;
+    video::local_update_t update;
+    update.adaptive = update.patterns = true;
+    update.serial = 1;
+    update.mode = video::local_update_t::mode_e::start;
+    std::vector<std::uint32_t> gpu(encoder.words(1024, 1024));
+    gpu[0] = gpu[1] = 2;
+    gpu[2] = 512;
+    gpu[6] = 1;
+    auto *grid = gpu.data() + 261;
+    grid[0] = grid[2] = 0xff00;
+    grid[1] = 1;
+    grid[3] = 257;
+    auto *pixels = grid + 2 * 64 * 64;
+    unsigned rescued = 0;
+    // Vary the entropy around the packet boundary, independent of the
+    // compressor version's exact output size.
+    for (unsigned count = 180; count <= 245; ++count) {
+      gpu[3] = 1 | (count << 1);
+      std::uint32_t seed = 1;
+      for (unsigned i = 0; i < 512; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        pixels[(i * 73) % 512] = i < count ? 0xff000000u | ((seed >> 16) * 0x010101u) | (((i * 3 + 2) % 6) * 0x50203u) : 0;
+      }
+      update.interleaved = update.refining = false;
+      ASSERT_TRUE(encoder.encode(update, 1024, 1024, gpu));
+      const auto normal = update;
+      update.interleaved = update.refining = true;
+      ASSERT_TRUE(encoder.encode(update, 1024, 1024, gpu));
+      const auto cap = update.adaptive_header + update.fragment;
+      if (normal.size <= cap) {
+        ASSERT_EQ(normal.size, update.size);
+        EXPECT_EQ(std::memcmp(normal.data.data(), update.data.data(), update.size), 0);
+      } else if (update.size <= cap) {
+        ++rescued;
+      }
+      std::array<unsigned char, 9 + 512 * 4> raw {};
+      uLongf length = raw.size();
+      ASSERT_EQ(uncompress(raw.data(), &length, update.data.data() + update.adaptive_header, update.size - update.adaptive_header), Z_OK);
+      ASSERT_EQ(length, raw.size());
+      ASSERT_EQ(raw[8], 2);
+      for (unsigned y = 0; y < 16; ++y) {
+        for (unsigned tile = 0; tile < 2; ++tile) {
+          ASSERT_EQ(std::memcmp(raw.data() + 9 + (y * 32 + tile * 16) * 4, pixels + tile * 256 + y * 16, 64), 0);
+        }
+      }
+    }
+  #ifdef SUNSHINE_LIBDEFLATE
+    EXPECT_GT(rescued, 0u);
+  #else
+    EXPECT_EQ(rescued, 0u);
+  #endif
+  }
+
   /** @brief Exercise both index paths and the format bounds without needing a physical large monitor. */
   TEST(WindowsFrameChange, AdaptiveGridHandlesAll31800TilesAndFailsClosedOnResourceLimits) {
     using update_t = video::local_update_t;

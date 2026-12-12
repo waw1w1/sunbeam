@@ -190,7 +190,7 @@ namespace platf::dxgi {
       auto *body = header + update_t::adaptive_header;
       const auto budget = std::min(update.budget, update_t::packed_capacity);
       const auto length = static_cast<unsigned>(raw.size());
-      auto packed = length > 32 ? compress_body(body, budget) : 0u;
+      auto packed = length > 32 ? compress_body(body, budget, update.interleaved) : 0u;
       const bool compressed = packed && packed < length;
       if (!compressed) {
         if (length > budget) {
@@ -214,14 +214,31 @@ namespace platf::dxgi {
     }
 
   private:
-    /** @brief Use a reusable compressor when available. Both paths emit the same Android zlib format. */
-    unsigned compress_body(unsigned char *body, unsigned budget) {
+    /**
+     * @brief Compress a bounded drawing without changing the Android zlib format.
+     * @param body Destination after the update header.
+     * @param budget Maximum compressed bytes available.
+     * @param single Whether the drawing must fit a single fragment between video pictures.
+     * @return Compressed bytes or zero on failure.
+     */
+    unsigned compress_body(unsigned char *body, unsigned budget, [[maybe_unused]] bool single) {
 #ifdef SUNSHINE_LIBDEFLATE
       if (!compressor) {
         compressor.reset(libdeflate_alloc_compressor(4));
       }
       if (compressor) {
-        return static_cast<unsigned>(libdeflate_zlib_compress(compressor.get(), raw.data(), raw.size(), body, budget));
+        const auto size = libdeflate_zlib_compress(compressor.get(), raw.data(), raw.size(), body, budget);
+        // Retry only small near misses. Already fitting packets and large
+        // continuous drawings keep the original bytes and compression cost.
+        if (single && size > update_t::fragment && size <= update_t::fragment * 9 / 8 && raw.size() > update_t::fragment && raw.size() <= 4096) {
+          if (!compact) {
+            compact.reset(libdeflate_alloc_compressor(7));
+          }
+          if (compact) {
+            return static_cast<unsigned>(libdeflate_zlib_compress(compact.get(), raw.data(), raw.size(), body, budget));
+          }
+        }
+        return static_cast<unsigned>(size);
       }
 #endif
       uLongf length = budget;
@@ -545,6 +562,7 @@ namespace platf::dxgi {
     std::vector<unsigned char> raw;  ///< Reusable command stream before optional deflate.
 #ifdef SUNSHINE_LIBDEFLATE
     std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)> compressor {nullptr, libdeflate_free_compressor};  ///< Active encoder scratch.
+    decltype(compressor) compact {nullptr, libdeflate_free_compressor};  ///< Lazily allocated for one bounded retry.
 #endif
   };
 }  // namespace platf::dxgi

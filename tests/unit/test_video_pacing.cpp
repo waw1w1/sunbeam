@@ -526,6 +526,42 @@ TEST(VideoIdle, InterleavesOnlyRepeatedSharpMotionWithExpensiveSmallEdits) {
   EXPECT_FALSE(costly.after_drawing());
 }
 
+/** @brief Keep real pair evidence across short motion runs and expire it when tiny edits stop. */
+TEST(VideoIdle, LearnsSmallEditsBetweenSeveralMotionPictures) {
+  using enum video::change_e;
+  for (const unsigned count : {1u, 2u, 4u}) {
+    video::av1_cadence_t cadence(8000000, 28000);
+    const auto move = [&] {
+      cadence.observe(full, 500000, 42, 5500000, 17000);
+    };
+    for (unsigned i = 0; i < 60; ++i) {
+      move();
+    }
+    for (unsigned pair = 0; pair < 4; ++pair) {
+      for (unsigned i = 0; i < count; ++i) {
+        move();
+        EXPECT_FALSE(cadence.ready());
+      }
+      cadence.observe(local, 254, 33, 5000000, 15000);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+      move();
+      EXPECT_TRUE(cadence.ready());
+    }
+    move();
+    EXPECT_FALSE(cadence.ready());
+    cadence.observe(local, 254, 33, 5000000, 15000);
+    move();
+    ASSERT_TRUE(cadence.ready());
+    cadence.drawing();
+    move();
+    EXPECT_TRUE(cadence.ready());
+    cadence.observe(full, 500000, 62, 5500000, 17000);
+    move();
+    EXPECT_FALSE(cadence.ready());
+  }
+}
+
 /** @brief Prevent an unfinished page, an old reference or unsupported output stats from being frozen. */
 TEST(VideoIdle, PostMotionAv1DetailUsesAFullWindowAndKeepsStartupAndRecovery) {
   using enum video::change_e;

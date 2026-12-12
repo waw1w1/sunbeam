@@ -2632,11 +2632,17 @@ defer partial coverage beyond the usual 60 pictures, up to 144. Startup, recover
 missing statistics and other formats keep the standard refinement policy. These
 measurements estimate convergence without a second encode or an extra frame queue.
 
-For a version 3 renderer, an extra case handles a moving window alternating with
+For a version 3 renderer, an extra case handles a moving window with recurring
 tiny edits. After warm-up the host must observe four pairs of sharp video
 pictures where the edit alone costs over 60% of the previous motion picture and
 over a third of the nominal picture budget. Only a single control packet affecting
 at most 1/1,024 of the source pixels can replace one intermediate picture.
+The host keeps recent pair measurements across runs of up to four sharp
+motion pictures. Longer runs age them out. Cost spikes, poor detail and
+recovery still disarm this path. With libdeflate, a drawing of at most 4 KiB
+that narrowly misses the 800-byte compressed limit can be compressed once
+more. Already fitting packets keep the original bytes. No fragment or
+additional frame is queued to make a drawing fit.
 The next capture always returns
 to video, including an idle timeout. This path requires fresh renderer timing
 and pauses on congestion, superseded draws, excessive picture cost or high

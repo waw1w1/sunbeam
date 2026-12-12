@@ -2734,6 +2734,7 @@ namespace video {
                               << " foreground=" << counts.foreground - last_counts.foreground
                               << " interleaved=" << counts.interleaved - last_counts.interleaved
                               << " mix_checks=" << mix_checks << " mix_deferred=" << mix_deferred
+                              << " mix_rechecks=" << counts.rechecks - last_counts.rechecks
                               << " patch_changed_pct=" << (snapshots ? (counts.patch_pixels - last_counts.patch_pixels) * percent / snapshots : 0.0)
                               << " compared_video=" << compared << " video_changed_pct=" << (compared ? (counts.video_pixels - last_counts.video_pixels) * percent / compared : 0.0)
                               << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied

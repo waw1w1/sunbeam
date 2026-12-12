@@ -972,6 +972,99 @@ namespace {
     EXPECT_FALSE(update.interleaved);
   }
 
+  /** @brief Only the next healthy report may clear a mild timeout, including a draw spanning two reports. */
+  TEST(LocalUpdates, InterleavedRecheckRequiresTheExactOutstandingDrawCount) {
+    using enum video::change_e;
+    const auto start = overlay_t::clock::time_point {20s};
+    const auto ready = feedback_packet({3, 1, 0, 101, 65, 33}).substr(0, 24);
+    stream::renderer_sample_t first {};
+    first.sequence = UINT32_MAX;
+    first.window_ms = 1000;
+    first.video_count = 114;
+    first.video_mean_us = 8500;
+    first.video_p95_us = 10600;
+    auto next = first;
+    next.sequence = 0;
+    next.committed = next.drawn = 1;
+    next.patch_mean_us = next.patch_p95_us = 19200;
+    first.received = 6;
+    first.committed = first.drawn = 5;
+    first.patch_mean_us = 19100;
+    first.patch_p95_us = 21100;
+
+    const auto check = [&](stream::renderer_sample_t a, stream::renderer_sample_t b, bool resume, auto delay, bool congested = false) {
+      overlay_t channel(65, 33, 1392, 33962, 120);
+      ASSERT_TRUE(channel.accept(ready, start, 844));
+      auto initial = stream::renderer_sample_t {};
+      initial.video_count = 120;
+      initial.video_p95_us = 9500;
+      channel.observe_renderer(initial, start);
+      video::local_update_t update;
+      for (unsigned i = 0; i < 6; ++i) {
+        const auto now = start + i * 16ms;
+        update.mode = channel.prepare(now, &update);
+        ASSERT_TRUE(update.interleaved);
+        update.size = 82;
+        update.data[3] = 3;
+        ASSERT_EQ(channel.submit(now, 101 + i, local, update, false), decision_e::patch);
+        ASSERT_TRUE(channel.service(now, 12, [](auto) {
+          return true;
+        }));
+        ASSERT_EQ(channel.submit(now + 8ms, 101 + i, full, {}, false), decision_e::video);
+      }
+      channel.observe_renderer(a, start + 1s);
+      channel.prepare(start + 1200ms, &update);
+      EXPECT_FALSE(update.interleaved);
+      const auto reported = start + 1s + delay;
+      ASSERT_TRUE(channel.accept(ready, reported, 844));
+      channel.observe_renderer(b, reported);
+      if (congested) {
+        channel.observe_video(20000, true, true, reported);
+      }
+      EXPECT_EQ(channel.counters().rechecks, unsigned(resume));
+      if (delay == 1s) {
+        channel.prepare(start + 2499ms, &update);
+        EXPECT_FALSE(update.interleaved);
+      }
+      channel.prepare(std::max(start + 2500ms, reported), &update);
+      EXPECT_EQ(update.interleaved, resume && !congested);
+      channel.observe_renderer(b, start + 3s);
+      EXPECT_EQ(channel.counters().rechecks, unsigned(resume));
+    };
+    check(first, next, true, 1s);
+    check(first, next, true, 1s, true);
+    check(first, next, false, 499ms);
+    check(first, next, false, 1501ms);
+    auto bad = next;
+    ++bad.sequence;
+    check(first, bad, false, 1s);
+    bad = next;
+    bad.committed = 0;
+    check(first, bad, false, 1s);
+    auto complete = first;
+    complete.drawn = complete.committed = complete.received;
+    bad.drawn = bad.patch_mean_us = bad.patch_p95_us = 0;
+    check(complete, bad, true, 1s);
+    for (const auto field : {&stream::renderer_sample_t::superseded, &stream::renderer_sample_t::resets}) {
+      bad = next;
+      bad.*field = 1;
+      check(first, bad, false, 1s);
+    }
+    bad = first;
+    bad.patch_mean_us = 20001;
+    check(bad, next, false, 1s);
+    bad = first;
+    bad.patch_p95_us = 27000;
+    check(bad, next, false, 1s);
+    bad = first;
+    bad.committed = 4;
+    check(bad, next, false, 1s);
+    bad = first;
+    bad.received = bad.committed = bad.drawn = 1;
+    bad.patch_mean_us = bad.patch_p95_us = 46000;
+    check(bad, next, false, 1s);
+  }
+
   /** @brief Exercise every permitted layout, uneven tails and the exact per-packet charge. */
   TEST(LocalUpdates, AdaptiveFragmentsReassembleWithAnyOneMissingAndRejectInvalidLayouts) {
     using layout_t = stream::local_update_fragments_t;

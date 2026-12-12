@@ -2651,6 +2651,15 @@ link congestion. A drawing between two video frames may have to wait for the
 preceding picture. Bound the average time and allow for the observed video
 output time when checking the tail. Actual savings vary with content and the receiver.
 
+A mean overrun of up to 2 ms still stops intervening drawings immediately. If
+single-packet drawings were submitted without replacements and at most one
+submission crossed the reporting boundary, the very next consecutive report
+can confirm that the queue drained. This shortens the five-second pause while
+retaining the 1.5-second pressure guard and any link backoff. The host counts
+these confirmations as `mix_rechecks`. A reset, missing confirmation, or slow
+video output prevents early recovery. A mixed draw report with a mean or 95th
+percentile above 45 ms triggers the full pause even for a small sample.
+
 On a matching SDR NV12 or P010 desktop, Sunbeam also updates the retained NVENC
 input in place. The GPU collects changes relative to the preceding capture,
 including erased overlays. It converts up to eight separate rectangles with a

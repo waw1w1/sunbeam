@@ -2592,27 +2592,82 @@ long gaps in client telemetry during intentional idle intervals are expected.
 ### nvenc_local_updates
 
 Set `nvenc_local_updates = enabled` with `nvenc_static_saver = enabled` and
-`minimum_fps_target = 0` to allow small lossless desktop updates. The default is
+`minimum_fps_target = 0` to allow lossless desktop updates. The default is
 `disabled`. The Windows native NVENC path requires a one-to-one, unrotated, 8-bit
 RGB capture and SDR Rec. 709 output. Both 8-bit and 10-bit video can carry the base.
 Moonbeam Android 12.2.31 or later needs Android 10 or newer, a hardware accelerated
 overlay and reliable video presentation callbacks. Other clients retain normal video.
 
-Sunbeam advertises `SunshineLocalUpdateVersion=1` and waits for a renderer heartbeat
-on encrypted control V2. The host allows extra video refinement before using a still
-base. Each 0x5514 packet describes all changed pixels relative to one numbered video
+Sunbeam advertises `SunshineLocalUpdateVersion=1` and `SunshineAdaptiveUpdateVersion=2`.
+The receiver selects a format in its first renderer heartbeat over authenticated,
+encrypted control V2. The host retains detail passes before exposing a video base
+under a partial drawing. A solid fill covering every pixel can replace the whole
+view immediately. A complete update replaces the previous drawing. It never
+depends on an unconfirmed change or consumes a video frame number.
+
+In version 1, each 0x5514 packet describes all changed pixels relative to one numbered video
 frame. It carries a version, sequence, video frame, visible dimensions, tile count
 and zero reserved field in network order (three 32-bit and four 16-bit integers).
 The zlib body contains up to 96 sorted tiles with 16-bit x and y coordinates followed
 by 16 × 16 RGBA pixels. Transparent pixels reveal the video base. Zero tiles clear
-the overlay and have no compressed body. Updates must fit a single control packet.
+the overlay and have no compressed body. Version 1 uses a single control packet.
+
+Moonbeam Android 12.2.33 and later can select version 2. The GPU checks the current
+RGB image against the last capture and the retained video base. It scans the whole
+grid even during continuous motion. The 16 × 16 groups locate changes. The sender
+crops them to pixel boundaries, merges neighboring regions and compares the resulting
+wire cost with a moving average of recent non-key video frames. It includes all
+fragment headers and optional parity, checks the per-frame bandwidth allowance and
+reduces the allowance during congestion or sustained renderer pressure. With automatic
+FEC, it reserves the entire group from the shared video budget before skipping video.
+High-detail changes that exceed the representation or budget use normal inter-frame
+video. The encoder settings stay unchanged.
+
+On native 10-bit 4:2:0 AV1, the host can also use the average quantizer and residual
+cost returned by the encoder. After a settled desktop and a later broad change, it
+requires at least 30 encoded pictures and a stable 12-picture window before allowing
+an early partial drawing. If newly exposed text is still sharpening, the host can
+defer partial coverage beyond the usual 60 pictures, up to 144. Startup, recovery,
+missing statistics and other formats keep the standard refinement policy. These
+measurements estimate convergence without a second encode or an extra frame queue.
+
+Each v2 fragment starts with the following 32-byte header in network order.
+
+| Byte offset | Fields |
+|---|---|
+| 0 | Three 32-bit values for version (2), update serial and video base frame |
+| 12 | Four 16-bit values for width, height, command count and flags (0 raw, 1 zlib) |
+| 20 | 32-bit serial of a confirmed drawing, or zero without references |
+| 24 | Four 16-bit values for raw length minus one, packed length, fragment index and data fragment count |
+
+The packed body is at most 12,800 bytes. Up to 16 data fragments use a stride of
+`ceil(packed length / count)`, capped at 800 bytes and further limited by the
+control MTU. Only the last fragment may be shorter. Index `count` identifies
+optional XOR parity with zero padding. The receiver can recover one missing fragment
+or request missing data with status 4 and a 16-bit mask in the width field, height
+zero. Only the newest outstanding snapshot is eligible for a selective retry.
+An empty snapshot uses one fragment with zero commands, lengths, flags and reference.
+
+After reassembly and optional inflation, each of up to 256 non-overlapping commands
+starts with four 16-bit values for x, y, width and height, then an 8-bit operation.
+Operation 1 adds an RGB fill. Operation 2 adds row-major RGBA pixels. Operation 3
+refers to a same-sized bitmap by its 16-bit zero-based command index, allowing
+translation. Operation 4 adds a bytewise difference modulo 256 to that bitmap.
+The referenced drawing must be confirmed on this video base and at most eight
+serials old. Alpha is 255 or the entire pixel is zero to reveal video. Solid fills
+can span the entire desktop. Bitmap commands share a 16,384-pixel limit and the
+decoded command stream is at most 65,536 bytes. The receiver draws a complete
+snapshot atomically and discards stale references when video advances.
 
 The six 32-bit network-order fields in 0x5515 are version, status (1 ready, 2 drawn,
-3 reset), sequence, video frame, width and height. Each update replaces the previous
-one. The sender retries only the latest update. A missing draw confirmation, repeated
+3 reset, 4 missing fragments in v2), sequence, video frame, width and height.
+The sender retries only the latest update. A missing draw confirmation, repeated
 slow draws, a surface reset, reference recovery or a change that cannot fit sends
 the latest image through the regular encoder. Video frame numbers advance only for
 video. The host logs encrypted update bytes separately from video UDP payload.
+`patches` counts accepted drawings, `sent` counts packets queued to ENet, and
+`over96` counts accepted v2 updates beyond the legacy tile limit. `referenced`
+counts drawings that use confirmed bitmaps. `parity` and `repaired` count packets.
 `draw_ack_ms` includes the return path from the phone. Neither figure measures
 input-to-display latency.
 

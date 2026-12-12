@@ -5,6 +5,7 @@
 #pragma once
 
 // local includes
+#include "adaptive_update.h"
 #include "display.h"
 #include "local_update.h"
 
@@ -47,13 +48,14 @@ namespace platf::dxgi {
      * @param input Composited source, prior to RGB conversion.
      * @param view View also used by the conversion shaders.
      * @param update Optional result relative to the most recent normal video frame.
-     * @param tile_code Optional compacting shader, used only on compatible SDR inputs.
+     * @param tile_code Optional v1 or v2 compacting shader matching the negotiated output format.
      * @return Scope of the change, or unknown if comparison is unavailable.
      */
     ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr) {
       using enum ::video::change_e;
       if (update) {
         update->size = 0;
+        update->changed_tiles = 0;
       }
       if (disabled) {
         return unknown;
@@ -73,16 +75,19 @@ namespace platf::dxgi {
         return unknown;
       }
       // Avoid repeated GPU synchronization during motion. Re-prime before the next comparison.
+      const bool adaptive = update && update->adaptive;
       if (bypass) {
-        if (!--bypass) {
+        if (!--bypass || adaptive) {
+          bypass = 0;
           context->CopyResource(previous.get(), input);
         }
         return full;
       }
 
-      const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code);
+      const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code, adaptive);
       const bool extending = extract && update->mode == update_t::mode_e::extend;
-      auto &kernel = extract ? tiles : count;
+      auto &kernel = !extract ? count : adaptive ? grid :
+                                                   tiles;
       const UINT zero[4] {};
       context->ClearUnorderedAccessViewUint(kernel.output.get(), zero);
       ID3D11ShaderResourceView *sources[] {view, reference.get(), extending ? base_view.get() : reference.get()};
@@ -106,13 +111,16 @@ namespace platf::dxgi {
       const auto *words = static_cast<const std::uint32_t *>(result.pData);
       const auto changed = words[0];
       const bool large = changed * 8 >= columns * rows;
-      if (extract && changed && !large && words[1] <= update_t::max_tiles) {
+      if (extract && changed && adaptive) {
+        update->changed_tiles = words[1];
+        rectangles.encode(*update, width, height, {words, adaptive_update_encoder_t::words(width, height)});
+      } else if (extract && changed && !large && words[1] <= update_t::max_tiles) {
         packer.encode(*update, width, height, {words + 2, words[1] * update_t::tile_words});
       }
       context->Unmap(kernel.readback.get(), 0);
       // A 60 Hz application on a 120 Hz desktop often alternates motion and exact repeats.
       // Only bypass comparisons after a run of genuinely different images.
-      motion = large ? motion + 1 : 0;
+      motion = large && !adaptive ? motion + 1 : 0;
       if (motion >= 4) {
         bypass = 7;
         motion = 0;
@@ -147,17 +155,19 @@ namespace platf::dxgi {
     }
 
     /** @brief Only allocate a second reference after an eligible receiver has reported a rendered frame. */
-    bool tiles_available(ID3D11Device *device, ID3DBlob *code) {
-      if (base_view) {
-        return true;
-      }
+    bool tiles_available(ID3D11Device *device, ID3DBlob *code, bool adaptive) {
       if (tiles_disabled || !code || format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return false;
       }
+      auto &kernel = adaptive ? grid : tiles;
+      if (kernel.readback) {
+        return true;
+      }
       D3D11_TEXTURE2D_DESC desc {};
       previous->GetDesc(&desc);
-      tiles_disabled = !tiles.init(device, code, 2 + update_t::max_tiles * update_t::tile_words) ||
-                       FAILED(device->CreateTexture2D(&desc, nullptr, &base)) || FAILED(device->CreateShaderResourceView(base.get(), nullptr, &base_view));
+      const auto size = adaptive ? adaptive_update_encoder_t::words(width, height) : 2 + update_t::max_tiles * update_t::tile_words;
+      tiles_disabled = !kernel.init(device, code, size) ||
+                       (!base_view && (FAILED(device->CreateTexture2D(&desc, nullptr, &base)) || FAILED(device->CreateShaderResourceView(base.get(), nullptr, &base_view))));
       return !tiles_disabled;
     }
 
@@ -165,8 +175,9 @@ namespace platf::dxgi {
     shader_res_t reference;  ///< View of the retained RGB input.
     texture2d_t base;  ///< Most recent video picture while a local update is visible.
     shader_res_t base_view;  ///< Immutable source for independent, loss-tolerant deltas.
-    kernel_t count, tiles;  ///< Ordinary static detection and negotiated tile collection.
+    kernel_t count, tiles, grid;  ///< Static detection, legacy tiles and adaptive grid.
     local_update_encoder_t packer;  ///< Encoder-local compression scratch.
+    adaptive_update_encoder_t rectangles;  ///< Complete-grid merger with confirmed bitmap reuse.
     bool tiles_disabled = false;  ///< Preserve ordinary static savings when tile allocation fails.
     UINT width = 0, height = 0;  ///< Dimensions of the retained input.
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  ///< Format of the retained input.

@@ -45,6 +45,15 @@ if(SUNSHINE_COMPACT_FFMPEG AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64"
 endif()
 find_package(ZLIB REQUIRED)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ZLIB::ZLIB)
+# MSYS2 supplies a static fast path for short, independently compressed desktop updates.
+find_package(libdeflate CONFIG QUIET)
+find_file(SUNSHINE_LIBDEFLATE_LICENSE NAMES COPYING PATH_SUFFIXES share/licenses/libdeflate)
+if(TARGET libdeflate::libdeflate_static AND SUNSHINE_LIBDEFLATE_LICENSE)
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libdeflate::libdeflate_static)
+    list(APPEND SUNSHINE_DEFINITIONS SUNSHINE_LIBDEFLATE)
+    install(FILES "${SUNSHINE_LIBDEFLATE_LICENSE}" DESTINATION tools
+            RENAME libdeflate-LICENSE.txt COMPONENT application)
+endif()
 set(CMAKE_FIND_LIBRARY_SUFFIXES ".dll")
 find_library(ZLIB ZLIB1)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES

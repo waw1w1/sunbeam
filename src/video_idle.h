@@ -29,12 +29,24 @@ namespace video {
     };
 
     static constexpr unsigned header = 20;  ///< Bytes before the zlib stream.
-    static constexpr unsigned max_tiles = 96;  ///< Bound GPU output and client decompression.
+    static constexpr unsigned max_tiles = 96;  ///< Legacy v1 tile limit, independent of adaptive updates.
     static constexpr unsigned tile_words = 257;  ///< One coordinate pair and 256 RGBA pixels.
     static constexpr unsigned capacity = 1100;  ///< Maximum control payload, including the header.
-    std::array<unsigned char, capacity> data {};  ///< Complete update in network order once sequenced.
+    static constexpr unsigned adaptive_header = 32;  ///< Bytes preceding each v2 fragment.
+    static constexpr unsigned fragment = 800;  ///< Payload per fragment before session MTU clamping.
+    static constexpr unsigned fragments = 16;  ///< Width of a single selective repair mask.
+    static constexpr unsigned packed_capacity = fragment * fragments;  ///< Logical v2 body limit.
+    static constexpr unsigned max_pixels = 16384;  ///< Maximum bitmap pixels, excluding solid fills.
+    static constexpr unsigned max_rects = 256;  ///< Commands per completed overlay.
+    static constexpr unsigned history = 8;  ///< Maximum serial distance to a confirmed bitmap.
+    std::array<unsigned char, adaptive_header + packed_capacity> data {};  ///< Logical snapshot in network order.
     unsigned size = 0;  ///< A header alone removes the overlay, restoring the video image.
     mode_e mode = mode_e::off;  ///< Encoder-thread request for the next comparison.
+    bool adaptive = false;  ///< Receiver has explicitly negotiated adaptive updates.
+    bool refining = false;  ///< A new video base still needs detail passes before partial coverage.
+    std::uint32_t serial = 0, reference = 0;  ///< Next serial and most recent usable draw acknowledgment.
+    unsigned budget = packed_capacity;  ///< Estimated beneficial packed bytes for this capture.
+    unsigned changed_tiles = 0;  ///< Full-grid change count relative to the current video picture.
   };
 
   /** @brief Per-encoder idle policy. No decision delays a changed image or consumes a frame number. */

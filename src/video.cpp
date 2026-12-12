@@ -25,6 +25,7 @@ extern "C" {
 }
 
 // local includes
+#include "av1_refinement.h"
 #include "capture_pool.h"
 #include "cbs.h"
 #include "config.h"
@@ -609,8 +610,15 @@ namespace video {
       }
 
       auto result = device->nvenc->encode_frame(frame_index, force_idr);
+      last_qp = result.idr || result.after_ref_frame_invalidation ? 0 : result.average_qp;
+      last_satd = result.satd;
       force_idr = false;
       return result;
+    }
+
+    /** @brief Use the encoder's existing output metadata without requesting a reconstructed frame. */
+    void observe_detail(av1_refinement_t &detail, change_e change, bool recovery, bool settled) const {
+      detail.observe(change, recovery, settled, last_qp, last_satd);
     }
 
     /** @brief Report the result of comparing this encoder's actual converted inputs. */
@@ -630,6 +638,7 @@ namespace video {
 
   private:
     std::unique_ptr<platf::nvenc_encode_device_t> device;
+    std::uint32_t last_qp = 0, last_satd = 0;  ///< Last completed picture, read only by the encoding thread.
     bool force_idr = false;
   };
 
@@ -2593,6 +2602,8 @@ namespace video {
     unsigned patches = 0;
     double patch_ms = 0;
     idle_control_t idle;
+    av1_refinement_t detail;
+    const bool measure_detail = overlays && config.videoFormat == 2 && config.dynamicRange == 1 && config.chromaSamplingType == 0;
     auto report_start = std::chrono::steady_clock::now();
     auto previous_bytes = stream::session::video_bytes(channel_data);
     auto last_submission = report_start;
@@ -2626,14 +2637,15 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
       const auto waiting = std::chrono::steady_clock::now();
-      const bool recovery = requested_idr_frame || repair_reference;
+      bool recovery = requested_idr_frame || repair_reference;
       if (overlays) {
         auto &update = native->local_update();
         update.size = 0;
-        update.mode = !recovery ? overlays->prepare(waiting) : local_update_t::mode_e::off;
+        update.mode = !recovery ? overlays->prepare(waiting, &update) : local_update_t::mode_e::off;
         if (update.mode != local_update_t::mode_e::off) {
           idle.prepare_overlay();
-          if (!idle.settled()) {
+          update.refining = update.adaptive && measure_detail ? detail.refining(!idle.settled()) : !idle.settled();
+          if (update.refining && !update.adaptive) {
             update.mode = local_update_t::mode_e::off;
           }
         }
@@ -2683,18 +2695,23 @@ namespace video {
           if (overlays) {
             const auto counts = overlays->counters();
             const auto sends = counts.packets - last_counts.packets;
+            const auto snapshots = counts.snapshots - last_counts.snapshots;
             const auto retries = counts.retries - last_counts.retries;
             const auto applied = counts.applied - last_counts.applied;
             const auto retired = counts.retired - last_counts.retired;
-            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets) {
+            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets || counts.costly != last_counts.costly || counts.credit_denied != last_counts.credit_denied) {
               BOOST_LOG(info) << "Moonbeam local updates: patches=" << patches << " sent=" << sends << " applied=" << applied
                               << " retries=" << retries << " restored=" << counts.restored - last_counts.restored << " coalesced=" << counts.coalesced - last_counts.coalesced
                               << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
                               << " patch_ms=" << (patches ? patch_ms / patches : 0.0)
-                              << " queue_ms=" << (sends > retries ? (counts.queued_us - last_counts.queued_us) * 0.001 / (sends - retries) : 0.0)
+                              << " queue_ms=" << (snapshots ? (counts.queued_us - last_counts.queued_us) * 0.001 / snapshots : 0.0)
                               << " draw_ack_ms=" << (applied ? (counts.ack_us - last_counts.ack_us) * 0.001 / applied : 0.0) << " slow=" << counts.slow - last_counts.slow
                               << " retired=" << retired << " retired_ack_ms=" << (retired ? (counts.retired_us - last_counts.retired_us) * 0.001 / retired : 0.0)
-                              << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds;
+                              << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds
+                              << " snapshots=" << snapshots << " broad=" << counts.broad - last_counts.broad
+                              << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied
+                              << " referenced=" << counts.referenced - last_counts.referenced << " video_cheaper=" << counts.costly - last_counts.costly
+                              << " parity=" << counts.parity - last_counts.parity << " repaired=" << counts.repairs - last_counts.repairs;
             }
             last_counts = counts;
             patches = 0;
@@ -2716,7 +2733,8 @@ namespace video {
           continue;
         }
         const bool confirmed = change == change_e::unchanged && stream::session::video_submitted(channel_data, base_frame);
-        if (action == overlay_decision::hold || !idle.transmit(encoding, change, recovery || action == overlay_decision::restore, confirmed)) {
+        recovery |= action == overlay_decision::restore;
+        if (action == overlay_decision::hold || !idle.transmit(encoding, change, recovery, confirmed)) {
           ++skipped;
           suppressed = true;
           continue;
@@ -2731,6 +2749,9 @@ namespace video {
 
       if (trace_nvenc) {
         const auto completed = std::chrono::steady_clock::now();
+        if (measure_detail && native->local_update().adaptive) {
+          native->observe_detail(detail, change, recovery, idle.settled());
+        }
         if (save_static) {
           // Measure only the changed frame, excluding the intentional silence before it.
           if (suppressed && encoding - last_submission >= 100ms && frame_timestamp && (change == change_e::local || change == change_e::full) && *frame_timestamp <= completed) {

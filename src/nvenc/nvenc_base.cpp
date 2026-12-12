@@ -821,6 +821,8 @@ namespace NVENC_NAMESPACE {
       lock_bitstream.outputTimeStamp,
       lock_bitstream.pictureType == NV_ENC_PIC_TYPE_IDR,
       encoder_state.rfi_needs_confirmation,
+      lock_bitstream.frameAvgQP,
+      lock_bitstream.frameSatd,
     };
 
     if (encoder_state.rfi_needs_confirmation) {

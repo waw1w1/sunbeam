@@ -17,6 +17,7 @@
   #include <vector>
 
   // lib includes
+  #include <boost/endian/conversion.hpp>
   #include <d3dcompiler.h>
   #include <zlib.h>
 
@@ -200,6 +201,230 @@ namespace {
     EXPECT_EQ(detector.compare(device.get(), context.get(), code.get(), resized.get(), resized_view.get(), &update, tiles.get()), unknown);
     EXPECT_EQ(update.size, 0u);
     EXPECT_EQ(check(start), unknown);
+  }
+
+  /** @brief A 1,089-tile canvas stays eligible during sustained motion, including the partial edge. */
+  TEST(WindowsFrameChange, AdaptiveFillsSpanEntireScreenAndNeverBlindlyBypassMotion) {
+    using enum video::change_e;
+    using update_t = video::local_update_t;
+    using enum update_t::mode_e;
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+    dxgi::blob_t code, adaptive;
+    const auto root = std::filesystem::path {SUNSHINE_SHADERS_DIR};
+    ASSERT_EQ(D3DCompileFromFile((root / "frame_change_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &code, nullptr), S_OK);
+    ASSERT_EQ(D3DCompileFromFile((root / "adaptive_update_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &adaptive, nullptr), S_OK);
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = desc.Height = 513;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dxgi::texture2d_t texture;
+    dxgi::shader_res_t view;
+    ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &texture), S_OK);
+    ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &view), S_OK);
+    const std::vector<std::uint32_t> base(desc.Width * desc.Height, 0xff101010);
+    auto pixels = base;
+    dxgi::frame_change_t detector;
+    update_t update;
+    update.adaptive = true;
+    const auto check = [&](update_t::mode_e mode) {
+      context->UpdateSubresource(texture.get(), 0, nullptr, pixels.data(), desc.Width * 4, 0);
+      update.mode = mode;
+      ++update.serial;
+      return detector.compare(device.get(), context.get(), code.get(), texture.get(), view.get(), &update, adaptive.get());
+    };
+    ASSERT_EQ(check(off), full);
+    const auto *body = update.data.data() + update.adaptive_header;
+    update.refining = true;
+    for (unsigned i = 0; i < 12; ++i) {
+      std::fill(pixels.begin(), pixels.end(), 0xff123400 + i);
+      ASSERT_EQ(check(i ? extend : start), full);
+      ASSERT_EQ(update.size, 44u);
+      EXPECT_EQ(update.data[3], 2);
+      EXPECT_EQ(update.data[17], 1);
+      EXPECT_EQ(boost::endian::load_big_u16(body + 4), desc.Width);
+      EXPECT_EQ(boost::endian::load_big_u16(body + 6), desc.Height);
+      EXPECT_EQ(body[8], 1);
+      EXPECT_EQ(body[9], 0x12);
+      EXPECT_EQ(body[10], 0x34);
+      EXPECT_EQ(body[11], i);
+    }
+    ASSERT_EQ(check(extend), unchanged);
+    EXPECT_EQ(update.size, 0u);
+    update.refining = false;
+    pixels = base;
+    for (unsigned y = 7; y < 513; ++y) {
+      std::fill_n(pixels.begin() + y * desc.Width + 21, 492, 0xff010203);
+    }
+    ASSERT_EQ(check(extend), full);
+    ASSERT_EQ(update.size, 44u);
+    EXPECT_EQ(boost::endian::load_big_u16(body), 21u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 2), 7u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 4), 492u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 6), 506u);
+    pixels = base;
+    EXPECT_EQ(check(extend), full);
+    EXPECT_EQ(update.size, 32u);
+    EXPECT_EQ(update.data[17], 0);
+    // The same nonrectangular sprite translated across both grid axes still has one stable crop.
+    const auto sprite = [&](unsigned x, unsigned y) {
+      pixels = base;
+      for (unsigned j = 0; j < 18; ++j) {
+        for (unsigned i = 0; i <= j; ++i) {
+          pixels[(y + j) * desc.Width + x + i] = i ? 0xff010203 : 0xff121314;
+        }
+      }
+    };
+    sprite(16, 16);
+    ASSERT_EQ(check(extend), local);
+    ASSERT_GT(update.size, 43u);
+    EXPECT_EQ(update.data[17], 1);
+    update.reference = update.serial;
+    sprite(29, 31);
+    ASSERT_EQ(check(extend), local);
+    ASSERT_EQ(update.size, 43u);
+    EXPECT_EQ(body[8], 3);
+    EXPECT_EQ(boost::endian::load_big_u32(update.data.data() + 20), update.reference);
+    update.reference = update.serial;
+    pixels[32 * desc.Width + 30] = 0xff04fb01;
+    ASSERT_EQ(check(extend), local);
+    std::array<unsigned char, 11 + 18 * 18 * 4> delta {};
+    uLongf n = delta.size();
+    ASSERT_EQ(uncompress(delta.data(), &n, body, update.size - 32), Z_OK);
+    ASSERT_EQ(n, delta.size());
+    EXPECT_EQ(delta[8], 4);
+    EXPECT_EQ(delta[11 + 19 * 4], 3);
+    EXPECT_EQ(delta[12 + 19 * 4], 249);
+    EXPECT_EQ(delta[13 + 19 * 4], 254);
+    update.serial += update.history;
+    sprite(43, 50);
+    ASSERT_EQ(check(extend), local);
+    EXPECT_EQ(boost::endian::load_big_u32(update.data.data() + 20), 0u);
+    // A large unrepresentable picture must become the new base in time for a one-pixel edit.
+    for (unsigned i = 0; i < pixels.size(); ++i) {
+      pixels[i] = 0xff000000 | (i * 7351u & 0xffffff);
+    }
+    EXPECT_EQ(check(extend), full);
+    EXPECT_EQ(update.size, 0u);
+    pixels.back() ^= 1;
+    ASSERT_EQ(check(start), local);
+    EXPECT_EQ(update.size, 44u);
+    EXPECT_EQ(boost::endian::load_big_u16(body), 512u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 2), 512u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 4), 1u);
+  }
+
+  /** @brief Exercise both index paths and the format bounds without needing a physical large monitor. */
+  TEST(WindowsFrameChange, AdaptiveGridHandlesAll31800TilesAndFailsClosedOnResourceLimits) {
+    using update_t = video::local_update_t;
+    dxgi::adaptive_update_encoder_t encoder;
+    constexpr unsigned width = 3392, height = 2400, count = width * height / 256;
+    std::vector<std::uint32_t> gpu(encoder.words(width, height));
+    update_t update;
+    update.adaptive = true;
+    update.serial = 1;
+    update.mode = update_t::mode_e::start;
+    EXPECT_FALSE(encoder.encode(update, 0, height, gpu));
+    EXPECT_FALSE(encoder.encode(update, width, height, {}));
+    gpu[0] = gpu[1] = count;
+    gpu[3] = 1;
+    for (unsigned i = 0; i < count; ++i) {
+      gpu[261 + 2 * i] = 0xff00;
+      gpu[262 + 2 * i] = i < count / 2 ? 0xff0000ff : 0xff00ff00;
+    }
+    ASSERT_TRUE(encoder.encode(update, width, height, gpu));
+    EXPECT_EQ(update.size, 56u);
+    EXPECT_EQ(update.data[17], 2);
+    EXPECT_EQ(boost::endian::load_big_u16(update.data.data() + 36), width);
+    EXPECT_EQ(boost::endian::load_big_u16(update.data.data() + 38), height / 2);
+    update.refining = true;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    update.refining = false;
+    update.budget = 23;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    update.budget = update.packed_capacity;
+    gpu[2] = update.max_pixels + 1;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    gpu[2] = 0;
+    gpu[1] = count + 1;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    gpu[1] = 1;
+    gpu[5] = count;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    gpu[5] = 0;
+    gpu[262] = 1;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    gpu[262] = 0;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    // 160 individually colored solid tiles are representable. One more than the
+    // command capacity cannot be truncated to a visually incomplete overlay.
+    for (unsigned i = 0; i < 260; ++i) {
+      if (i < 256) {
+        gpu[5 + i] = 255 - i;
+      }
+      gpu[262 + 2 * i] = 0xff000000 + i;
+    }
+    gpu[1] = 160;
+    ASSERT_TRUE(encoder.encode(update, width, height, gpu));
+    EXPECT_EQ(update.data[17], 160);
+    gpu[1] = count;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    EXPECT_EQ(update.size, 0u);
+    // 16,384 literal pixels need even more than 65,536 bytes after command metadata.
+    std::fill(gpu.begin(), gpu.end(), 0);
+    gpu[1] = 64;
+    gpu[2] = 16384;
+    gpu[3] = 1;
+    for (unsigned i = 0; i < 64; ++i) {
+      gpu[5 + i] = i;
+      gpu[261 + 2 * i] = 0xff00;
+      gpu[262 + 2 * i] = i * 256 + 1;
+    }
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+    gpu[1] = 63;
+    ASSERT_TRUE(encoder.encode(update, width, height, gpu));
+    EXPECT_EQ(update.data[19], 1);
+    update.budget = 1;
+    EXPECT_FALSE(encoder.encode(update, width, height, gpu));
+  }
+
+  /** @brief A sparse diagonal crop must neither lose a neighbor nor include it in two commands. */
+  TEST(WindowsFrameChange, AdaptiveSparseShapesPreserveNeighborsAcrossCacheHits) {
+    dxgi::adaptive_update_encoder_t encoder;
+    video::local_update_t update;
+    std::vector<std::uint32_t> gpu(encoder.words(64, 64));
+    gpu[1] = 4;
+    gpu[2] = 12;
+    gpu[3] = 1;
+    gpu[5] = 15;
+    gpu[6] = 1;
+    gpu[7] = 5;
+    gpu[8] = 0;
+    auto *grid = gpu.data() + 261;
+    grid[0] = 0x11ee;
+    grid[1] = 1;
+    grid[2] = 0x000e;
+    grid[3] = 0xff301020;
+    grid[10] = 0x1100;
+    grid[11] = 5;
+    grid[30] = 0x1100;
+    grid[31] = 9;
+    for (unsigned i = 0; i < 12; ++i) {
+      grid[32 + i] = 0xff020000 + i;
+    }
+    update.serial = 1;
+    update.mode = video::local_update_t::mode_e::start;
+    ASSERT_TRUE(encoder.encode(update, 64, 64, gpu));
+    EXPECT_EQ(update.data[17], 3);
+    update.mode = video::local_update_t::mode_e::extend;
+    update.serial = 2;
+    update.reference = 1;
+    ASSERT_TRUE(encoder.encode(update, 64, 64, gpu));
+    EXPECT_EQ(update.data[17], 3);
+    EXPECT_EQ(boost::endian::load_big_u32(update.data.data() + 20), 1u);
+    EXPECT_LE(update.size, 32 + 12 + 11 * 2);
   }
 
   /** @brief No truncation, duplicate positions or lossy reduction when a snapshot exceeds the wire cap. */

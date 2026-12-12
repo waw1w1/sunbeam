@@ -15,8 +15,13 @@
 #include <filesystem>
 #include <string>
 #include <utility>
+#include <vector>
+
+// lib includes
+#include <boost/endian/conversion.hpp>
 
 // local includes
+#include "src/av1_refinement.h"
 #include "src/local_update_channel.h"
 #include "src/stream_adaptation.h"
 #include "src/thread_safe.h"
@@ -461,6 +466,58 @@ TEST(VideoIdle, KeepsRefreshingUnconfirmedFrames) {
   EXPECT_TRUE(idle.transmit(end + 275ms, unchanged, false, true));
 }
 
+/** @brief Prevent an unfinished page, an old reference or unsupported output stats from being frozen. */
+TEST(VideoIdle, PostMotionAv1DetailUsesAFullWindowAndKeepsStartupAndRecovery) {
+  using enum video::change_e;
+  video::av1_refinement_t quality;
+  EXPECT_TRUE(quality.refining(true));
+  EXPECT_FALSE(quality.refining(false));
+  quality.observe(full, false, false, 37, 2000000);
+  for (unsigned i = 0; i < 60; ++i) {
+    quality.observe(local, false, i == 59, 37, 2000000);
+    EXPECT_TRUE(quality.refining(true));
+  }
+  quality.observe(full, false, false, 39, 2800000);
+  for (unsigned i = 1; i < 30; ++i) {
+    EXPECT_TRUE(quality.refining(true));
+    quality.observe(local, false, false, 37 + i % 2, 2000000 + i % 2 * 20000);
+  }
+  EXPECT_FALSE(quality.refining(true));
+  quality.observe(local, false, false, 37, 2020001);
+  EXPECT_TRUE(quality.refining(true));
+  for (unsigned i = 0; i < 12; ++i) {
+    quality.observe(local, false, false, 37, 2000000);
+  }
+  EXPECT_FALSE(quality.refining(true));
+  quality.observe(local, false, false, 35, 2000000);
+  EXPECT_TRUE(quality.refining(true));
+  for (unsigned i = 0; i < 12; ++i) {
+    quality.observe(local, false, false, 39, 2000000);
+  }
+  EXPECT_TRUE(quality.refining(true));
+  // Newly exposed text is still resolving after sixty ordinary video pictures.
+  for (unsigned i = 0; i < 144; ++i) {
+    quality.observe(i ? local : full, false, i >= 59, 90 - i / 4, 30000000 - i * 170000);
+    if (i >= 59) {
+      EXPECT_EQ(quality.refining(false), i < 143);
+    }
+  }
+  quality.observe(unchanged, false, true, 37, 1);
+  EXPECT_FALSE(quality.refining(false));
+  for (unsigned reason = 0; reason < 5; ++reason) {
+    quality.observe(local, false, true, 37, UINT32_MAX);
+    quality.observe(full, false, false, 37, UINT32_MAX);
+    for (unsigned i = 0; i < 29; ++i) {
+      quality.observe(unchanged, false, false, 37, UINT32_MAX);
+    }
+    ASSERT_FALSE(quality.refining(true));
+    quality.observe(reason == 1 ? unknown : local, reason == 0, false, reason == 2 ? 0 : reason == 3 ? 256 :
+                                                                                                       37,
+                    reason == 4 ? 0 : 1);
+    EXPECT_TRUE(quality.refining(true));
+  }
+}
+
 namespace {
   using overlay_t = stream::local_update_channel_t;
   using mode_e = video::local_update_t::mode_e;
@@ -492,7 +549,7 @@ namespace {
     EXPECT_FALSE(channel.accept("", start));
     EXPECT_FALSE(channel.accept(overlay_status(1) + "x", start));
     auto wrong = overlay_status(1);
-    wrong[3] = 2;
+    wrong[3] = 3;
     EXPECT_FALSE(channel.accept(wrong, start));
     EXPECT_FALSE(channel.accept(overlay_status(4), start));
     EXPECT_FALSE(channel.accept(overlay_status(1, 5), start));
@@ -708,6 +765,172 @@ namespace {
     EXPECT_EQ(channel.counters().slow, 0u);
     EXPECT_EQ(channel.prepare(start + 4800ms), mode_e::extend);
     EXPECT_EQ(channel.prepare(start + 5200ms), mode_e::off);
+  }
+
+  /** @brief Generate the v2 renderer's READY, APPLIED, RESET and selective repair bodies. */
+  std::string adaptive_status(unsigned status, unsigned seq = 0, unsigned frame = 101, unsigned w = 65, unsigned h = 33) {
+    return feedback_packet({2, status, seq, frame, w, h}).substr(0, 24);
+  }
+
+  /** @brief Exercise every permitted layout, uneven tails and the exact per-packet charge. */
+  TEST(LocalUpdates, AdaptiveFragmentsReassembleWithAnyOneMissingAndRejectInvalidLayouts) {
+    using layout_t = stream::local_update_fragments_t;
+    using update_t = video::local_update_t;
+    update_t update;
+    for (unsigned i = 0; i < update.packed_capacity; ++i) {
+      update.data[32 + i] = static_cast<unsigned char>((i * 13 + i / 256) & 255);
+    }
+    for (const auto length : {0u, 1u, 800u, 801u, 1599u, 1601u, 12800u}) {
+      update.size = update.adaptive_header + length;
+      const auto layout = layout_t::plan(update.size, 844, true);
+      ASSERT_EQ(layout.count, std::max(1u, (length + 799) / 800));
+      EXPECT_EQ(layout.parity, length > 800);
+      std::vector<std::string> pieces;
+      unsigned wire = 0;
+      ASSERT_TRUE(layout.each(update, 0, [&](std::string_view p) {
+        EXPECT_LE(p.size(), 832u);
+        EXPECT_EQ(boost::endian::load_big_u16(reinterpret_cast<const unsigned char *>(p.data()) + 28), pieces.size());
+        EXPECT_EQ(boost::endian::load_big_u16(reinterpret_cast<const unsigned char *>(p.data()) + 30), layout.count);
+        pieces.emplace_back(p.substr(32));
+        wire += static_cast<unsigned>(p.size()) + overlay_t::overhead;
+        return true;
+      }));
+      EXPECT_EQ(layout.wire(), wire);
+      for (unsigned lost = 0; lost < layout.count; ++lost) {
+        if (layout.parity) {
+          auto restored = pieces.back();
+          for (unsigned i = 0; i < layout.count; ++i) {
+            if (i != lost) {
+              for (std::size_t j = 0; j < pieces[i].size(); ++j) {
+                restored[j] ^= pieces[i][j];
+              }
+            }
+          }
+          EXPECT_EQ(restored.substr(0, pieces[lost].size()), pieces[lost]);
+        }
+        EXPECT_EQ(pieces[lost], std::string(reinterpret_cast<const char *>(update.data.data()) + 32 + layout.stride * lost, layout.bytes(lost)));
+        EXPECT_EQ(layout.wire(1u << lost), pieces[lost].size() + 32 + overlay_t::overhead);
+      }
+      EXPECT_FALSE(layout.each(update, 0, [](auto) {
+        return false;
+      }));
+    }
+    EXPECT_EQ(layout_t::plan(31, 832, true).count, 0u);
+    EXPECT_EQ(layout_t::plan(12833, 832, false).count, 0u);
+    EXPECT_EQ(layout_t::plan(32, 31, false).count, 0u);
+    EXPECT_EQ(layout_t::plan(33, 32, false).count, 0u);
+    EXPECT_EQ(layout_t::plan(12832, 831, false).count, 0u);
+    EXPECT_EQ(layout_t::plan(12032, 782, true).count, 16u);
+  }
+
+  /** @brief Send a large change, selectively repair it once, then reuse only a confirmed same-base snapshot. */
+  TEST(LocalUpdates, AdaptiveSelectsByWireCostAndNeverWaitsForOldRepairs) {
+    using enum video::change_e;
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    const auto now = overlay_t::clock::time_point {30s};
+    video::local_update_t update;
+    ASSERT_TRUE(channel.accept(adaptive_status(1), now, 844));
+    EXPECT_FALSE(channel.accept(overlay_status(1), now));
+    channel.observe_video(6000, true, false, now);
+    update.mode = channel.prepare(now, &update);
+    EXPECT_TRUE(update.adaptive);
+    EXPECT_EQ(update.serial, 1u);
+    EXPECT_EQ(update.reference, 0u);
+    EXPECT_EQ(update.budget, 6000u);
+    update.data[3] = 2;
+    update.size = 32 + 2101;
+    EXPECT_EQ(channel.submit(now, 101, full, update, false), decision_e::patch);
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 5, 0), now));
+    std::vector<unsigned> sent;
+    auto take = [&](std::string_view p) {
+      const auto *body = reinterpret_cast<const unsigned char *>(p.data());
+      EXPECT_EQ(boost::endian::load_big_u32(body + 4), 1u);
+      EXPECT_EQ(boost::endian::load_big_u32(body + 8), 101u);
+      sent.push_back(boost::endian::load_big_u16(body + 28));
+      // Sending across a slow link must not hold up the encoder's next preparation.
+      EXPECT_EQ(channel.prepare(now), mode_e::extend);
+      return true;
+    };
+    ASSERT_TRUE(channel.service(now, 20, take));
+    EXPECT_EQ(sent, (std::vector<unsigned> {0, 1, 2, 3}));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 8, 0), now));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 102, 1, 0), now));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 0, 0), now));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 1, 1), now));
+    EXPECT_TRUE(channel.accept(adaptive_status(4, 1, 101, 5, 0), now + 6ms));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 1, 0), now + 7ms));
+    ASSERT_TRUE(channel.service(now + 7ms, 20, take));
+    EXPECT_EQ(sent, (std::vector<unsigned> {0, 1, 2, 3, 0, 2}));
+    EXPECT_EQ(channel.counters().parity, 1u);
+    EXPECT_EQ(channel.counters().snapshots, 1u);
+    EXPECT_EQ(channel.counters().repairs, 2u);
+    EXPECT_EQ(channel.counters().broad, 1u);
+    update.mode = channel.prepare(now + 8ms, &update);
+    EXPECT_EQ(update.reference, 0u);
+    ASSERT_TRUE(channel.accept(adaptive_status(2, 1), now + 9ms));
+    update.mode = channel.prepare(now + 10ms, &update);
+    EXPECT_EQ(update.reference, 1u);
+    update.size = 43;
+    boost::endian::store_big_u32(update.data.data() + 20, 1);
+    EXPECT_EQ(channel.submit(now + 10ms, 101, local, update, false), decision_e::patch);
+    EXPECT_EQ(channel.counters().referenced, 1u);
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 1, 0), now + 11ms));
+    EXPECT_EQ(channel.submit(now + 12ms, 101, unknown, {}, false), decision_e::video);
+    EXPECT_EQ(channel.prepare(now + 13ms, &update), mode_e::start);
+    EXPECT_EQ(update.reference, 0u);
+  }
+
+  /** @brief Prefer video when it costs less, without a tile cooldown or consuming unearned FEC credit. */
+  TEST(LocalUpdates, AdaptiveReevaluatesEveryCaptureAndSharesTheTransportBudget) {
+    using enum video::change_e;
+    const auto now = overlay_t::clock::time_point {30s};
+    stream::video_budget_t credit;
+    overlay_t channel(65, 33, 1392, 33962, 120, &credit);
+    video::local_update_t update;
+    ASSERT_TRUE(channel.accept(adaptive_status(1), now, 844));
+    channel.observe_video(4000, false, false, now);
+    channel.observe_video(4000, false, true, now);
+    update.mode = channel.prepare(now, &update);
+    EXPECT_EQ(update.budget, 2000u);
+    update.size = 32;
+    EXPECT_EQ(channel.submit(now, 101, local, update, false), decision_e::video);
+    credit.frame(now, 45000, 120, 1392, 1, 0, [](int) {
+      return std::optional<unsigned> {};
+    });
+    for (unsigned i = 1; i <= 10; ++i) {
+      const auto at = now + i * 8ms;
+      update.mode = channel.prepare(at, &update);
+      ASSERT_EQ(update.mode, mode_e::start);
+      update.size = i <= 5 ? 0 : 1800;
+      EXPECT_EQ(channel.submit(at, 101 + i, local, update, false), decision_e::video);
+    }
+    EXPECT_EQ(channel.counters().costly, 5u);
+    EXPECT_EQ(channel.counters().credit_denied, 1u);
+    update.size = 44;
+    EXPECT_EQ(channel.submit(now + 85ms, 112, full, update, false), decision_e::patch);
+    ASSERT_TRUE(channel.service(now + 85ms, 10, [](auto) {
+      return true;
+    }));
+    EXPECT_EQ(channel.submit(now + 86ms, 112, unchanged, {}, true), decision_e::restore);
+    stream::renderer_sample_t sample {};
+    sample.received = 10;
+    sample.committed = 5;
+    sample.patch_p95_us = 30000;
+    channel.observe_renderer(sample, now + 1100ms);
+    EXPECT_EQ(channel.prepare(now + 1100ms, &update), mode_e::start);
+    EXPECT_EQ(update.budget, 2000u);
+    sample.committed = 0;
+    sample.superseded = 8;
+    sample.throttle = 32;
+    channel.observe_renderer(sample, now + 1200ms);
+    ASSERT_TRUE(channel.accept(adaptive_status(1, 0, 113), now + 2100ms));
+    update.mode = channel.prepare(now + 2800ms, &update);
+    EXPECT_EQ(update.budget, 4000u);
+    EXPECT_EQ(channel.submit(now + 2800ms, 113, unknown, update, false), decision_e::video);
+    update.size = 32;
+    EXPECT_EQ(channel.submit(now + 2800ms, 113, local, update, false), decision_e::patch);
+    EXPECT_TRUE(channel.accept(adaptive_status(3), now + 2801ms));
+    EXPECT_EQ(channel.submit(now + 2801ms, 113, unchanged, {}, false), decision_e::restore);
   }
 
   /** @brief Parse optional timing from Android, including idle samples, rollover and unknown throttle. */

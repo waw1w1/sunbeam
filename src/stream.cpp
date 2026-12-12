@@ -1243,7 +1243,7 @@ namespace stream {
   }
 
   /**
-   * @brief Send a self-contained desktop snapshot on the control thread using the existing V2 cipher.
+   * @brief Send one previously budgeted desktop datagram on the control thread using the existing V2 cipher.
    * @param session Negotiated Moonbeam session.
    * @param body Network-order 0x5514 body, never split across datagrams.
    * @return True if the encrypted packet was admitted to the peer's independent ENet channel.
@@ -1258,15 +1258,12 @@ namespace stream {
     boost::endian::store_little_u16(message.data() + 2, static_cast<std::uint16_t>(body.size()));
     std::memcpy(message.data() + sizeof(control_header_v2), body.data(), body.size());
     const auto wire = body.size() + local_update_channel_t::overhead;
-    if (config::stream.auto_fec && !session->adaptation.budget.repair(local_update_channel_t::clock::now(), wire)) {
-      return false;
-    }
     std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(message.size()) + crypto::cipher::tag_size> encrypted;
     const auto payload = encode_control(session, {reinterpret_cast<const char *>(message.data()), sizeof(control_header_v2) + body.size()}, encrypted);
     if (payload.empty()) {
       return false;
     }
-    // Every snapshot replaces the previous one. Never queue reliable stale pixels behind a loss.
+    // The newest complete snapshot wins. Never queue stale pixels behind a reliable resend.
     net::packet_t packet {enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_UNSEQUENCED)};
     if (!packet || enet_peer_send(peer, local_update_channel_t::channel, packet.get())) {
       return false;
@@ -1321,7 +1318,8 @@ namespace stream {
         const auto now = local_update_channel_t::clock::now();
         if (session->overlays->accept(payload, now, limit) && !session->control.local_renderer && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
           session->control.local_renderer = true;
-          BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit;
+          BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit
+                          << " version=" << boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()));
         }
       }
     });
@@ -1332,6 +1330,7 @@ namespace stream {
       }
       if (const auto sample = renderer_sample_t::decode(payload, session->control.renderer_sequence)) {
         session->control.renderer_sequence = sample->sequence;
+        session->overlays->observe_renderer(*sample, local_update_channel_t::clock::now());
         if (sample->received || sample->committed || sample->resets || sample->superseded || sample->sequence % 5 == 0) {
           BOOST_LOG(info) << "Moonbeam renderer: seq=" << sample->sequence << " window_ms=" << sample->window_ms
                           << " rx=" << sample->received << " drawn=" << sample->drawn << " committed=" << sample->committed
@@ -2238,6 +2237,9 @@ namespace stream {
         session->video.lowseq = lowseq;
         if (config::video.nv.static_saver) {
           session->video_bytes.fetch_add(sent_bytes, std::memory_order_relaxed);
+          if (session->overlays && !send_failed && !packet->is_idr() && !packet->after_ref_frame_invalidation) {
+            session->overlays->observe_video(sent_bytes, pacing.protection.percentage > 0, hints.congested, dequeued);
+          }
         }
         if (config::stream.auto_fec && packet->is_idr() && !send_failed && (hints.received_kbps || hints.recovery)) {
           adaptation.receiver.refresh(frame_index, network_feedback_t::clock::now());
@@ -2792,7 +2794,7 @@ namespace stream {
       session->config = config;
 #ifdef _WIN32
       if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0 && config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
-        session->overlays = std::make_unique<local_update_channel_t>(config.monitor.width, config.monitor.height, config.packetsize, config.monitor.bitrate, config.monitor.framerate);
+        session->overlays = std::make_unique<local_update_channel_t>(config.monitor.width, config.monitor.height, config.packetsize, config.monitor.bitrate, config.monitor.framerate, config::stream.auto_fec ? &session->adaptation.budget : nullptr);
       }
 #endif
 

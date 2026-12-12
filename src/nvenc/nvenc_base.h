@@ -74,6 +74,9 @@ namespace NVENC_NAMESPACE {
      */
     void destroy_encoder() override;
 
+    /** @brief Reconfigure CBR without resetting references or forcing an IDR. */
+    void set_rate_percent(unsigned percent) override;
+
     /**
      * @brief Encode the next frame using platform-specific input surface.
      * @param frame_index Frame index that uniquely identifies the frame.
@@ -92,6 +95,12 @@ namespace NVENC_NAMESPACE {
      *         After error next frame must be encoded with `force_idr = true`.
      */
     bool invalidate_ref_frames(uint64_t first_frame, uint64_t last_frame) override;
+
+  private:
+    NV_ENC_INITIALIZE_PARAMS rate_init {};  ///< Immutable initialization parameters, without borrowed configuration pointers.
+    NV_ENC_CONFIG rate_config {};  ///< Original encoder settings after the user bitrate ceiling.
+    unsigned rate_percent = 100;  ///< Last successful reconfiguration.
+    bool dynamic_rate = false;  ///< Disabled if the driver rejects a change.
 
   protected:
     /**
@@ -325,7 +334,7 @@ namespace NVENC_NAMESPACE {
     /**
      * @brief Initialize the encoder and its registered input and output resources.
      *
-     * @param init_params Completed encoder initialization parameters.
+     * @param init_params Requested parameters, updated if three-way splitting needs a driver-selected fallback.
      * @return `true` on success, otherwise `false`.
      */
     bool initialize_encoder_resources(NV_ENC_INITIALIZE_PARAMS &init_params);

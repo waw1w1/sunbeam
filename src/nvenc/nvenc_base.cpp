@@ -226,20 +226,27 @@ namespace NVENC_NAMESPACE {
     const video::config_t &client_config
   ) const {
 #if NVENC_SDK_VERSION >= 1300
-    if (client_config.videoFormat <= 0 || get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_NUM_ENCODER_ENGINES) <= 1) {
+    if (client_config.videoFormat <= 0) {
+      return;
+    }
+    const int engines = get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+    if (engines <= 1) {
       return;
     }
 
     using enum ::nvenc::nvenc_split_frame_encoding;
     if (config.split_frame_encoding == disabled) {
       init_params.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
-    } else if (config.split_frame_encoding == force_enabled) {
+    } else if (config.split_frame_encoding == force_three && engines >= 3) {
+      init_params.splitEncodeMode = NV_ENC_SPLIT_THREE_FORCED_MODE;
+    } else if (config.split_frame_encoding == force_enabled || config.split_frame_encoding == force_three) {
       init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
     } else {
       init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
     }
 #else
-    if (config.split_frame_encoding == ::nvenc::nvenc_split_frame_encoding::force_enabled) {
+    using enum ::nvenc::nvenc_split_frame_encoding;
+    if (config.split_frame_encoding == force_enabled || config.split_frame_encoding == force_three) {
       BOOST_LOG(warning) << "NvEnc: split-frame encoding requires NVENC API 13.0; ignoring forced mode";
     }
 #endif
@@ -481,7 +488,16 @@ namespace NVENC_NAMESPACE {
   }
 
   bool nvenc_base::initialize_encoder_resources(NV_ENC_INITIALIZE_PARAMS &init_params) {
-    if (nvenc_failed(nvenc->nvEncInitializeEncoder(encoder, &init_params))) {
+    auto status = nvenc->nvEncInitializeEncoder(encoder, &init_params);
+#if NVENC_SDK_VERSION >= 1300
+    // Engine count alone does not guarantee that the requested tile layout is supported.
+    if (init_params.splitEncodeMode == NV_ENC_SPLIT_THREE_FORCED_MODE && (status == NV_ENC_ERR_INVALID_PARAM || status == NV_ENC_ERR_UNSUPPORTED_PARAM)) {
+      BOOST_LOG(warning) << "NvEnc: three-way split rejected, retrying driver-selected split";
+      init_params.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
+      status = nvenc->nvEncInitializeEncoder(encoder, &init_params);
+    }
+#endif
+    if (nvenc_failed(status)) {
       BOOST_LOG(error) << "NvEnc: NvEncInitializeEncoder() failed: " << last_nvenc_error_string;
       return false;
     }
@@ -548,6 +564,8 @@ namespace NVENC_NAMESPACE {
         extra += " sfe-auto";
       } else if (init_params.splitEncodeMode == NV_ENC_SPLIT_AUTO_FORCED_MODE) {
         extra += " sfe";
+      } else if (init_params.splitEncodeMode == NV_ENC_SPLIT_THREE_FORCED_MODE) {
+        extra += " sfe-3";
       }
     }
 #endif
@@ -675,10 +693,34 @@ namespace NVENC_NAMESPACE {
     BOOST_LOG(debug) << "NvEnc: requested encoded frame size "
                      << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
     log_created_encoder(init_params, enc_config, config, client_config, buffer_format);
+    rate_init = init_params;
+    rate_init.encodeConfig = nullptr;
+    rate_config = enc_config;
+    rate_percent = 100;
+    dynamic_rate = nvenc->nvEncReconfigureEncoder && get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
 
     encoder_state = {};
     fail_guard.disable();
     return true;
+  }
+
+  void nvenc_base::set_rate_percent(unsigned percent) {
+    if (!encoder || !dynamic_rate || percent == rate_percent || percent < 40 || percent > 100) {
+      return;
+    }
+    auto config = rate_config;
+    auto &rc = config.rcParams;
+    rc.averageBitRate = static_cast<uint32_t>(uint64_t(rc.averageBitRate) * percent / 100);
+    NV_ENC_RECONFIGURE_PARAMS params = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
+    params.reInitEncodeParams = rate_init;
+    params.reInitEncodeParams.encodeConfig = &config;
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &params))) {
+      dynamic_rate = false;
+      BOOST_LOG(warning) << "NvEnc: keeping last bitrate after reconfigure failed: " << last_nvenc_error_string;
+      return;
+    }
+    rate_percent = percent;
+    BOOST_LOG(info) << "NvEnc: adapted bitrate Kbps=" << rc.averageBitRate / 1000;
   }
 
   void nvenc_base::destroy_encoder() {

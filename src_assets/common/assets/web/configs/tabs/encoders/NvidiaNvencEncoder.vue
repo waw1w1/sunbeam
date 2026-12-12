@@ -9,11 +9,12 @@ const props = defineProps({
 
 const config = ref(props.config)
 
-/** @brief Preserve the server's three split modes and distinguish forced encoding from driver selection. */
+/** @brief Keep forced splitting with a driver-selected strip count separate from explicit three-way splitting. */
 const splitModes = [
   { value: 'disabled', label: '_common.disabled' },
   { value: 'driver_decides', label: 'config.nvenc_split_encode_driver_decides_def' },
   { value: 'enabled', label: 'config.vt_software_forced' },
+  { value: 'three', label: 'config.nvenc_split_encode_three' },
 ]
 </script>
 
@@ -60,6 +61,13 @@ const splitModes = [
       </select>
       <div class="form-text">{{ $t('config.nvenc_twopass_desc') }}</div>
     </div>
+
+    <Checkbox v-if="platform === 'windows'" class="mb-3"
+              id="nvenc_static_saver"
+              locale-prefix="config"
+              v-model="config.nvenc_static_saver"
+              default="false"
+    ></Checkbox>
 
     <!-- Spatial AQ -->
     <Checkbox class="mb-3"

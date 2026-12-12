@@ -1485,6 +1485,7 @@ namespace nvhttp {
     tree.put("root.appversion", VERSION);
     tree.put("root.GfeVersion", GFE_VERSION);
     tree.put("root.SunshineTelemetryVersion", 1);
+    tree.put("root.SunshineNetworkFeedbackVersion", 1);
     tree.put("root.SunshineVideoRepairVersion", 1);
 #ifdef _WIN32
     if (config::audio.stream && !config::audio.external_audio) {

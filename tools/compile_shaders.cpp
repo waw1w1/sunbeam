@@ -51,7 +51,14 @@ int wmain(int argc, wchar_t **argv) {
     const D3D_SHADER_MACRO defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
     const bool vertex = mode == "vertex";
     Microsoft::WRL::ComPtr<ID3DBlob> code, messages;
-    const auto status = D3DCompileFromFile(std::filesystem::path(file).c_str(), mode == "tone_mapped" ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, vertex ? "main_vs" : "main_ps", vertex ? "vs_5_0" : "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &messages);
+    const auto status = D3DCompileFromFile(std::filesystem::path(file).c_str(), mode == "tone_mapped" ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, mode == "compute" ? "main_cs" : vertex ? "main_vs" :
+                                                                                                                                                                                                       "main_ps",
+                                           mode == "compute" ? "cs_5_0" : vertex ? "vs_5_0" :
+                                                                                   "ps_5_0",
+                                           D3DCOMPILE_ENABLE_STRICTNESS,
+                                           0,
+                                           &code,
+                                           &messages);
     if (messages) {
       std::cerr << file << ": " << static_cast<const char *>(messages->GetBufferPointer());
     }

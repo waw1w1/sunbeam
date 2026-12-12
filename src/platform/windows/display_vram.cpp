@@ -25,6 +25,7 @@ extern "C" {
 
 // local includes
 #include "display.h"
+#include "frame_change.h"
 #include "misc.h"
 #include "src/config.h"
 #include "src/crypto.h"
@@ -133,7 +134,8 @@ namespace platf::dxgi {
   enum class shader_mode_e {
     vertex,
     pixel,
-    tone_mapped
+    tone_mapped,
+    compute
   };
 
 #define SHADER(name, file, mode) blob_t name##_hlsl;
@@ -504,7 +506,14 @@ namespace platf::dxgi {
     const D3D_SHADER_MACRO defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
     const bool vertex = mode == shader_mode_e::vertex;
     blob_t messages;
-    const auto status = D3DCompileFromFile(file.c_str(), mode == shader_mode_e::tone_mapped ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, vertex ? "main_vs" : "main_ps", vertex ? "vs_5_0" : "ps_5_0", flags, 0, &compiled, &messages);
+    const auto status = D3DCompileFromFile(file.c_str(), mode == shader_mode_e::tone_mapped ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, mode == shader_mode_e::compute ? "main_cs" : vertex ? "main_vs" :
+                                                                                                                                                                                                          "main_ps",
+                                           mode == shader_mode_e::compute ? "cs_5_0" : vertex ? "vs_5_0" :
+                                                                                                "ps_5_0",
+                                           flags,
+                                           0,
+                                           &compiled,
+                                           &messages);
     if (messages) {
       BOOST_LOG(warning) << std::string_view {static_cast<const char *>(messages->GetBufferPointer()), messages->GetBufferSize() - 1};
     }
@@ -524,9 +533,10 @@ namespace platf::dxgi {
      * @brief Convert a captured D3D image into encoder input textures.
      *
      * @param img_base D3D image supplied by the capture backend.
+     * @param difference Optional full-image comparison result for a persistent NVENC input.
      * @return Conversion status.
      */
-    int convert(platf::img_t &img_base) {
+    int convert(platf::img_t &img_base, ::video::change_e *difference = nullptr) {
       // Garbage collect mapped capture images whose weak references have expired
       for (auto it = img_ctx_map.begin(); it != img_ctx_map.end();) {
         if (it->second.img_weak.expired()) {
@@ -537,6 +547,9 @@ namespace platf::dxgi {
       }
 
       auto &img = (img_d3d_t &) img_base;
+      if (difference && (img.blank || img.dummy)) {
+        comparison = {};
+      }
       if (!img.blank) {
         auto &img_ctx = img_ctx_map[img.id];
 
@@ -550,6 +563,15 @@ namespace platf::dxgi {
         if (status != S_OK) {
           BOOST_LOG(error) << "Failed to acquire encoder mutex [0x"sv << util::hex(status).to_string_view() << ']';
           return -1;
+        }
+
+        if (difference && !img.dummy) {
+          *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get());
+          if (*difference == ::video::change_e::unchanged) {
+            // The persistent NVENC texture already contains this exact conversion.
+            img_ctx.encoder_mutex->ReleaseSync(0);
+            return 0;
+          }
         }
 
         auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
@@ -638,6 +660,7 @@ namespace platf::dxgi {
       // The underlying frame pool owns the texture, so we must reference it for ourselves
       frame_texture->AddRef();
       output_texture.reset(frame_texture);
+      comparison = {};  // A replacement encoder input must receive its own first conversion.
 
       auto status = S_OK;
 
@@ -1106,6 +1129,7 @@ namespace platf::dxgi {
 
     render_target_t out_Y_or_YUV_rtv;  ///< Out y or YUV rtv.
     render_target_t out_UV_rtv;  ///< Out UV rtv.
+    frame_change_t comparison;  ///< Allocates GPU state only for the optional NVENC saver.
     bool rtvs_cleared = false;  ///< Whether render-target views have been cleared for the frame.
 
     // d3d_img_t::id -> encoder_img_ctx_t
@@ -1333,12 +1357,14 @@ namespace platf::dxgi {
      */
     int convert(platf::img_t &img_base) override {
       // A hidden cursor can generate DXGI events that forward the identical image.
-      // The persistent NVENC input already contains its conversion. Still encode every frame.
       const auto version = static_cast<img_d3d_t &>(img_base).image_version;
       if (version && version == last_converted) {
+        change = ::video::change_e::unchanged;
         return 0;
       }
-      const int status = base.convert(img_base);
+      change = ::video::change_e::unknown;
+      const bool compare = config::video.nv.static_saver && config::video.minimum_fps_target == 0;
+      const int status = base.convert(img_base, compare ? &change : nullptr);
       last_converted = status == 0 ? version : 0;
       return status;
     }
@@ -2238,7 +2264,7 @@ namespace platf::dxgi {
     {}
 #endif
 #define SHADER(name, file, mode) \
-  if (!(name##_hlsl = load_shader(root / #file ".hlsl", shader_mode_e::mode, BYTECODE(name)))) { \
+  if (!(name##_hlsl = load_shader(root / #file ".hlsl", shader_mode_e::mode, BYTECODE(name))) && shader_mode_e::mode != shader_mode_e::compute) { \
     return -1; \
   }
 #include "shaders.inc"

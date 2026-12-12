@@ -612,6 +612,16 @@ namespace video {
       return result;
     }
 
+    /** @brief Report the result of comparing this encoder's actual converted inputs. */
+    change_e change() const {
+      return device->change;
+    }
+
+    /** @brief Apply receiver-driven changes between submissions on the encoder thread. */
+    void set_rate_percent(unsigned percent) {
+      device->nvenc->set_rate_percent(percent);
+    }
+
   private:
     std::unique_ptr<platf::nvenc_encode_device_t> device;
     bool force_idr = false;
@@ -2560,13 +2570,29 @@ namespace video {
     }
 
     nvenc::stage_times timing;
-    const bool trace_nvenc = dynamic_cast<nvenc_encode_session_t *>(session.get()) != nullptr;
+    auto *native = dynamic_cast<nvenc_encode_session_t *>(session.get());
+    const bool trace_nvenc = native != nullptr;
+    auto rate = mail->event<unsigned>(mail::video_rate);
+    const bool save_static = native && config::video.nv.static_saver && config::video.minimum_fps_target == 0;
+    idle_control_t idle;
+    auto report_start = std::chrono::steady_clock::now();
+    auto previous_bytes = stream::session::video_bytes(channel_data);
+    auto last_submission = report_start;
+    bool suppressed = false;
+    unsigned skipped = 0, submitted = 0, local_updates = 0;
     while (true) {
       bool requested_idr_frame = false;
+      bool repair_reference = false;
 
+      if (native) {
+        if (auto percent = rate->try_pop()) {
+          native->set_rate_percent(*percent);
+        }
+      }
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           session->invalidate_ref_frames(frames->first, frames->second);
+          repair_reference = true;
         }
       }
 
@@ -2583,7 +2609,8 @@ namespace video {
 
       const auto waiting = std::chrono::steady_clock::now();
       auto converting = waiting;
-      // Encode at a minimum FPS to avoid image quality issues with static content
+      auto change = change_e::unchanged;
+      // Continue polling at normal cadence so control requests and input changes wake us promptly.
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           converting = std::chrono::steady_clock::now();
@@ -2591,6 +2618,9 @@ namespace video {
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
+          }
+          if (save_static) {
+            change = native->change();
           }
         } else if (!images->running()) {
           break;
@@ -2614,13 +2644,42 @@ namespace video {
       }
 
       const auto encoding = std::chrono::steady_clock::now();
+      if (save_static) {
+        if (encoding - report_start >= 5s) {
+          const auto bytes = stream::session::video_bytes(channel_data);
+          const auto seconds = std::chrono::duration<double>(encoding - report_start).count();
+          BOOST_LOG(info) << "NVENC static saver: encoded=" << submitted << " local=" << local_updates << " skipped=" << skipped
+                          << " video_udp_mbps=" << (bytes - previous_bytes) * 8e-6 / seconds;
+          previous_bytes = bytes;
+          report_start = encoding;
+          submitted = skipped = local_updates = 0;
+        }
+        const bool confirmed = change == change_e::unchanged && stream::session::video_submitted(channel_data, static_cast<std::uint32_t>(frame_nr - 1));
+        if (!idle.transmit(encoding, change, requested_idr_frame || repair_reference, confirmed)) {
+          ++skipped;
+          suppressed = true;
+          continue;
+        }
+        ++submitted;
+        local_updates += change == change_e::local;
+      }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
 
       if (trace_nvenc) {
-        if (auto ms = timing.record({waiting, converting, encoding, std::chrono::steady_clock::now()})) {
+        const auto completed = std::chrono::steady_clock::now();
+        if (save_static) {
+          // Measure only the changed frame, excluding the intentional silence before it.
+          if (suppressed && encoding - last_submission >= 100ms && frame_timestamp && (change == change_e::local || change == change_e::full) && *frame_timestamp <= completed) {
+            BOOST_LOG(info) << "NVENC static resume: gap_ms=" << std::chrono::duration<double, std::milli>(encoding - last_submission).count()
+                            << " capture_to_encode_ms=" << std::chrono::duration<double, std::milli>(completed - *frame_timestamp).count();
+          }
+          suppressed = false;
+          last_submission = encoding;
+        }
+        if (auto ms = timing.record({waiting, converting, encoding, completed})) {
           BOOST_LOG(info) << "Video mean ms: wait_image=" << (*ms)[0] << " convert=" << (*ms)[1] << " encode_packet=" << (*ms)[2];
         }
       }

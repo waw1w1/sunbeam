@@ -16,6 +16,7 @@
 // local includes
 #include "automatic_fec.h"
 #include "live_modules.h"
+#include "network_feedback.h"
 #include "video_budget.h"
 
 namespace stream {
@@ -61,6 +62,11 @@ namespace stream {
   class adaptation_t {
   public:
     using clock = std::chrono::steady_clock;  ///< Same time base as the video sender.
+    network_feedback_t receiver;  ///< Authenticated, per-session Android feedback.
+    network_feedback_t::policy_t hints;  ///< Snapshot owned by the video thread.
+    unsigned encoder_rate = 100;  ///< Last rate requested from the encoder.
+    clock::time_point next_batch {};  ///< Bounded pacing carry between adjacent frames.
+    int wire_kbps = 0;  ///< Effective budget shared by parity and repair.
     automatic_fec_t automatic;  ///< Session-local loss and repair observations.
     video_budget_t budget;  ///< Shared allowance for padded video, parity and selective repairs.
 
@@ -69,21 +75,38 @@ namespace stream {
       // Keep a fixed 20% comparison baseline in automatic diagnostics, independent of the manual setting.
       auto result = decide(transport, auto_fec ? 20 : manual, priority, bytes, blocksize, minimum);
       if (!auto_fec) {
+        hints = {};
         return result;
       }
       if (!transport.congestion) {
         result.busy = std::clamp(delay / 15 + backlog * 3, 0.0, 1.0);
       }
       const auto data = (bytes + blocksize - 1) / blocksize;
-      const int requested = automatic.update(now, data, result.busy, priority);
+      hints = receiver.snapshot(now);
+      // Do not squeeze parity out of a fixed-rate encoder when a driver cannot reconfigure.
+      const int share = std::clamp(std::max(int(hints.rate) + 20, int(result.load * 100)), 60, 100);
+      wire_kbps = static_cast<int>(std::int64_t(kbps) * share / 100);
+      const int base = automatic.update(now, data, result.busy, priority);
+      int requested = std::max(base, hints.parity);
+      if (hints.congested) {
+        requested = std::min(requested, 15);
+      }
+      if (priority && (hints.parity || hints.recovery)) {
+        requested = std::min(60, requested + 10);
+      }
       // The receiver has no usable reference or loss history until the first IDR arrives.
-      const int desired = first_frame && priority ? 20 : video_budget_t::limit(requested, result.load, priority);
+      int desired = first_frame && priority ? 20 : video_budget_t::limit(requested, result.load, priority);
+      // Never borrow future credit. Let a recovery frame spend already earned parity credit.
+      if (priority && hints.parity) {
+        desired = std::max(desired, std::min(requested, 25));
+      }
       first_frame = false;
-      const int pct = budget.frame(now, kbps, fps, blocksize + overhead, data, desired, [&](int rate) {
+      const int pct = budget.frame(now, wire_kbps, fps, blocksize + overhead, data, desired, [&](int rate) {
         return cost(bytes, blocksize, minimum, rate);
       });
       result.percentage = pct;
       result.parity = cost(bytes, blocksize, minimum, pct).value_or(0);
+      result.boosted = priority && result.parity > cost(bytes, blocksize, minimum, video_budget_t::limit(base, result.load, false)).value_or(0);
       return result;
     }
 

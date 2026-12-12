@@ -53,6 +53,10 @@ namespace nvenc {
      */
     virtual void destroy_encoder() = 0;
 
+    /** @brief Apply a fraction of the negotiated bitrate on the encoding thread when supported. */
+    virtual void set_rate_percent(unsigned) {
+    }
+
     /**
      * @brief Encode the next frame using the platform-specific input surface.
      *

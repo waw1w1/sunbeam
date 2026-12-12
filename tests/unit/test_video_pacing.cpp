@@ -8,13 +8,17 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
+#include <string>
 
 // local includes
 #include "src/stream_adaptation.h"
 #include "src/thread_safe.h"
+#include "src/video_idle.h"
 #include "src/video_pacing.h"
 
 using namespace std::chrono_literals;
@@ -377,4 +381,178 @@ TEST(VideoPacing, IndependentPoliciesAndInvalidFeedbackExpressions) {
   EXPECT_THROW(modules_t::compile("v1 bad\noriginal\nsmooth 1"), std::invalid_argument);
   EXPECT_THROW(modules_t::compile("v1 bad\noriginal\ncongestion busy"), std::invalid_argument);
   EXPECT_THROW(modules_t::compile("v1 bad\noriginal\nfec_pct 15\nfec_pct 20"), std::invalid_argument);
+}
+
+/** @brief Encode the Android 0x5513 network-order layout independently of the host parser. */
+static std::string feedback_packet(std::array<std::uint32_t, 16> words) {
+  std::string packet;
+  for (auto word : words) {
+    for (int shift : {24, 16, 8, 0}) {
+      packet.push_back(static_cast<char>(word >> shift));
+    }
+  }
+  return packet;
+}
+
+/** @brief Verify all tail timings, indefinite confirmed silence and immediate resume without frame drops. */
+TEST(VideoIdle, RefinesStaticTextThenSleepsUntilAChange) {
+  using enum video::change_e;
+  video::idle_control_t idle;
+  auto t = video::idle_control_t::clock::time_point {100s};
+  for (int i = 0; i < 60; ++i) {
+    EXPECT_TRUE(idle.transmit(t, i == 0 ? full : unchanged, false, true));
+    t += 8ms;
+  }
+  t -= 8ms;
+  for (auto delay : {32ms, 64ms, 128ms}) {
+    t += delay;
+    EXPECT_FALSE(idle.transmit(t - 1ms, unchanged, false, true));
+    EXPECT_TRUE(idle.transmit(t, unchanged, false, true));
+  }
+  EXPECT_FALSE(idle.transmit(t + 10s, unchanged, false, true));
+  t += 11s;
+  EXPECT_TRUE(idle.transmit(t, local, false, true));
+  EXPECT_FALSE(idle.transmit(t + 1ms, unchanged, false, true));
+  EXPECT_TRUE(idle.transmit(t + 2ms, local, false, true));
+  EXPECT_TRUE(idle.transmit(t + 3ms, unchanged, true, true));
+  EXPECT_TRUE(idle.transmit(t + 4ms, unchanged, false, true));
+  EXPECT_TRUE(idle.transmit(t + 5ms, unknown, false, true));
+}
+
+/** @brief Scrolling keeps normal cadence until fine text settles. Local motion never waits. */
+TEST(VideoIdle, PreservesScrollingRefinementsAndEveryCursorUpdate) {
+  using enum video::change_e;
+  video::idle_control_t idle;
+  auto t = video::idle_control_t::clock::time_point {};
+  for (int i = 0; i < 240; ++i) {
+    EXPECT_TRUE(idle.transmit(t, i % 2 ? unchanged : full, false, true));
+    t += 8ms;
+  }
+  for (int i = 0; i < 58; ++i) {
+    EXPECT_TRUE(idle.transmit(t, unchanged, false, true));
+    t += 8ms;
+  }
+  for (int i = 0; i < 24; ++i) {
+    EXPECT_TRUE(idle.transmit(t, local, false, true));
+    EXPECT_FALSE(idle.transmit(t + 8ms, unchanged, false, true));
+    t += 16ms;
+  }
+}
+
+/** @brief Legacy receivers and lost feedback keep a sparse refresh without waiting on a new capture. */
+TEST(VideoIdle, KeepsRefreshingUnconfirmedFrames) {
+  using enum video::change_e;
+  video::idle_control_t idle;
+  const auto t = video::idle_control_t::clock::time_point {1s};
+  for (int i = 0; i < 63; ++i) {
+    ASSERT_TRUE(idle.transmit(t + i * 250ms, unchanged, false, false));
+  }
+  const auto end = t + 63 * 250ms;
+  EXPECT_FALSE(idle.transmit(end - 1ms, unchanged, false, false));
+  EXPECT_TRUE(idle.transmit(end, unchanged, false, false));
+  EXPECT_FALSE(idle.transmit(end + 250ms, unchanged, false, true));
+  EXPECT_TRUE(idle.transmit(end + 251ms, full, false, true));
+  EXPECT_TRUE(idle.transmit(end + 252ms, unchanged, false, true));
+  EXPECT_TRUE(idle.transmit(end + 275ms, unchanged, false, true));
+}
+
+/** @brief Missing, stale, failed and mismatched submissions cannot silence the video channel. */
+TEST(VideoIdle, RequiresExactFreshConfirmation) {
+  stream::network_feedback_t feedback;
+  const auto t = stream::network_feedback_t::clock::time_point {10s};
+  EXPECT_FALSE(feedback.submitted(1, t));
+  ASSERT_TRUE(feedback.accept(feedback_packet({1, 1, 200, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 15}), t));
+  EXPECT_FALSE(feedback.submitted(0, t));
+  EXPECT_FALSE(feedback.submitted(16, t));
+  EXPECT_FALSE(feedback.submitted(15, t - 1ms));
+  EXPECT_TRUE(feedback.submitted(15, t + 2s));
+  EXPECT_FALSE(feedback.submitted(15, t + 2001ms));
+  ASSERT_TRUE(feedback.accept(feedback_packet({1, 2, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 16}), t + 3s));
+  EXPECT_FALSE(feedback.submitted(15, t + 3s));
+  ASSERT_TRUE(feedback.accept(feedback_packet({1, 3, 200, 0, 0, 0, 0, 0, 1, 0, 0, 0, 15}), t + 4s));
+  EXPECT_FALSE(feedback.submitted(15, t + 4s));
+  ASSERT_TRUE(feedback.accept(feedback_packet({1, 4, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16}), t + 5s));
+  EXPECT_TRUE(feedback.submitted(16, t + 5s));
+}
+
+/** @brief Reject malformed windows and duplicate serials, but allow wrap and stale feedback recovery. */
+TEST(VideoPacing, MoonbeamFeedbackValidationAndWrap) {
+  stream::network_feedback_t feedback;
+  const auto t = stream::network_feedback_t::clock::time_point {30s};
+  EXPECT_EQ(100u, feedback.snapshot(t).rate);
+  EXPECT_FALSE(feedback.accept("", t));
+  EXPECT_FALSE(feedback.accept(feedback_packet({2, 1, 200}), t));
+  EXPECT_FALSE(feedback.accept(feedback_packet({1, 1, 0}), t));
+  EXPECT_FALSE(feedback.accept(feedback_packet({1, 1, 5001}), t));
+  EXPECT_FALSE(feedback.accept(feedback_packet({1, 1, 200, 0, 3, 4}), t));
+  EXPECT_FALSE(feedback.accept(feedback_packet({1, 1, 200, 0, 3, 2, 3}), t));
+  const auto first = feedback_packet({1, UINT32_MAX, 200, 500000, 400, 10, 8, 2, 3, 1, 4, 7, 55, 57, 23, 1});
+  ASSERT_TRUE(feedback.accept(first, t));
+  EXPECT_FALSE(feedback.accept(first, t));
+  auto status = feedback.snapshot(t);
+  EXPECT_EQ(20000u, status.received_kbps);
+  EXPECT_EQ(80u, status.rate);
+  EXPECT_TRUE(status.recovery);
+  EXPECT_TRUE(status.late);
+  EXPECT_EQ(35, status.parity);
+  EXPECT_EQ(2u, status.fixed);
+  EXPECT_EQ(7u, status.reordered);
+  feedback.refresh(58, t);
+  EXPECT_TRUE(feedback.superseded(57, t + 10ms));
+  EXPECT_FALSE(feedback.superseded(58, t + 10ms));
+  EXPECT_FALSE(feedback.superseded(57, t + 45ms));
+  EXPECT_TRUE(feedback.accept(feedback_packet({1, 0, 200, 300000, 300, 4, 2, 1, 0, 1, 0, 0, 58, 57, 45}), t + 500ms));
+  status = feedback.snapshot(t + 500ms);
+  EXPECT_FALSE(status.recovery);
+  EXPECT_TRUE(status.congested);
+  EXPECT_EQ(10, status.parity);
+  EXPECT_EQ(64u, status.rate);
+  EXPECT_TRUE(feedback.superseded(57, t + 600ms));
+  EXPECT_FALSE(feedback.superseded(57, t + 3s));
+  EXPECT_FALSE(feedback.accept(first, t + 1s));
+  EXPECT_EQ(69u, feedback.snapshot(t + 3600ms).rate);
+  EXPECT_EQ(100u, feedback.snapshot(t + 15s).rate);
+  EXPECT_TRUE(feedback.accept(feedback_packet({1, 1, 200, 0, 1}), t + 15s));
+  EXPECT_FALSE(feedback.snapshot(t + 15s).late);
+}
+
+/** @brief A single abandoned block need not cut bitrate. Repeated loss cuts quickly, then recovers slowly. */
+TEST(VideoPacing, MoonbeamRecoveryHysteresis) {
+  stream::network_feedback_t feedback;
+  auto t = stream::network_feedback_t::clock::time_point {20s};
+  for (unsigned i = 1; i <= 12; ++i) {
+    ASSERT_TRUE(feedback.accept(feedback_packet({1, i, 200, 200000, 100, 2, 1, 0, 1, 0, 0, 0, 5, 4, 20}), t));
+    if (i == 1) {
+      EXPECT_EQ(100u, feedback.snapshot(t).rate);
+      EXPECT_EQ(20, feedback.snapshot(t).parity);
+    }
+    t += 400ms;
+  }
+  EXPECT_EQ(40u, feedback.snapshot(t).rate);
+  for (unsigned i = 13; i <= 16; ++i) {
+    ASSERT_TRUE(feedback.accept(feedback_packet({1, i, 500, 200000, 100}), t));
+    t += 500ms;
+  }
+  EXPECT_EQ(40u, feedback.snapshot(t).rate);
+  EXPECT_EQ(0, feedback.snapshot(t).parity);
+  EXPECT_TRUE(feedback.accept(feedback_packet({1, 17, 500, 200000, 100}), t));
+  EXPECT_EQ(45u, feedback.snapshot(t).rate);
+}
+
+/** @brief Recovery can spend saved credit, while manual FEC and exhausted credit still win. */
+TEST(VideoPacing, MoonbeamRecoveryRespectsWireAndManualLimits) {
+  stream::adaptation_t controller;
+  const auto t = stream::adaptation_t::clock::time_point {10s};
+  const auto profile = stream::live::modules_t {}.transport(true);
+  ASSERT_TRUE(controller.receiver.accept(feedback_packet({1, 1, 200, 400000, 320, 20, 10, 0, 4, 0, 0, 0, 90, 91}), t));
+  const auto frame = [&](bool automatic, size_t bytes) {
+    return controller.protect(*profile, t, automatic, 7, true, bytes, 1000, 0, 50000, 48, 120);
+  };
+  EXPECT_EQ(7, frame(false, 20000).percentage);
+  const auto recovery = frame(true, 20000);
+  EXPECT_EQ(25, recovery.percentage);
+  EXPECT_TRUE(recovery.boosted);
+  EXPECT_EQ(0, frame(true, 100000).percentage);
+  EXPECT_EQ(7, frame(false, 20000).percentage);
+  EXPECT_EQ(100u, controller.hints.rate);
 }

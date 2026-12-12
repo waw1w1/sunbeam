@@ -338,6 +338,50 @@ TEST_F(ConfigPersistenceTest, ParsesFecPercentagesAndRejectsOutOfRangeValues) {
   }
 }
 
+/** @brief Keep explicit strip count independent from the user's encoder quality settings. */
+TEST_F(ConfigPersistenceTest, ParsesNvencSplitModesWithoutChangingRateControl) {
+  using enum nvenc::nvenc_split_frame_encoding;
+  const auto original_video = config::video;
+  const auto restore_video = util::fail_guard([original_video]() {
+    config::video = original_video;
+  });
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+  constexpr std::array cases {
+    std::pair {"disabled"sv, disabled},
+    std::pair {"driver_decides"sv, driver_decides},
+    std::pair {"enabled"sv, force_enabled},
+    std::pair {"three"sv, force_three},
+    std::pair {"unknown"sv, driver_decides},
+  };
+  for (const auto &[setting, expected] : cases) {
+    config::apply_config_for_test(std::format("nvenc_twopass = full_res\nnvenc_preset = 7\nnvenc_split_encode = {}\n", setting));
+    EXPECT_EQ(config::video.nv.split_frame_encoding, expected);
+    EXPECT_EQ(config::video.nv.quality_preset, 7);
+    EXPECT_EQ(config::video.nv.two_pass, nvenc::nvenc_two_pass::full_resolution);
+  }
+}
+
+/** @brief Static savings are opt-in and must not change the configured quality or minimum FPS. */
+TEST_F(ConfigPersistenceTest, StaticSaverIsIndependentOfQuality) {
+  const auto original = config::video;
+  const auto restore = util::fail_guard([original]() {
+    config::video = original;
+  });
+  const auto apps = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps.string();
+  EXPECT_FALSE(nvenc::nvenc_config {}.static_saver);
+  config::apply_config_for_test("nvenc_static_saver = enabled\nnvenc_twopass = full_res\nnvenc_preset = 7\nminimum_fps_target = 30\n");
+  EXPECT_TRUE(config::video.nv.static_saver);
+  EXPECT_EQ(config::video.minimum_fps_target, 30);
+  EXPECT_EQ(config::video.nv.quality_preset, 7);
+  EXPECT_EQ(config::video.nv.two_pass, nvenc::nvenc_two_pass::full_resolution);
+  config::apply_config_for_test("nvenc_static_saver = disabled\n");
+  EXPECT_FALSE(config::video.nv.static_saver);
+}
+
 TEST_F(ConfigPersistenceTest, ParsesNvencTwoPassModesAndDefaultsUnknownValues) {
   using enum nvenc::nvenc_two_pass;
   const auto original_video = config::video;

@@ -21,7 +21,8 @@ namespace nvenc {
   enum class nvenc_split_frame_encoding {
     disabled,  ///< Disable
     driver_decides,  ///< Let driver decide
-    force_enabled,  ///< Force-enable
+    force_enabled,  ///< Force splitting with driver-selected strip count.
+    force_three,  ///< Request three strips, falling back to driver-selected splitting.
   };
 
   /**
@@ -63,6 +64,7 @@ namespace nvenc {
 
     // Enable split-frame encoding if the gpu has multiple NVENC hardware clusters
     nvenc_split_frame_encoding split_frame_encoding = nvenc_split_frame_encoding::driver_decides;  ///< Split frame encoding.
+    bool static_saver = false;  ///< Suppress redundant desktop updates after quality refinement on Windows.
   };
 
 }  // namespace nvenc

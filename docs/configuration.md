@@ -2131,39 +2131,6 @@ selection. The in-stream host playback option remains `localAudioPlayMode`.
     </tr>
 </table>
 
-### auto_fec
-
-Under Weak Network, enable `auto_fec` to ignore the manual percentage during
-negotiation and transmission. The default is `disabled`. The first IDR requests
-20% protection. Ordinary protection starts at 10% before load limits.
-The sender checks feedback roughly every 100 ms, estimating loss from
-missing original data and distinct repair requests over the last second.
-These signals overlap and provide only a partial view of packet loss.
-Insufficient blocks, short bursts and residual frame loss raise protection.
-After audio and control allowances, the encoder gets 80% of the video budget.
-Recent encoded and retransmitted bytes limit the requested protection even at
-low RTT. A second check charges padded data, parity and admitted repairs against
-the same short-term byte allowance, including estimated UDP/IP and encryption
-overhead. Original frames are never discarded by this check, so peaks can
-exceed the negotiated rate. The allowance cannot measure actual link capacity.
-
-Ordinary frames request 0–60%. Protection decreases at five-second intervals.
-Zero requires at least 30 seconds of quiet with fresh receiver telemetry.
-After three seconds without valid telemetry the loss controller requests at least 10%.
-IDR and recovery frames request at least 10%. Wire credit and block limits can
-reduce any request to zero.
-Rounding and client minimum packet counts can increase the actual ratio.
-
-### packet_pacing
-
-Under Weak Network, `packet_pacing` defaults to `enabled`. The sender uses the
-live profile's pacing budget or a built-in adaptive window capped at 3 ms.
-With automatic FEC and load at or above 70% of the encoder target, a positive
-window can grow to the estimated wire time, capped at 72% of a frame or 12 ms,
-whichever is shorter. Waiting stops when another frame is queued.
-Disabling it restores the original batch size and rate guard, retaining FEC
-and selective retransmission. Save and apply to restart with new settings.
-
 ### qp
 
 <table>
@@ -2450,6 +2417,41 @@ and selective retransmission. Save and apply to restart with new settings.
     </tr>
 </table>
 
+## Weak Network
+
+### auto_fec
+
+Under Weak Network, enable `auto_fec` to ignore the manual percentage during
+negotiation and transmission. The default is `disabled`. The first IDR requests
+20% protection. Ordinary protection starts at 10% before load limits.
+The sender checks feedback roughly every 100 ms, estimating loss from
+missing original data and distinct repair requests over the last second.
+These signals overlap and provide only a partial view of packet loss.
+Insufficient blocks, short bursts and residual frame loss raise protection.
+After audio and control allowances, the encoder gets 80% of the video budget.
+Recent encoded and retransmitted bytes limit the requested protection even at
+low RTT. A second check charges padded data, parity and admitted repairs against
+the same short-term byte allowance, including estimated UDP/IP and encryption
+overhead. Original frames are never discarded by this check, so peaks can
+exceed the negotiated rate. The allowance cannot measure actual link capacity.
+
+Ordinary frames request 0–60%. Protection decreases at five-second intervals.
+Zero requires at least 30 seconds of quiet with fresh receiver telemetry.
+After three seconds without valid telemetry the loss controller requests at least 10%.
+IDR and recovery frames request at least 10%. Wire credit and block limits can
+reduce any request to zero.
+Rounding and client minimum packet counts can increase the actual ratio.
+
+### packet_pacing
+
+Under Weak Network, `packet_pacing` defaults to `enabled`. The sender uses the
+live profile's pacing budget or a built-in adaptive window capped at 3 ms.
+With automatic FEC and load at or above 70% of the encoder target, a positive
+window can grow to the estimated wire time, capped at 72% of a frame or 12 ms,
+whichever is shorter. Waiting stops when another frame is queued.
+Disabling it restores the original batch size and rate guard, retaining FEC
+and selective retransmission. Save and apply to restart with new settings.
+
 ## NVIDIA NVENC Encoder
 
 ### nvenc_preset
@@ -2574,6 +2576,19 @@ and selective retransmission. Save and apply to restart with new settings.
     </tr>
 </table>
 
+### nvenc_static_saver
+
+Windows native NVENC can compare composited desktop pictures on the GPU before encoding.
+Set `nvenc_static_saver = enabled` and leave `minimum_fps_target = 0` to opt in.
+The default is `disabled`. A positive minimum frame rate takes precedence.
+
+All detected changes, including cursor motion, go through the normal encoder. Startup,
+large updates and recovery requests retain normal refreshes to sharpen fine detail.
+Once the picture settles, an up-to-date decoder submission report from Moonbeam allows
+video to pause until the next change. Without that confirmation the host continues
+sending occasional refreshes. Audio and control traffic continue. Low video FPS and
+long gaps in client telemetry during intentional idle intervals are expected.
+
 ### nvenc_vbv_increase
 
 <table>
@@ -2662,17 +2677,24 @@ and selective retransmission. Save and apply to restart with new settings.
             @endcode</td>
     </tr>
     <tr>
-        <td rowspan="3">Choices</td>
+        <td rowspan="4">Choices</td>
         <td>disabled</td>
         <td>Disabled</td>
     </tr>
     <tr>
         <td>driver_decides</td>
-        <td>The NVIDIA driver will automatically enable split frame encoding when the following conditions are met: 2+ NVENC units, resolution is at least 4K, and the preset is P1-P4.</td>
+        <td>Let the NVIDIA driver decide whether to split each frame based on hardware, resolution and encoder settings.</td>
     </tr>
     <tr>
         <td>enabled</td>
-        <td>Enabled</td>
+        <td>Force split encoding with the number of strips selected by the driver.</td>
+    </tr>
+    <tr>
+        <td>three</td>
+        <td>Request three horizontal strips on GPUs with at least three NVENC engines.
+            With two engines or an unsupported layout, use the driver-selected split count.
+            This setting leaves the preset, bitrate, bit depth and pass count unchanged.
+            Changing strip boundaries can affect compression efficiency.</td>
     </tr>
 </table>
 

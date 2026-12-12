@@ -509,6 +509,7 @@ namespace stream {
     video_pacing_t pacing;  ///< Independent video pacing for this client.
     video_repair_t repair;  ///< Short-lived packet cache scoped to this connection.
     adaptation_t adaptation;  ///< Per-client link observations and parity budget.
+    std::atomic<std::uint64_t> video_bytes {0};  ///< UDP payload including parity and repairs for idle reporting.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
     std::shared_ptr<diagnostics::session_t> diagnostics;  ///< Rolling host and client feedback measurements for this stream.
 
@@ -534,6 +535,7 @@ namespace stream {
       std::optional<crypto::cipher::gcm_t> cipher;  ///< Optional AES-GCM cipher for encrypted video packets.
       std::uint64_t gcm_iv_counter;  ///< Counter incorporated into video AES-GCM initialization vectors.
 
+      safe::mail_raw_t::event_t<unsigned> rate;  ///< Encoder-thread bitrate adjustment.
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
 
@@ -1237,6 +1239,12 @@ namespace stream {
       }
     });
 
+    server->map(network_feedback_t::type, [](session_t *session, const std::string_view &payload) {
+      if (session->config.controlProtocolType == 13 && (config::stream.auto_fec || config::video.nv.static_saver)) {
+        session->adaptation.receiver.accept(payload, network_feedback_t::clock::now());
+      }
+    });
+
     // Moonlight sends v1 measurements only after discovering the serverinfo capability.
     server->map(diagnostics::telemetry_type, [](session_t *session, const std::string_view &payload) {
       if (!session->diagnostics || !session->diagnostics->record_telemetry(payload)) {
@@ -1246,6 +1254,14 @@ namespace stream {
       const auto loss = boost::endian::load_big_u32(words + 48);
       session->adaptation.phone(loss);
       session->adaptation.automatic.phone(loss, boost::endian::load_big_u32(words + 16), boost::endian::load_big_u32(words + 52));
+      if (config::stream.auto_fec) {
+        const auto report = session->adaptation.receiver.snapshot(network_feedback_t::clock::now());
+        if (report.received_kbps || report.failed) {
+          BOOST_LOG(info) << "Moonbeam latest window received_kbps=" << report.received_kbps << " recovered=" << report.fixed
+                          << " failed=" << report.failed << " used=" << report.used << " overdue=" << report.overdue
+                          << " reordered=" << report.reordered << " recovery=" << report.recovery << " rate_pct=" << report.rate;
+        }
+      }
       if (session->repair.enabled()) {
         const auto stats = session->repair.stats();
         BOOST_LOG(info) << "Video repair totals requested=" << stats.requested << " queued=" << stats.queued << " sent=" << stats.sent << " failed=" << stats.failed << " expired=" << stats.expired
@@ -1317,6 +1333,10 @@ namespace stream {
 
       if (session->diagnostics) {
         session->diagnostics->record_ref_invalidation();
+      }
+      // Always allow loss of the refresh frame itself.
+      if (config::stream.auto_fec && lastFrame >= 0 && session->adaptation.receiver.superseded(static_cast<std::uint32_t>(lastFrame), network_feedback_t::clock::now())) {
+        return;
       }
       if (session->repair.enabled() && firstFrame >= 0 && lastFrame >= firstFrame && session->repair.invalidate(static_cast<std::uint32_t>(lastFrame), video_repair_t::clock::now())) {
         session->video.idr_events->raise(true);
@@ -1750,6 +1770,7 @@ namespace stream {
         packet_diagnostics->record_dequeued(frame_index, packet->encoded_at, dequeued);
       }
       auto lowseq = session->video.lowseq;
+      std::uint64_t sent_bytes = 0;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
       std::vector<uint8_t> payload_with_replacements;
@@ -1815,6 +1836,18 @@ namespace stream {
       // Allow for IPv6/UDP and the optional encryption prefix on every padded shard.
       const size_t overhead = 48 + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
       pacing.protection = session->adaptation.protect(*pacing.modules, dequeued, config::stream.auto_fec, config::stream.fec_percentage, packet->is_idr() || packet->after_ref_frame_invalidation, payload.size(), blocksize, session->config.minRequiredFecPackets, session->config.video_budget_kbps, overhead, fps);
+      auto &adaptation = session->adaptation;
+      const auto &hints = adaptation.hints;
+      // Reapply the current cut after a capture restart creates a new encoder.
+      if (hints.rate != adaptation.encoder_rate || (hints.rate < 100 && packet->is_idr())) {
+        session->video.rate->raise(hints.rate);
+      }
+      if (hints.rate != adaptation.encoder_rate) {
+        adaptation.encoder_rate = hints.rate;
+        BOOST_LOG(info) << "Moonbeam network encoder_pct=" << hints.rate << " received_kbps=" << hints.received_kbps
+                        << " wire_kbps=" << adaptation.wire_kbps << " parity=" << hints.parity << " recovery=" << hints.recovery
+                        << " late=" << hints.late << " congested=" << hints.congested;
+      }
       auto fecPercentage = pacing.protection.percentage;
 
       const fec::layout_t layout {payload.size(), static_cast<size_t>(blocksize), fecPercentage};
@@ -1872,7 +1905,7 @@ namespace stream {
         send_batch_size = std::min<size_t>(64, send_batch_size);
 
         if (session->repair.enabled()) {
-          session->repair.configure(pacing.modules->recovery, fps, monitor.bitrate, blocksize, pacing.protection.load, pacing.protection.busy, frame_index, packet->encoded_at.value_or(dequeued), packet->is_idr());
+          session->repair.configure(pacing.modules->recovery, fps, monitor.bitrate, blocksize, pacing.protection.load, hints.late ? 1.0 : pacing.protection.busy, frame_index, packet->encoded_at.value_or(dequeued), packet->is_idr());
         }
         auto automatic = session->pacing.window(dequeued, fps, packet->data_size(), monitor.bitrate);
         pacing.level = pacing.modules->budget ? session->pacing.strength() : 0;
@@ -1880,14 +1913,21 @@ namespace stream {
           automatic = video_pacing_t::spread(fps, packet->data_size(), monitor.bitrate, 0.72 * pacing.protection.strength);
           pacing.level = static_cast<unsigned>(std::round(3 * pacing.protection.strength));
         }
-        const auto origin = packet->encoded_at.value_or(dequeued);
+        auto origin = packet->encoded_at.value_or(dequeued);
         size_t total_packets = 0;
         for (auto it = fec_blocks_begin; it != fec_blocks_end; ++it) {
           const auto data = (it->size() + blocksize - 1) / blocksize;
           total_packets += data + fec::layout_t::parity(data, fecPercentage, session->config.minRequiredFecPackets);
         }
         const auto [planned, batch] = pacing.modules->plan(fps, monitor.bitrate, packet->data_size(), total_packets, pacing.level, automatic, send_batch_size);
-        const auto budget = config::stream.auto_fec ? video_budget_t::spread(planned, pacing.protection.load, fps, total_packets * (blocksize + overhead), session->config.video_budget_kbps) : planned;
+        const auto budget = config::stream.auto_fec ? video_budget_t::spread(planned, hints.parity ? 1.0 : pacing.protection.load, fps, total_packets * (blocksize + overhead), adaptation.wire_kbps) : planned;
+        if (budget.count() && hints.parity && !packets->peek()) {
+          // Carry at most 1 ms of the previous frame's last batch, never an unbounded queue.
+          origin = std::max(origin, std::min(adaptation.next_batch, dequeued + 1ms));
+          adaptation.next_batch = origin + budget;
+        } else {
+          adaptation.next_batch = {};
+        }
         pacing.budget = budget;
         send_batch_size = batch;
 
@@ -1945,7 +1985,8 @@ namespace stream {
           // When a timestamp isn't available (duplicate frames), the timestamp from rate control is used instead.
           bool frame_is_dupe = false;
           if (!packet->frame_timestamp) {
-            packet->frame_timestamp = ratecontrol_next_frame_start;
+            // After an idle interval the previous packet deadline can be seconds out of date.
+            packet->frame_timestamp = config::video.nv.static_saver && config::video.minimum_fps_target == 0 ? dequeued : ratecontrol_next_frame_start;
             frame_is_dupe = true;
           }
           using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
@@ -2051,8 +2092,14 @@ namespace stream {
                     session->localAddress,
                   };
 
-                  send_failed |= !platf::send(send_info);
+                  if (platf::send(send_info)) {
+                    sent_bytes += shards.blocksize + shards.prefixsize;
+                  } else {
+                    send_failed = true;
+                  }
                 }
+              } else {
+                sent_bytes += current_batch_size * (shards.blocksize + shards.prefixsize);
               }
               if (blockIndex + 1 == fec_blocks_needed && x + 1 == shards.size()) {
                 last_send = diagnostics::clock::now();
@@ -2081,6 +2128,12 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+        if (config::video.nv.static_saver) {
+          session->video_bytes.fetch_add(sent_bytes, std::memory_order_relaxed);
+        }
+        if (config::stream.auto_fec && packet->is_idr() && !send_failed && (hints.received_kbps || hints.recovery)) {
+          adaptation.receiver.refresh(frame_index, network_feedback_t::clock::now());
+        }
         frame_network_latency_logger.second_point_now_and_log();
       } catch (const std::exception &e) {
         if (packet_diagnostics) {
@@ -2411,6 +2464,9 @@ namespace stream {
         const bool sent = platf::send(info);
         if (sent) {
           session->adaptation.resent(packet.size());
+          if (config::video.nv.static_saver) {
+            session->video_bytes.fetch_add(packet.size(), std::memory_order_relaxed);
+          }
         }
         return sent;
       });
@@ -2461,6 +2517,14 @@ namespace stream {
      */
     const std::string &client_cert(session_t &session) {
       return session.client_cert;
+    }
+
+    std::uint64_t video_bytes(session_t *session) {
+      return session ? session->video_bytes.load(std::memory_order_relaxed) : 0;
+    }
+
+    bool video_submitted(session_t *session, std::uint32_t frame) {
+      return session && session->adaptation.receiver.submitted(frame, network_feedback_t::clock::now());
     }
 
     std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session) {
@@ -2618,6 +2682,7 @@ namespace stream {
         false
       };
 
+      session->video.rate = mail->event<unsigned>(mail::video_rate);
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
       session->video.lowseq = 0;

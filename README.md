@@ -55,10 +55,12 @@ Open **Configuration → Weak Network Optimization** in the web interface to con
 | Feature | How it works |
 | --- | --- |
 | Packet Pacing | Spreads video packets over time to reduce traffic spikes during large scene changes. Enabled by default. |
-| Automatic FEC | Adjusts redundancy based on missing packets, retransmission requests, and sender load. Disabled by default. When enabled, it overrides the manual FEC percentage. |
+| Automatic FEC | Adjusts redundancy based on missing packets, retransmission requests, and sender load. Disabled by default. When enabled, it overrides the manual FEC percentage. With compatible Moonbeam Android feedback, repeated recovery failures can temporarily lower the native NVENC bitrate to free bandwidth for recovery. Other encoders retain their configured target. |
 | On-demand retransmission | Moonbeam reports missing packets. Sunbeam resends them when bandwidth and timing allow. |
 | Bandwidth management | With automatic FEC enabled, video, parity, and retransmissions share a budget based on the target video bitrate to limit the impact of repairs on upcoming frames. |
 | Live updates | Advanced users can replace `config/stream.live` during a stream. Validated changes can take effect on subsequent frames. See [live stream modules](docs/live_stream_modules.md). |
+
+On Windows, **Configuration → NVIDIA NVENC Encoder → Save bandwidth on static screens** is optional. Leave **Minimum FPS Target** at 0. The host sends changed pictures immediately and skips identical pictures after text has sharpened. With decoder confirmation from Moonbeam, a still screen can pause video entirely. Audio and control traffic continue. Low frame rates and long video gaps are expected while the screen is still.
 
 Open **Troubleshooting → Stream diagnostics** to review capture, encoding, and transmission times on the PC. With a Moonbeam Android build that reports diagnostics, you can also compare packet arrivals and frame submissions over the same time window. Client frame loss and network packet loss measure different things.
 

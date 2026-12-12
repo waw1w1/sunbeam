@@ -37,6 +37,7 @@ protected:
       {"Network", "network"},
       {"Config Files", "files"},
       {"Advanced", "advanced"},
+      {"Weak Network", "weak_network"},
       {"NVIDIA NVENC Encoder", "nv"},
       {"Intel QuickSync Encoder", "qsv"},
       {"AMD AMF Encoder", "amd"},

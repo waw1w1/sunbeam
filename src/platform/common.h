@@ -27,6 +27,7 @@
 #include "src/thread_safe.h"
 #include "src/utility.h"
 #include "src/video_colorspace.h"
+#include "src/video_idle.h"
 
 extern "C" {
 #include <moonlight-common-c/src/Limelight.h>
@@ -682,6 +683,7 @@ namespace platf {
      */
     virtual bool init_encoder(const video::config_t &client_config, const video::sunshine_colorspace_t &colorspace) = 0;
 
+    ::video::change_e change = ::video::change_e::unknown;  ///< Result of the latest successful conversion.
     nvenc::nvenc_encoder *nvenc = nullptr;  ///< NVENC encoder instance owned by the encode device.
   };
 

@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
   // standard includes
+  #include <algorithm>
   #include <array>
   #include <cstdint>
   #include <cstring>
@@ -21,6 +22,7 @@
   // local includes
   #include <src/crypto.h>
   #include <src/platform/windows/display.h>
+  #include <src/platform/windows/frame_change.h>
   #include <src/video_colorspace.h>
 
   #ifdef SUNSHINE_SHADER_CACHE
@@ -41,7 +43,16 @@ namespace {
       const D3D_SHADER_MACRO defines[] {{"TONEMAP_HDR_TO_SDR", "1"}, {nullptr, nullptr}};
       const bool vertex = mode == "vertex";
       platf::dxgi::blob_t code;
-      ASSERT_EQ(D3DCompileFromFile((root / file).c_str(), mode == "tone_mapped" ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, vertex ? "main_vs" : "main_ps", vertex ? "vs_5_0" : "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, nullptr), S_OK) << file;
+      ASSERT_EQ(D3DCompileFromFile((root / file).c_str(), mode == "tone_mapped" ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, mode == "compute" ? "main_cs" : vertex ? "main_vs" :
+                                                                                                                                                                                 "main_ps",
+                                   mode == "compute" ? "cs_5_0" : vertex ? "vs_5_0" :
+                                                                           "ps_5_0",
+                                   D3DCOMPILE_ENABLE_STRICTNESS,
+                                   0,
+                                   &code,
+                                   nullptr),
+                S_OK)
+        << file;
       ASSERT_EQ(code->GetBufferSize(), expected.size()) << file;
       EXPECT_EQ(std::memcmp(code->GetBufferPointer(), expected.data(), expected.size()), 0) << file;
     };
@@ -54,6 +65,59 @@ namespace {
 
 namespace {
   namespace dxgi = platf::dxgi;
+
+  /** @brief The real GPU comparison must preserve even a one-level change in the final partial group. */
+  TEST(WindowsFrameChange, DetectsEveryVisibleDifferenceAndReprimesAfterMotion) {
+    using enum video::change_e;
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+    dxgi::blob_t code;
+    const auto path = std::filesystem::path {SUNSHINE_SHADERS_DIR} / "frame_change_cs.hlsl";
+    ASSERT_EQ(D3DCompileFromFile(path.c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &code, nullptr), S_OK);
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = 65;
+    desc.Height = 33;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dxgi::texture2d_t texture;
+    dxgi::shader_res_t view;
+    ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &texture), S_OK);
+    ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &view), S_OK);
+    std::vector<std::uint32_t> pixels(desc.Width * desc.Height, 0xFF101010);
+    dxgi::frame_change_t detector;
+    const auto check = [&]() {
+      context->UpdateSubresource(texture.get(), 0, nullptr, pixels.data(), desc.Width * 4, 0);
+      return detector.compare(device.get(), context.get(), code.get(), texture.get(), view.get());
+    };
+    EXPECT_EQ(check(), full);
+    EXPECT_EQ(check(), unchanged);
+    pixels.back() ^= 1;
+    EXPECT_EQ(check(), local);
+    EXPECT_EQ(check(), unchanged);
+    pixels.back() ^= 0xFF000000;
+    EXPECT_EQ(check(), unchanged);
+    pixels.front() ^= 0x100;
+    EXPECT_EQ(check(), local);
+    std::fill(pixels.begin(), pixels.end(), 0xFF112233);
+    EXPECT_EQ(check(), full);
+    EXPECT_EQ(check(), unchanged);
+    for (int i = 0; i < 4; ++i) {
+      std::fill(pixels.begin(), pixels.end(), 0xFF010203 + i);
+      EXPECT_EQ(check(), full);
+    }
+    for (int i = 0; i < 7; ++i) {
+      pixels.front() ^= 1;
+      EXPECT_EQ(check(), full);
+    }
+    EXPECT_EQ(check(), unchanged);
+    pixels.front() ^= 1;
+    EXPECT_EQ(check(), local);
+    dxgi::frame_change_t unavailable;
+    EXPECT_EQ(unavailable.compare(device.get(), context.get(), nullptr, texture.get(), view.get()), unknown);
+    EXPECT_EQ(unavailable.compare(device.get(), context.get(), code.get(), texture.get(), view.get()), unknown);
+  }
 
   /// RGB channels stored as raw IEEE binary16 values for an scRGB texture.
   using rgb16_t = std::array<std::uint16_t, 3>;

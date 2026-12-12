@@ -272,7 +272,7 @@
           option.label.toLowerCase().includes(query) ||
           (option.tabId === 'weak_network' && option.tab.toLowerCase().includes(query)) ||
           (option.key === 'nvenc_split_encode' && this.platform === 'windows' &&
-            (this.$t('config.vt_software_forced') + this.$t('config.nvenc_split_encode')).toLowerCase().includes(query))
+            (this.$t('config.vt_software_forced') + this.$t('config.nvenc_split_encode') + this.$t('config.nvenc_split_encode_three')).toLowerCase().includes(query))
         );
       }
     },

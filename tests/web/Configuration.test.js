@@ -36,7 +36,7 @@ describe('NVENC split frame encoding', () => {
     const config = { ...defaults, nvenc_split_encode: 'enabled', nvenc_preset: 7 }
     const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'windows', config }, global: globalOptions })
     const modes = wrapper.findAll('#nvenc_split_encode input[type=radio]')
-    expect(modes.map(input => input.element.value)).toEqual(['disabled', 'driver_decides', 'enabled'])
+    expect(modes.map(input => input.element.value)).toEqual(['disabled', 'driver_decides', 'enabled', 'three'])
     expect(modes[2].element.checked).toBe(true)
     for (const mode of modes) {
       expect(wrapper.get(`label[for="${mode.attributes('id')}"]`).text()).toBeTruthy()
@@ -46,9 +46,20 @@ describe('NVENC split frame encoding', () => {
     }
   })
 
+  it('changes only the opt-in static screen setting on Windows', async () => {
+    const config = { ...defaults, nvenc_split_encode: 'three', nvenc_twopass: 'full_res' }
+    const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'windows', config }, global: globalOptions })
+    expect(config.nvenc_static_saver).toBe('disabled')
+    wrapper.getComponent('#nvenc_static_saver').vm.$emit('update:modelValue', 'enabled')
+    expect(config.nvenc_static_saver).toBe('enabled')
+    expect(config.nvenc_split_encode).toBe('three')
+    expect(config.nvenc_twopass).toBe('full_res')
+  })
+
   it('keeps the Windows-only control hidden on Linux', () => {
     const wrapper = mount(NvidiaNvencEncoder, { props: { platform: 'linux', config: { ...defaults } }, global: globalOptions })
     expect(wrapper.find('#nvenc_split_encode').exists()).toBe(false)
+    expect(wrapper.find('#nvenc_static_saver').exists()).toBe(false)
   })
 })
 

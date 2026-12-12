@@ -104,5 +104,11 @@ namespace stream {
      * @return Shared diagnostic state, or null if @p session is absent or has not started.
      */
     std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session);
+
+    /** @brief Check for a current Moonbeam acknowledgment of this exact video frame. */
+    bool video_submitted(session_t *session, std::uint32_t frame);
+
+    /** @brief Cumulative sent video UDP payload, including FEC, encryption and retransmits when savings are enabled. */
+    std::uint64_t video_bytes(session_t *session);
   }  // namespace session
 }  // namespace stream

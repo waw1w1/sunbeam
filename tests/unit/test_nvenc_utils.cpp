@@ -38,6 +38,10 @@ namespace {
     std::uintptr_t opened_device = 0;  ///< Address of the native device forwarded to NVENC.
     int opens = 0;  ///< Session-open calls observed by the driver.
     int destructions = 0;  ///< Session-destroy calls observed by the driver.
+    GUID codec = NV_ENC_CODEC_H264_GUID;  ///< Single codec supported by this fake device.
+    int engines = 1;  ///< Available hardware encoder engines.
+    NVENCSTATUS split_status = NV_ENC_SUCCESS;  ///< Driver response for an explicit three-strip request.
+    unsigned split = 0;  ///< Most recent split mode used to initialize or reconfigure the driver.
     GUID selected_preset {};  ///< Preset GUID forwarded to the driver.
     int preset_queries = 0;  ///< Preset configuration calls observed by the driver.
     NVENCSTATUS preset_status = NV_ENC_ERR_GENERIC;  ///< Status returned after preset selection.
@@ -47,6 +51,8 @@ namespace {
     NVENCSTATUS registration_status = NV_ENC_SUCCESS;  ///< Result of registering an async completion event.
     int registrations = 0;  ///< Async event registration attempts.
     int unregistrations = 0;  ///< Async event unregistration attempts.
+    bool dynamic = false;  ///< Permit a complete fake session and dynamic rate changes.
+    int changes = 0;  ///< Reconfiguration attempts.
     int initialization_attempts = 0;  ///< Number of encoder initialization calls received.
   };
 
@@ -111,7 +117,7 @@ namespace {
           return NV_ENC_SUCCESS;
         };
         nvenc->nvEncGetEncodeGUIDs = [](auto *, GUID *guids, std::uint32_t, std::uint32_t *count) {
-          *guids = NV_ENC_CODEC_H264_GUID;
+          *guids = driver.codec;
           *count = 1;
           return NV_ENC_SUCCESS;
         };
@@ -121,8 +127,14 @@ namespace {
             case NV_ENC_CAPS_HEIGHT_MAX:
               *value = 4096;
               break;
+            case NV_ENC_CAPS_NUM_ENCODER_ENGINES:
+              *value = driver.engines;
+              break;
             case NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT:
               *value = driver.async_supported;
+              break;
+            case NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE:
+              *value = driver.dynamic;
               break;
             case NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE:
               *value = driver.supports_custom_vbv;
@@ -141,7 +153,22 @@ namespace {
         nvenc->nvEncInitializeEncoder = [](auto *, NV_ENC_INITIALIZE_PARAMS *params) {
           driver.rate_control = params->encodeConfig->rcParams;
           ++driver.initialization_attempts;
-          return NV_ENC_ERR_GENERIC;
+          driver.split = params->splitEncodeMode;
+          if (driver.split == NV_ENC_SPLIT_THREE_FORCED_MODE && driver.split_status != NV_ENC_SUCCESS) {
+            return driver.split_status;
+          }
+          return driver.dynamic ? NV_ENC_SUCCESS : NV_ENC_ERR_GENERIC;
+        };
+        nvenc->nvEncCreateBitstreamBuffer = [](auto *, NV_ENC_CREATE_BITSTREAM_BUFFER *) {
+          return NV_ENC_SUCCESS;
+        };
+        nvenc->nvEncReconfigureEncoder = [](auto *, NV_ENC_RECONFIGURE_PARAMS *params) {
+          EXPECT_EQ(params->forceIDR, 0u);
+          EXPECT_EQ(params->resetEncoder, 0u);
+          driver.rate_control = params->reInitEncodeParams.encodeConfig->rcParams;
+          driver.split = params->reInitEncodeParams.splitEncodeMode;
+          ++driver.changes;
+          return driver.dynamic ? NV_ENC_SUCCESS : NV_ENC_ERR_GENERIC;
         };
       }
       constexpr std::uintptr_t device_address = 0x1234;
@@ -179,6 +206,9 @@ namespace {
     }
 
     bool create_and_register_input_buffer() override {
+      if (driver.dynamic) {
+        return true;
+      }
       ADD_FAILURE() << "Initialization should stop before registering an input buffer";
       return false;
     }
@@ -336,6 +366,86 @@ TEST(NvencRateControlTest, UsesTheHostBitrateCeilingForCbrAndVbv) {
     EXPECT_EQ(driver.rate_control.vbvBufferSize, test_case.expected_vbv_size);
     EXPECT_EQ(client_config.bitrate, test_case.requested_bitrate);
   }
+}
+
+/** @brief Check strip selection, recovery from layout rejection, and rate changes on the same session. */
+TEST(NvencSplitTest, HonorsExplicitThreeWaySplittingWhenSupported) {
+  using enum nvenc::nvenc_split_frame_encoding;
+  const auto check = [](int codec, int engines, nvenc::nvenc_split_frame_encoding mode, NVENCSTATUS response, unsigned expected, int attempts) {
+    SCOPED_TRACE(testing::Message() << "codec=" << codec << " engines=" << engines << " response=" << response);
+    driver = {};
+    driver.codec = codec == 2 ? NV_ENC_CODEC_AV1_GUID : codec == 1 ? NV_ENC_CODEC_HEVC_GUID :
+                                                                     NV_ENC_CODEC_H264_GUID;
+    driver.engines = engines;
+    driver.dynamic = true;
+    driver.preset_status = NV_ENC_SUCCESS;
+    driver.split_status = response;
+    fake_session_encoder_t encoder {false, true};
+    nvenc::nvenc_config config {};
+    config.split_frame_encoding = mode;
+    config.quality_preset = 7;
+    config.two_pass = nvenc::nvenc_two_pass::full_resolution;
+    config.adaptive_quantization = true;
+    video::config_t client {};
+    client.width = 3392;
+    client.height = 2400;
+    client.framerate = 120;
+    client.videoFormat = codec;
+    client.slicesPerFrame = 1;
+    client.bitrate = 33962;
+    const bool created = encoder.create_encoder(config, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12);
+    EXPECT_EQ(driver.initialization_attempts, attempts);
+    EXPECT_EQ(driver.split, expected);
+    EXPECT_EQ(driver.rate_control.averageBitRate, 33962000u);
+    EXPECT_EQ(driver.rate_control.multiPass, NV_ENC_TWO_PASS_FULL_RESOLUTION);
+    EXPECT_TRUE(driver.rate_control.enableAQ);
+    EXPECT_EQ(std::memcmp(&driver.selected_preset, &NV_ENC_PRESET_P7_GUID, sizeof(GUID)), 0);
+    EXPECT_EQ(created, response != NV_ENC_ERR_GENERIC);
+    if (created) {
+      encoder.set_rate_percent(80);
+      EXPECT_EQ(driver.split, expected);
+      EXPECT_EQ(driver.changes, 1);
+      encoder.destroy_encoder();
+    }
+  };
+  check(0, 3, force_three, NV_ENC_SUCCESS, NV_ENC_SPLIT_AUTO_MODE, 1);
+  check(1, 1, force_three, NV_ENC_SUCCESS, NV_ENC_SPLIT_AUTO_MODE, 1);
+  check(1, 2, force_three, NV_ENC_SUCCESS, NV_ENC_SPLIT_AUTO_FORCED_MODE, 1);
+  check(1, 3, force_three, NV_ENC_SUCCESS, NV_ENC_SPLIT_THREE_FORCED_MODE, 1);
+  check(2, 3, force_three, NV_ENC_SUCCESS, NV_ENC_SPLIT_THREE_FORCED_MODE, 1);
+  check(2, 3, force_enabled, NV_ENC_SUCCESS, NV_ENC_SPLIT_AUTO_FORCED_MODE, 1);
+  check(2, 3, disabled, NV_ENC_SUCCESS, NV_ENC_SPLIT_DISABLE_MODE, 1);
+  check(2, 3, driver_decides, NV_ENC_SUCCESS, NV_ENC_SPLIT_AUTO_MODE, 1);
+  check(2, 3, force_three, NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_SPLIT_AUTO_FORCED_MODE, 2);
+  check(2, 3, force_three, NV_ENC_ERR_INVALID_PARAM, NV_ENC_SPLIT_AUTO_FORCED_MODE, 2);
+  check(2, 3, force_three, NV_ENC_ERR_GENERIC, NV_ENC_SPLIT_THREE_FORCED_MODE, 1);
+}
+
+/** @brief Reconfigure relative to the original ceiling, with no IDR, duplicate calls or repeated driver failures. */
+TEST(NvencRateControlTest, ChangesRateWithoutResetAndStopsOnFailure) {
+  driver = {};
+  driver.dynamic = true;
+  driver.preset_status = NV_ENC_SUCCESS;
+  fake_session_encoder_t encoder {false, true};
+  video::config_t client {};
+  client.width = client.height = 64;
+  client.framerate = 60;
+  client.bitrate = 30000;
+  encoder.set_rate_percent(80);
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  encoder.set_rate_percent(39);
+  encoder.set_rate_percent(101);
+  encoder.set_rate_percent(80);
+  encoder.set_rate_percent(80);
+  EXPECT_EQ(driver.changes, 1);
+  EXPECT_EQ(driver.rate_control.averageBitRate, 24000000u);
+  encoder.set_rate_percent(100);
+  EXPECT_EQ(driver.rate_control.averageBitRate, 30000000u);
+  driver.dynamic = false;
+  encoder.set_rate_percent(40);
+  encoder.set_rate_percent(50);
+  EXPECT_EQ(driver.changes, 3);
+  encoder.destroy_encoder();
 }
 
 /** @brief Early probe rejection, synchronous fallback, and an async retry release only registered events. */

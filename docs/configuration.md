@@ -2598,12 +2598,13 @@ RGB capture and SDR Rec. 709 output. Both 8-bit and 10-bit video can carry the b
 Moonbeam Android 12.2.31 or later needs Android 10 or newer, a hardware accelerated
 overlay and reliable video presentation callbacks. Other clients retain normal video.
 
-Sunbeam advertises `SunshineLocalUpdateVersion=1` and `SunshineAdaptiveUpdateVersion=2`.
+Sunbeam advertises `SunshineLocalUpdateVersion=1`, `SunshineAdaptiveUpdateVersion=2`
+and `SunshinePatternUpdateVersion=3` separately so older receivers keep their format.
 The receiver selects a format in its first renderer heartbeat over authenticated,
 encrypted control V2. The host retains detail passes before exposing a video base
 under a partial drawing. A solid fill covering every pixel can replace the whole
-view immediately. A complete update replaces the previous drawing. It never
-depends on an unconfirmed change or consumes a video frame number.
+view immediately. A complete update replaces the previous drawing. New drawings
+use only confirmed references and never consume a video frame number.
 
 In version 1, each 0x5514 packet describes all changed pixels relative to one numbered video
 frame. It carries a version, sequence, video frame, visible dimensions, tile count
@@ -2631,6 +2632,19 @@ defer partial coverage beyond the usual 60 pictures, up to 144. Startup, recover
 missing statistics and other formats keep the standard refinement policy. These
 measurements estimate convergence without a second encode or an extra frame queue.
 
+For a version 3 renderer, an extra case handles a moving window alternating with
+tiny edits. After warm-up the host must observe repeated pairs of sharp video
+pictures where the edit alone costs at least two thirds of the previous motion
+picture. Only a single control packet affecting at most 1/1,024 of the source
+pixels can replace one intermediate picture. The next capture always returns
+to video, including an idle timeout. This path requires fresh renderer timing
+and pauses on congestion, superseded draws, excessive picture cost or high
+quantization. It leaves the stream frame rate, CBR target and VBV size intact.
+NVENC's internal frame-rate estimate for the next eligible motion picture is
+reduced by one eighth to account for the skipped submission. Rate reductions
+from network feedback take precedence. The host logs these single updates as
+`interleaved`. Actual savings vary with content and the receiver.
+
 On a matching SDR NV12 or P010 desktop, Sunbeam also updates the retained NVENC
 input in place. The GPU collects changes relative to the preceding capture,
 including erased overlays. It converts up to eight separate rectangles with a
@@ -2638,19 +2652,19 @@ small margin for color subsampling, while leaving the other texels untouched.
 The hardware encoder still receives the full-size texture and keeps its existing
 reference pictures. An unavailable comparison or a new surface uses a full draw.
 
-After a version 2 renderer handshake, an AV1 session can omit the zero padding
+After a version 2 or 3 renderer handshake, an AV1 session can omit the zero padding
 on the last video data packet. The sender computes parity with the original
 zero-filled shard and encrypts only the transmitted bytes. The receiver restores
 zeros before FEC recovery. The repair cache retains the exact transmitted packet.
 Parity, timing and local update selection keep the original conservative budget.
 `padding_saved_mbps` reports omitted bytes from successful original video sends.
 
-Each v2 fragment starts with the following 32-byte header in network order.
+Each v2 or v3 fragment starts with the following 32-byte header in network order.
 
 | Byte offset | Fields |
 |---|---|
-| 0 | Three 32-bit values for version (2), update serial and video base frame |
-| 12 | Four 16-bit values for width, height, command count and flags (0 raw, 1 zlib) |
+| 0 | Three 32-bit values for version (2 or 3), update serial and video base frame |
+| 12 | Four 16-bit values for width, height, command count and flags (bit 0 zlib, bit 1 v3 foreground) |
 | 20 | 32-bit serial of a confirmed drawing, or zero without references |
 | 24 | Four 16-bit values for raw length minus one, packed length, fragment index and data fragment count |
 
@@ -2660,7 +2674,8 @@ control MTU. Only the last fragment may be shorter. Index `count` identifies
 optional XOR parity with zero padding. The receiver can recover one missing fragment
 or request missing data with status 4 and a 16-bit mask in the width field, height
 zero. Only the newest outstanding snapshot is eligible for a selective retry.
-An empty snapshot uses one fragment with zero commands, lengths, flags and reference.
+An empty snapshot uses one fragment with zero commands and lengths. With zero
+flags and reference it removes the entire drawing.
 
 After reassembly and optional inflation, each of up to 256 non-overlapping commands
 starts with four 16-bit values for x, y, width and height, then an 8-bit operation.
@@ -2673,14 +2688,55 @@ can span the entire desktop. Bitmap commands share a 16,384-pixel limit and the
 decoded command stream is at most 65,536 bytes. The receiver draws a complete
 snapshot atomically and discards stale references when video advances.
 
+Moonbeam Android 12.2.36 and later can select version 3 if both the adaptive and
+pattern extensions are present. Operation 5 adds two 16-bit values for the source
+width and height, followed by row-major RGBA. Repeat the bitmap from the top left
+of the destination and clip the last repeat. The receiver uses nearest sampling.
+Each source dimension is positive and at most 2,048 and cannot exceed the
+corresponding destination dimension. At least one must be smaller. Up to 32
+patterns share the same source pixel and byte limits as ordinary bitmaps.
+Operations 3 and 4 cannot reference patterns. Operation 6 reuses a confirmed
+pattern by 16-bit command index with the same source dimensions. Its destination
+can move or change size. Operation 7 carries that index, new source dimensions
+and a bytewise difference from the previous pattern. For each new source pixel,
+sample the previous pattern at the corresponding desktop coordinate, using
+transparent zero outside the old rectangle. Add the difference modulo 256 per
+channel. Only a pattern in a confirmed snapshot on the same video base can
+supply these pixels. A screen-sized pattern may cover
+an unfinished video picture only if every visible pixel is opaque.
+
+The GPU compares all four channels of the drawing, including transparent holes,
+to find equal rows, columns and adjacent 16 × 16 groups. A changed pixel breaks
+the corresponding repeat. The host can split around exceptions and combine
+patterns, fills and literal edits in one snapshot. A large area alone never
+forces an independent video stream or a new video reference frame.
+
+When the pattern stays in place and only a small foreground moves, the host
+can retain one more RGB texture. It never waits for a drawing to be confirmed.
+With a valid acknowledgment, bit 1 of the flags selects a foreground over that
+confirmed drawing. If it was itself a foreground, reuse only its original
+background. Each new foreground replaces all previous foreground commands.
+An empty foreground has flags 2 and a valid reference and exposes just the
+background. Bitmap indices still address commands of the referenced drawing
+itself. The receiver keeps one flat background per foreground, with no chain of
+prior foregrounds. Without a usable reference the host can still draw from the
+original video picture. Advancing video retires both layers.
+
 The six 32-bit network-order fields in 0x5515 are version, status (1 ready, 2 drawn,
-3 reset, 4 missing fragments in v2), sequence, video frame, width and height.
+3 reset, 4 missing fragments in v2 or v3), sequence, video frame, width and height.
 The sender retries only the latest update. A missing draw confirmation, repeated
 slow draws, a surface reset, reference recovery or a change that cannot fit sends
 the latest image through the regular encoder. Video frame numbers advance only for
 video. The host logs encrypted update bytes separately from video UDP payload.
 `patches` counts accepted drawings, `sent` counts packets queued to ENet, and
-`over96` counts accepted v2 updates beyond the legacy tile limit. `referenced`
+`over96` counts adaptive updates beyond the legacy tile limit. `patterned`
+counts snapshots sent with a repeated bitmap, regardless of area. `foreground`
+counts updates reusing a confirmed background. For v3,
+`patch_changed_pct` and `video_changed_pct` measure source pixels differing from
+the selected video or drawing base. The latter includes the `compared_video` changed inputs
+sent to the encoder. Neither percentage is a share of the video bitstream.
+Version 3 prices the video alternative after subtracting omitted padding.
+`referenced`
 counts drawings that use confirmed bitmaps. `parity` and `repaired` count packets.
 `draw_ack_ms` includes the return path from the phone. Neither figure measures
 input-to-display latency.

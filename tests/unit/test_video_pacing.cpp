@@ -466,6 +466,66 @@ TEST(VideoIdle, KeepsRefreshingUnconfirmedFrames) {
   EXPECT_TRUE(idle.transmit(end + 275ms, unchanged, false, true));
 }
 
+/** @brief Do not borrow a video slot from expensive, irregular or already inexpensive changes. */
+TEST(VideoIdle, InterleavesOnlyRepeatedSharpMotionWithExpensiveSmallEdits) {
+  using enum video::change_e;
+  video::av1_cadence_t cadence(8000000, 35000);
+  const auto broad = [&] {
+    cadence.observe(full, 600000, 43, 5500000, 21000);
+  };
+  const auto pairs = [&](unsigned count, unsigned cost) {
+    for (unsigned i = 0; i < count; ++i) {
+      broad();
+      cadence.observe(local, 1000, 35, 5000000, cost);
+    }
+  };
+  EXPECT_FALSE(cadence.moving(100));
+  EXPECT_FALSE(cadence.moving(2100000));
+  EXPECT_TRUE(cadence.moving(600000));
+  pairs(20, 18000);
+  broad();
+  EXPECT_FALSE(cadence.ready());
+  pairs(12, 3000);
+  broad();
+  EXPECT_FALSE(cadence.ready());
+  pairs(6, 17000);
+  broad();
+  ASSERT_TRUE(cadence.ready());
+  cadence.drawing();
+  EXPECT_FALSE(cadence.ready());
+  EXPECT_TRUE(cadence.after_drawing());
+  cadence.observe(local, 500000, 39, 5500000, 26000);
+  EXPECT_FALSE(cadence.after_drawing());
+  EXPECT_TRUE(cadence.ready());
+  cadence.observe(full, 600000, 70, 5500000, 20000);
+  EXPECT_FALSE(cadence.ready());
+  pairs(6, 17000);
+  broad();
+  ASSERT_TRUE(cadence.ready());
+  cadence.observe(local, 500, 36, 8500000, 18000);
+  EXPECT_FALSE(cadence.ready());
+  pairs(6, 17000);
+  broad();
+  cadence.observe(full, 500000, 41, 6000000, 29000);
+  EXPECT_FALSE(cadence.ready());
+  cadence.observe(unknown, 0, 0, 0, 0);
+  pairs(6, 17000);
+  broad();
+  EXPECT_FALSE(cadence.ready());
+  // Even a sharp result is not useful when it costs as much as the original pair.
+  video::av1_cadence_t costly(8000000, 35000);
+  for (unsigned i = 0; i < 31; ++i) {
+    costly.observe(full, 600000, 43, 5500000, 12000);
+    costly.observe(local, 500, 36, 5000000, 10000);
+  }
+  costly.observe(full, 600000, 43, 5500000, 12000);
+  ASSERT_TRUE(costly.ready());
+  costly.drawing();
+  costly.observe(full, 600000, 38, 5500000, 21500);
+  EXPECT_FALSE(costly.ready());
+  EXPECT_FALSE(costly.after_drawing());
+}
+
 /** @brief Prevent an unfinished page, an old reference or unsupported output stats from being frozen. */
 TEST(VideoIdle, PostMotionAv1DetailUsesAFullWindowAndKeepsStartupAndRecovery) {
   using enum video::change_e;
@@ -549,7 +609,7 @@ namespace {
     EXPECT_FALSE(channel.accept("", start));
     EXPECT_FALSE(channel.accept(overlay_status(1) + "x", start));
     auto wrong = overlay_status(1);
-    wrong[3] = 3;
+    wrong[3] = 4;
     EXPECT_FALSE(channel.accept(wrong, start));
     EXPECT_FALSE(channel.accept(overlay_status(4), start));
     EXPECT_FALSE(channel.accept(overlay_status(1, 5), start));
@@ -770,6 +830,111 @@ namespace {
   /** @brief Generate the v2 renderer's READY, APPLIED, RESET and selective repair bodies. */
   std::string adaptive_status(unsigned status, unsigned seq = 0, unsigned frame = 101, unsigned w = 65, unsigned h = 33) {
     return feedback_packet({2, status, seq, frame, w, h}).substr(0, 24);
+  }
+
+  /** @brief Protocol 3 retains authenticated slices, selective repair and an immutable renderer version. */
+  TEST(LocalUpdates, PatternRendererKeepsAdaptiveTransportAndRejectsVersionChanges) {
+    using enum video::change_e;
+    const auto now = overlay_t::clock::time_point {12s};
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    auto message = [](unsigned status, unsigned id = 0, unsigned width = 65, unsigned height = 33) {
+      return feedback_packet({3, status, id, 101, width, height}).substr(0, 24);
+    };
+    ASSERT_TRUE(channel.accept(message(1), now, 844));
+    EXPECT_FALSE(channel.accept(adaptive_status(1), now));
+    channel.observe_video(2400, false, false, now, 600);
+    video::local_update_t update;
+    update.mode = channel.prepare(now, &update);
+    ASSERT_TRUE(update.adaptive && update.patterns);
+    ASSERT_EQ(update.budget, 1800u);
+    update.changed_pixels = 1024;
+    update.size = 1600;
+    EXPECT_EQ(channel.submit(now, 101, full, update, false), decision_e::video);
+    EXPECT_EQ(channel.counters().video_pixels, 1024u);
+    EXPECT_EQ(channel.counters().compared_video, 1u);
+    update.changed_pixels = 0;
+    update.patterns = false;
+    update.size = 1000;
+    EXPECT_EQ(channel.submit(now, 101, full, update, false), decision_e::video);
+    update.patterns = true;
+    update.data[3] = 3;
+    update.changed_pixels = 1000;
+    update.pattern_count = 1;
+    ASSERT_EQ(channel.submit(now, 101, full, update, false), decision_e::patch);
+    auto send = [](std::string_view packet) {
+      EXPECT_EQ(packet[3], 3);
+      EXPECT_EQ(packet[31], 2);
+      return true;
+    };
+    ASSERT_TRUE(channel.service(now, 10, send));
+    EXPECT_FALSE(channel.accept(adaptive_status(4, 1, 101, 1, 0), now + 2ms));
+    ASSERT_TRUE(channel.accept(message(4, 1, 1, 0), now + 4ms));
+    ASSERT_TRUE(channel.service(now + 5ms, 10, send));
+    ASSERT_TRUE(channel.accept(message(2, 1), now + 9ms));
+    EXPECT_EQ(channel.counters().patterned, 1u);
+    EXPECT_EQ(channel.counters().patch_pixels, 1000u);
+    EXPECT_EQ(channel.counters().repairs, 1u);
+    EXPECT_EQ(channel.prepare(now + 10ms, &update), mode_e::extend);
+    EXPECT_EQ(update.pattern_count, 0u);
+    EXPECT_EQ(update.changed_pixels, 0u);
+    EXPECT_EQ(update.reference, 1u);
+  }
+
+  /** @brief A one-slot edit requires a healthy renderer and always releases its base on the next capture. */
+  TEST(LocalUpdates, InterleavedDrawingCannotFreezeVideoOrRunOnAStalledPhone) {
+    using enum video::change_e;
+    const auto now = overlay_t::clock::time_point {20s};
+    const auto ready = feedback_packet({3, 1, 0, 101, 65, 33}).substr(0, 24);
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    video::local_update_t update;
+    ASSERT_TRUE(channel.accept(ready, now, 844));
+    update.mode = channel.prepare(now, &update);
+    EXPECT_FALSE(update.interleaved);
+    stream::renderer_sample_t phone {};
+    phone.throttle = 32;
+    phone.video_count = 120;
+    phone.video_p95_us = 10000;
+    channel.observe_renderer(phone, now);
+    update.mode = channel.prepare(now, &update);
+    ASSERT_TRUE(update.interleaved);
+    update.data[3] = 3;
+    update.size = 833;
+    EXPECT_EQ(channel.submit(now, 101, local, update, false), decision_e::video);
+    update.size = 80;
+    ASSERT_EQ(channel.submit(now, 101, local, update, false), decision_e::patch);
+    ASSERT_TRUE(channel.service(now, 5, [](auto) {
+      return true;
+    }));
+    EXPECT_EQ(channel.counters().interleaved, 1u);
+    EXPECT_EQ(channel.prepare(now + 8ms, &update), mode_e::extend);
+    EXPECT_FALSE(update.interleaved);
+    EXPECT_EQ(channel.submit(now + 8ms, 101, unchanged, update, false), decision_e::restore);
+    update.mode = channel.prepare(now + 16ms, &update);
+    ASSERT_EQ(channel.submit(now + 16ms, 102, local, update, false), decision_e::patch);
+    EXPECT_EQ(channel.submit(now + 24ms, 102, full, update, false), decision_e::video);
+    channel.observe_video(15000, false, true, now + 25ms);
+    channel.prepare(now + 30ms, &update);
+    EXPECT_FALSE(update.interleaved);
+    channel.prepare(now + 1100ms, &update);
+    EXPECT_TRUE(update.interleaved);
+    channel.prepare(now + 1500ms, &update);
+    EXPECT_FALSE(update.interleaved);
+    phone.received = 10;
+    phone.committed = 6;
+    channel.observe_renderer(phone, now + 1600ms);
+    channel.prepare(now + 1700ms, &update);
+    EXPECT_FALSE(update.interleaved);
+    phone.committed = 10;
+    ASSERT_TRUE(channel.accept(ready, now + 6s, 844));
+    channel.observe_renderer(phone, now + 6s);
+    channel.prepare(now + 6599ms, &update);
+    EXPECT_FALSE(update.interleaved);
+    channel.prepare(now + 6600ms, &update);
+    EXPECT_TRUE(update.interleaved);
+    phone.video_p95_us = 25000;
+    channel.observe_renderer(phone, now + 7s);
+    channel.prepare(now + 7s, &update);
+    EXPECT_FALSE(update.interleaved);
   }
 
   /** @brief Exercise every permitted layout, uneven tails and the exact per-packet charge. */

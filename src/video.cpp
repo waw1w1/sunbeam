@@ -612,13 +612,20 @@ namespace video {
       auto result = device->nvenc->encode_frame(frame_index, force_idr);
       last_qp = result.idr || result.after_ref_frame_invalidation ? 0 : result.average_qp;
       last_satd = result.satd;
+      last_size = result.data.size();
       force_idr = false;
       return result;
     }
 
     /** @brief Use the encoder's existing output metadata without requesting a reconstructed frame. */
-    void observe_detail(av1_refinement_t &detail, change_e change, bool recovery, bool settled) const {
+    void observe_detail(av1_refinement_t &detail, av1_cadence_t &cadence, change_e change, bool recovery, bool settled) const {
       detail.observe(change, recovery, settled, last_qp, last_satd);
+      cadence.observe(change, recovery ? 0 : device->local_update.changed_pixels, last_qp, last_satd, last_size);
+    }
+
+    /** @brief Adjust only the hardware rate controller's estimate of video submissions. */
+    bool set_mixed_cadence(bool mixed) {
+      return device->nvenc->set_mixed_cadence(mixed);
     }
 
     /** @brief Report the result of comparing this encoder's actual converted inputs. */
@@ -639,6 +646,7 @@ namespace video {
   private:
     std::unique_ptr<platf::nvenc_encode_device_t> device;
     std::uint32_t last_qp = 0, last_satd = 0;  ///< Last completed picture, read only by the encoding thread.
+    std::size_t last_size = 0;  ///< Last actual video payload, before packetization.
     bool force_idr = false;
   };
 
@@ -2603,6 +2611,8 @@ namespace video {
     double patch_ms = 0;
     idle_control_t idle;
     av1_refinement_t detail;
+    const auto ceiling = config::video.max_bitrate > 0 ? std::min(config.bitrate, config::video.max_bitrate) : config.bitrate;
+    av1_cadence_t cadence(static_cast<unsigned>(config.width) * config.height, static_cast<unsigned>(std::uint64_t(ceiling) * 125 / std::max(1, config.framerate)));
     const bool measure_detail = overlays && config.videoFormat == 2 && config.dynamicRange == 1 && config.chromaSamplingType == 0;
     auto report_start = std::chrono::steady_clock::now();
     auto previous_bytes = stream::session::video_bytes(channel_data);
@@ -2641,7 +2651,10 @@ namespace video {
       if (overlays) {
         auto &update = native->local_update();
         update.size = 0;
+        update.changed_pixels = 0;
+        update.interleaved = false;
         update.mode = !recovery ? overlays->prepare(waiting, &update) : local_update_t::mode_e::off;
+        update.interleaved &= measure_detail && update.mode == local_update_t::mode_e::start && cadence.ready();
         if (update.mode != local_update_t::mode_e::off) {
           idle.prepare_overlay();
           update.refining = update.adaptive && measure_detail ? detail.refining(!idle.settled()) : !idle.settled();
@@ -2699,7 +2712,9 @@ namespace video {
             const auto retries = counts.retries - last_counts.retries;
             const auto applied = counts.applied - last_counts.applied;
             const auto retired = counts.retired - last_counts.retired;
-            if (patches || sends || applied || retired || counts.restored != last_counts.restored || counts.resets != last_counts.resets || counts.costly != last_counts.costly || counts.credit_denied != last_counts.credit_denied || counts.padding_saved != last_counts.padding_saved) {
+            const auto compared = counts.compared_video - last_counts.compared_video;
+            const auto percent = 100.0 / config.width / config.height;
+            if (patches || sends || applied || retired || compared || counts.restored != last_counts.restored || counts.resets != last_counts.resets || counts.costly != last_counts.costly || counts.credit_denied != last_counts.credit_denied || counts.padding_saved != last_counts.padding_saved) {
               BOOST_LOG(info) << "Moonbeam local updates: patches=" << patches << " sent=" << sends << " applied=" << applied
                               << " retries=" << retries << " restored=" << counts.restored - last_counts.restored << " coalesced=" << counts.coalesced - last_counts.coalesced
                               << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
@@ -2709,6 +2724,11 @@ namespace video {
                               << " retired=" << retired << " retired_ack_ms=" << (retired ? (counts.retired_us - last_counts.retired_us) * 0.001 / retired : 0.0)
                               << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds
                               << " snapshots=" << snapshots << " broad=" << counts.broad - last_counts.broad
+                              << " patterned=" << counts.patterned - last_counts.patterned
+                              << " foreground=" << counts.foreground - last_counts.foreground
+                              << " interleaved=" << counts.interleaved - last_counts.interleaved
+                              << " patch_changed_pct=" << (snapshots ? (counts.patch_pixels - last_counts.patch_pixels) * percent / snapshots : 0.0)
+                              << " compared_video=" << compared << " video_changed_pct=" << (compared ? (counts.video_pixels - last_counts.video_pixels) * percent / compared : 0.0)
                               << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied
                               << " referenced=" << counts.referenced - last_counts.referenced << " video_cheaper=" << counts.costly - last_counts.costly
                               << " parity=" << counts.parity - last_counts.parity << " repaired=" << counts.repairs - last_counts.repairs
@@ -2723,8 +2743,15 @@ namespace video {
           submitted = skipped = local_updates = 0;
         }
         const auto base_frame = static_cast<std::uint32_t>(frame_nr - 1);
-        const auto action = overlays ? overlays->submit(encoding, base_frame, change, native->local_update(), recovery) : overlay_decision::video;
+        auto &update = native->local_update();
+        if (overlays && update.interleaved && update.size && (update.size > local_update_t::adaptive_header + local_update_t::fragment || !native->set_mixed_cadence(true))) {
+          update.size = 0;
+        }
+        const auto action = overlays ? overlays->submit(encoding, base_frame, change, update, recovery) : overlay_decision::video;
         if (action == overlay_decision::patch) {
+          if (update.interleaved) {
+            cadence.drawing();
+          }
           stream::session::notify_local_update(channel_data);
           ++patches;
           patch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converting).count();
@@ -2735,6 +2762,9 @@ namespace video {
         }
         const bool confirmed = change == change_e::unchanged && stream::session::video_submitted(channel_data, base_frame);
         recovery |= action == overlay_decision::restore;
+        if (measure_detail && (!cadence.after_drawing() || recovery || !cadence.moving(update.changed_pixels))) {
+          native->set_mixed_cadence(false);
+        }
         if (action == overlay_decision::hold || !idle.transmit(encoding, change, recovery, confirmed)) {
           ++skipped;
           suppressed = true;
@@ -2751,7 +2781,7 @@ namespace video {
       if (trace_nvenc) {
         const auto completed = std::chrono::steady_clock::now();
         if (measure_detail && native->local_update().adaptive) {
-          native->observe_detail(detail, change, recovery, idle.settled());
+          native->observe_detail(detail, cadence, change, recovery, idle.settled());
         }
         if (save_static) {
           // Measure only the changed frame, excluding the intentional silence before it.

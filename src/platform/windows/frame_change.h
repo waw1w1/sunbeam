@@ -121,7 +121,7 @@ namespace platf::dxgi {
      * @param input Composited source, prior to RGB conversion.
      * @param view View also used by the conversion shaders.
      * @param update Optional result relative to the most recent normal video frame.
-     * @param tile_code Optional v1 or v2 compacting shader matching the negotiated output format.
+     * @param tile_code Optional compacting shader matching the negotiated renderer version.
      * @return Scope of the change, or unknown if comparison is unavailable.
      */
     ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr) {
@@ -130,6 +130,8 @@ namespace platf::dxgi {
       if (update) {
         update->size = 0;
         update->changed_tiles = 0;
+        update->changed_pixels = 0;
+        update->background = 0;
       }
       if (disabled) {
         return unknown;
@@ -160,11 +162,28 @@ namespace platf::dxgi {
 
       const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code, adaptive);
       const bool extending = extract && update->mode == update_t::mode_e::extend;
+      if (!extending || !update->patterns) {
+        candidate = confirmed = 0;
+      } else if (candidate) {
+        if (rectangles.shares_background(update->reference, candidate)) {
+          confirmed = update->reference;
+        }
+        // Complete drawings can still be in flight when the first foreground
+        // arrives. Use only a confirmed reference which retains this exact base.
+        if (update->serial - (confirmed ? confirmed : candidate) > update_t::history) {
+          candidate = confirmed = 0;
+        } else if (confirmed) {
+          update->reference = confirmed;
+          update->background = candidate;
+        }
+      }
       auto &kernel = !extract ? count : adaptive ? grid :
                                                    tiles;
       const UINT zero[4] {};
       context->ClearUnorderedAccessViewUint(kernel.output.get(), zero);
-      ID3D11ShaderResourceView *sources[] {view, reference.get(), extending ? base_view.get() : reference.get()};
+      auto *underlay = !extending ? reference.get() : confirmed ? background_view.get() :
+                                                                  base_view.get();
+      ID3D11ShaderResourceView *sources[] {view, reference.get(), underlay};
       context->CSSetShaderResources(0, extract ? 3 : 2, sources);
       context->CSSetUnorderedAccessViews(0, 1, &kernel.output, nullptr);
       context->CSSetShader(kernel.shader.get(), nullptr, 0);
@@ -204,6 +223,19 @@ namespace platf::dxgi {
       }
       if (!changed) {
         return unchanged;
+      }
+      if (extending && !candidate && update->size && update->pattern_count && !update->refining && changed * 8 < update->changed_tiles) {
+        // A large pattern has stopped moving. Keep one possible RGB backing, but
+        // continue sending independent drawings until the phone confirms it.
+        if (!background_view && !backing_failed) {
+          previous->GetDesc(&desc);
+          backing_failed = FAILED(device->CreateTexture2D(&desc, nullptr, &background)) ||
+                           FAILED(device->CreateShaderResourceView(background.get(), nullptr, &background_view));
+        }
+        if (background_view) {
+          context->CopyResource(background.get(), input);
+          candidate = update->serial;
+        }
       }
       const bool preserve = extract && !extending && update->size;
       if (preserve) {
@@ -261,6 +293,10 @@ namespace platf::dxgi {
     shader_res_t reference;  ///< View of the retained RGB input.
     texture2d_t base;  ///< Most recent video picture while a local update is visible.
     shader_res_t base_view;  ///< Immutable source for independent, loss-tolerant deltas.
+    texture2d_t background;  ///< One optional settled pattern and its surrounding RGB desktop.
+    shader_res_t background_view;  ///< Used only after a matching draw acknowledgment.
+    std::uint32_t candidate = 0, confirmed = 0;  ///< Background and latest confirmed update using that background.
+    bool backing_failed = false;  ///< Preserve independent drawings if the extra texture is unavailable.
     kernel_t count, tiles, grid;  ///< Static detection, legacy tiles and adaptive grid.
     local_update_encoder_t packer;  ///< Encoder-local compression scratch.
     adaptive_update_encoder_t rectangles;  ///< Complete-grid merger with confirmed bitmap reuse.

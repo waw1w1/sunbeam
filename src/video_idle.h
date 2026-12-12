@@ -43,10 +43,15 @@ namespace video {
     unsigned size = 0;  ///< A header alone removes the overlay, restoring the video image.
     mode_e mode = mode_e::off;  ///< Encoder-thread request for the next comparison.
     bool adaptive = false;  ///< Receiver has explicitly negotiated adaptive updates.
+    bool patterns = false;  ///< Renderer can repeat an exact source bitmap over a larger region.
+    bool interleaved = false;  ///< One small drawing during motion, followed immediately by video.
+    unsigned pattern_count = 0;  ///< Repeated regions in this snapshot, excluding solid fills.
     bool refining = false;  ///< A new video base still needs detail passes before partial coverage.
     std::uint32_t serial = 0, reference = 0;  ///< Next serial and most recent usable draw acknowledgment.
     unsigned budget = packed_capacity;  ///< Estimated beneficial packed bytes for this capture.
     unsigned changed_tiles = 0;  ///< Full-grid change count relative to the current video picture.
+    unsigned changed_pixels = 0;  ///< Exact v3 source pixel difference from the selected base.
+    std::uint32_t background = 0;  ///< Confirmed, flat drawing underneath a foreground-only update.
   };
 
   /** @brief Per-encoder idle policy. No decision delays a changed image or consumes a frame number. */

@@ -30,19 +30,43 @@ namespace platf::dxgi {
     using word = std::uint32_t;  ///< Native RGBA word on Windows.
     static constexpr unsigned sparse = 256;  ///< Fast index path in adaptive_update_cs.hlsl.
     static constexpr unsigned grid_start = 5 + sparse;  ///< Header and optional dirty indices.
+    static constexpr unsigned max_side = 2048;  ///< Longest side of a v3 source texture.
+    static constexpr unsigned same_x = 1, same_y = 2, copy_x = 4, copy_y = 8;  ///< Pixel proofs from pattern_update_cs.
 
     /** @brief Non-overlapping rectangle in original desktop coordinates. */
     struct rect_t {
       unsigned x, y, w, h;  ///< Origin and dimensions after cropping.
       word color;  ///< Opaque solid RGBA or zero for a bitmap.
       unsigned offset = 0;  ///< Starting pixel in the snapshot's decoded bitmap array.
+      unsigned px = 0, py = 0;  ///< Period per axis, zero for a literal axis.
+      unsigned matches = 0;  ///< All constituent tiles match their left or upper neighbor.
+
+      /** @brief Number of columns in the smallest verified source. */
+      unsigned columns() const {
+        return px ? std::min(w, px) : w;
+      }
+
+      /** @brief Number of rows in the smallest verified source. */
+      unsigned rows() const {
+        return py ? std::min(h, py) : h;
+      }
+
+      /** @brief A repeated texture is never a literal bitmap reference. */
+      bool pattern() const {
+        return columns() < w || rows() < h;
+      }
 
       /** @brief Extend adjacent solid runs or combine neighboring bitmap crops within one row. */
       bool append(const rect_t &other) {
-        if (color != other.color) {
+        if (color != other.color || px != other.px || py != other.py) {
           return false;
         }
-        if (color) {
+        if (px || py) {
+          if (y != other.y || h != other.h || x + w != other.x || (px ? !(other.matches & copy_x) : w + other.w > max_side)) {
+            return false;
+          }
+          matches &= other.matches;
+        } else if (color) {
           if (x + w != other.x || y != other.y || h != other.h) {
             return false;
           }
@@ -60,10 +84,14 @@ namespace platf::dxgi {
 
       /** @brief Extend into the next row without covering tiles assigned to other commands. */
       bool extend(const rect_t &other) {
-        if (color != other.color) {
+        if (color != other.color || px != other.px || py != other.py) {
           return false;
         }
-        if (color) {
+        if (px || py) {
+          if (x != other.x || w != other.w || y + h != other.y || (py ? !(other.matches & copy_y) : h + other.h > max_side)) {
+            return false;
+          }
+        } else if (color) {
           if (x != other.x || w != other.w || y + h != other.y) {
             return false;
           }
@@ -83,11 +111,18 @@ namespace platf::dxgi {
     /** @brief Cached decoded values, never a chain of encoded dependencies. */
     struct snapshot_t {
       word serial = 0;  ///< Only valid when selected by an actual receiver acknowledgment.
+      word background = 0;  ///< Original drawing serial, never a chain of intermediate states.
       std::vector<rect_t> rects;  ///< In stable wire order, including fills.
       std::vector<word> pixels;  ///< Only non-solid regions consume this budget.
     };
 
   public:
+    /** @brief Check whether an acknowledged drawing retains the same flat background. */
+    bool shares_background(word serial, word background) const {
+      const auto &image = cache[serial % cache.size()];
+      return serial && image.serial == serial && (serial == background ? image.background == 0 : image.background == background);
+    }
+
     /** @brief One word of changed rows and columns per 256 by 256 pixels of encoder input. */
     static unsigned damage_words(unsigned width, unsigned height) {
       return ((width + 255) / 256) * ((height + 255) / 256);
@@ -108,6 +143,8 @@ namespace platf::dxgi {
      */
     bool encode(update_t &update, unsigned width, unsigned height, std::span<const word> gpu) {
       update.size = 0;
+      update.pattern_count = 0;
+      update.changed_pixels = 0;
       if (!width || !height || width > UINT16_MAX || height > UINT16_MAX || gpu.size() != words(width, height)) {
         return false;
       }
@@ -115,25 +152,35 @@ namespace platf::dxgi {
       current.serial = 0;
       current.rects.clear();
       current.pixels.clear();
-      if (update.refining && (!gpu[1] || gpu[3])) {
-        // A full solid screen covers the reference completely. Never freeze an unfinished
-        // video picture under a partial drawing, especially immediately after scrolling.
+      const bool solid = !(gpu[3] & 1);
+      update.changed_pixels = update.patterns ? gpu[3] >> 1 : 0;
+      const bool opaque = update.changed_pixels == width * height;
+      // Only a completely opaque drawing can cover an unfinished video base
+      // indefinitely. A single intervening edit always has a video successor.
+      update.interleaved &= update.refining && !solid && !opaque;
+      if (update.refining && (!gpu[1] || (!solid && !opaque && (!update.interleaved || !update.changed_pixels || update.changed_pixels > width * height / 1024 || gpu[1] > sparse)))) {
         return false;
       }
       if (gpu[1]) {
-        if (!gpu[3]) {
+        if (solid) {
           // The new screen is a single color, even if the old one contained matching islands.
           current.rects.push_back({0, 0, width, height, gpu[4]});
-        } else if (gpu[2] > update_t::max_pixels || !collect(current, width, height, gpu)) {
+        } else if (gpu[2] > update_t::max_pixels || !collect(current, width, height, gpu, update.patterns)) {
           return false;
         }
       }
       const auto &source = cache[update.reference % cache.size()];
       const bool usable = update.mode == update_t::mode_e::extend && update.reference && source.serial == update.reference &&
                           update.serial - update.reference <= update_t::history;
+      if (update.background && (!update.patterns || !usable || !shares_background(update.reference, update.background))) {
+        return false;
+      }
       raw.clear();
-      bool referenced = false;
+      bool referenced = update.background != 0;
       for (const auto &rect : current.rects) {
+        if (rect.pattern() && ++update.pattern_count > 32) {
+          return false;
+        }
         referenced |= command(current, rect, usable ? &source : nullptr);
       }
       if (raw.size() > 65536) {
@@ -152,15 +199,16 @@ namespace platf::dxgi {
         packed = length;
         std::copy(raw.begin(), raw.end(), body);
       }
-      boost::endian::store_big_u32(header, 2);
+      boost::endian::store_big_u32(header, update.patterns ? 3 : 2);
       boost::endian::store_big_u16(header + 12, width);
       boost::endian::store_big_u16(header + 14, height);
       boost::endian::store_big_u16(header + 16, static_cast<std::uint16_t>(current.rects.size()));
-      boost::endian::store_big_u16(header + 18, compressed);
+      boost::endian::store_big_u16(header + 18, (update.background ? 2 : 0) | unsigned(compressed));
       boost::endian::store_big_u32(header + 20, referenced ? update.reference : 0);
       boost::endian::store_big_u16(header + 24, length ? length - 1 : 0);
       boost::endian::store_big_u16(header + 26, static_cast<std::uint16_t>(packed));
       current.serial = update.serial;
+      current.background = update.background;
       update.size = update_t::adaptive_header + packed;
       return true;
     }
@@ -187,8 +235,48 @@ namespace platf::dxgi {
       return {16 * (tile % columns) + (edges & 15), 16 * (tile / columns) + ((edges >> 4) & 15), ((edges >> 8) & 15) + 1, ((edges >> 12) & 15) + 1, value > update_t::max_pixels ? value : 0, value - 1};
     }
 
+    /** @brief Resolve verified neighboring tiles in screen order, preserving transparent margins. */
+    bool resolve(rect_t &r, const word *grid, unsigned tile, unsigned columns, unsigned cells, unsigned width, unsigned height, unsigned count) {
+      const auto flags = grid[2 * tile] >> 16;
+      if (((flags & copy_x) && tile % columns == 0) || ((flags & copy_y) && tile < columns)) {
+        return false;
+      }
+      if (flags & copy_x) {
+        offsets[tile] = offsets[tile - 1];
+      } else if (flags & copy_y) {
+        offsets[tile] = offsets[tile - columns];
+      } else {
+        offsets[tile] = r.offset;
+      }
+      // Small drawings still use the ordinary compact atlas and its reference cache.
+      if (count <= update_t::max_pixels / 256) {
+        return true;
+      }
+      const bool across = (flags & copy_x) || (tile % columns + 1 < columns && (grid[2 * (tile + 1)] >> 16 & copy_x));
+      const bool down = (flags & copy_y) || (tile + columns < cells && (grid[2 * (tile + columns)] >> 16 & copy_y));
+      if (r.color && !(across && r.w < 16) && !(down && r.h < 16)) {
+        return true;
+      }
+      // A row of separated dots has a period of sixteen, including the empty
+      // space. Only expand into the same cell, which owns those transparent pixels.
+      const auto period = [](unsigned &position, unsigned &size, unsigned limit, bool uniform, bool repeated) {
+        if (repeated && size < 16) {
+          position &= ~15u;
+          size = std::min(16u, limit - position);
+          return 16u;
+        }
+        return uniform ? 1u : repeated ? 16u :
+                                         0u;
+      };
+      r.px = period(r.x, r.w, width, flags & same_x, across);
+      r.py = period(r.y, r.h, height, flags & same_y, down);
+      r.matches = flags;
+      r.color = 0;
+      return true;
+    }
+
     /** @brief Merge on exact edges, then gather bitmap runs only after their bounds are known. */
-    bool collect(snapshot_t &image, unsigned width, unsigned height, std::span<const word> gpu) {
+    bool collect(snapshot_t &image, unsigned width, unsigned height, std::span<const word> gpu, bool patterns) {
       const auto columns = (width + 15) / 16;
       const auto cells = columns * ((height + 15) / 16);
       const auto *grid = gpu.data() + grid_start;
@@ -205,6 +293,9 @@ namespace platf::dxgi {
         }
       }
       previous.assign(columns, 0);
+      if (patterns) {
+        offsets.resize(cells);
+      }
       auto finish = [&](const rect_t &run) {
         auto &above = previous[run.x / 16];
         if (above && image.rects[above - 1].extend(run)) {
@@ -223,7 +314,10 @@ namespace platf::dxgi {
         if (!grid[2 * tile + 1]) {
           continue;
         }
-        const auto r = crop(grid, tile, columns);
+        auto r = crop(grid, tile, columns);
+        if (patterns && !resolve(r, grid, tile, columns, cells, width, height, count)) {
+          return false;
+        }
         if (run.w) {
           if (run.y / 16 == r.y / 16 && run.append(r)) {
             continue;
@@ -237,35 +331,49 @@ namespace platf::dxgi {
       if (!run.w || !finish(run)) {
         return false;
       }
-      merge_shapes(image.rects);
+      if (std::none_of(image.rects.begin(), image.rects.end(), [](const rect_t &r) {
+            return r.px || r.py;
+          })) {
+        merge_shapes(image.rects);
+      }
       for (auto &rect : image.rects) {
         if (rect.color) {
           continue;
         }
         rect.offset = static_cast<unsigned>(image.pixels.size());
-        if (rect.w * rect.h > update_t::max_pixels - rect.offset) {
+        const auto stride = rect.columns();
+        const auto lines = rect.rows();
+        if (stride * lines > update_t::max_pixels - rect.offset) {
           return false;
         }
-        image.pixels.resize(rect.offset + rect.w * rect.h);
-        for (auto row = rect.y / 16; row <= (rect.y + rect.h - 1) / 16; ++row) {
-          for (auto col = rect.x / 16; col <= (rect.x + rect.w - 1) / 16; ++col) {
+        image.pixels.resize(rect.offset + stride * lines);
+        for (auto row = rect.y / 16; row <= (rect.y + lines - 1) / 16; ++row) {
+          for (auto col = rect.x / 16; col <= (rect.x + stride - 1) / 16; ++col) {
             const auto tile = row * columns + col;
             if (!grid[2 * tile + 1]) {
               continue;
             }
             const auto r = crop(grid, tile, columns);
-            if (r.x >= rect.x + rect.w || r.y >= rect.y + rect.h || r.x + r.w <= rect.x || r.y + r.h <= rect.y) {
+            if (r.x >= rect.x + stride || r.y >= rect.y + lines || r.x + r.w <= rect.x || r.y + r.h <= rect.y) {
               continue;
             }
-            if ((!r.color && (r.offset >= gpu[2] || r.w * r.h > gpu[2] - r.offset)) || r.x < rect.x || r.y < rect.y || r.x + r.w > rect.x + rect.w || r.y + r.h > rect.y + rect.h) {
+            const auto flags = patterns ? grid[2 * tile] >> 16 : 0;
+            const auto pitch = flags & same_x ? 1 : r.w;
+            const auto source_size = pitch * (flags & same_y ? 1 : r.h);
+            const auto source = patterns ? offsets[tile] : r.offset;
+            if ((!r.color && (source >= gpu[2] || source_size > gpu[2] - source)) || r.x < rect.x || r.y < rect.y || r.x + r.w > rect.x + rect.w || r.y + r.h > rect.y + rect.h) {
               return false;
             }
-            for (unsigned y = 0; y < r.h; ++y) {
-              auto *out = image.pixels.data() + rect.offset + (r.y - rect.y + y) * rect.w + (r.x - rect.x);
+            const auto length = std::min(r.w, rect.x + stride - r.x);
+            const auto rows = std::min(r.h, rect.y + lines - r.y);
+            for (unsigned y = 0; y < rows; ++y) {
+              auto *out = image.pixels.data() + rect.offset + (r.y - rect.y + y) * stride + (r.x - rect.x);
               if (r.color) {
-                std::fill_n(out, r.w, r.color);
+                std::fill_n(out, length, r.color);
+              } else if (flags & same_x) {
+                std::fill_n(out, length, pixels[source + (flags & same_y ? 0 : y)]);
               } else {
-                std::copy_n(pixels + r.offset + y * r.w, r.w, out);
+                std::copy_n(pixels + source + (flags & same_y ? 0 : y * pitch), length, out);
               }
             }
           }
@@ -326,7 +434,7 @@ namespace platf::dxgi {
       }
     }
 
-    /** @brief Emit a fill, literal RGBA, translated exact copy or bytewise delta from a confirmed drawing. */
+    /** @brief Emit a fill, repeated or literal RGBA, exact copy or difference from a confirmed drawing. */
     bool command(const snapshot_t &image, const rect_t &r, const snapshot_t *source) {
       const auto start = raw.size();
       raw.resize(start + 9);
@@ -343,23 +451,38 @@ namespace platf::dxgi {
         return false;
       }
       const auto *bytes = reinterpret_cast<const unsigned char *>(image.pixels.data() + r.offset);
-      const auto length = r.w * r.h * sizeof(word);
+      const auto length = r.columns() * r.rows() * sizeof(word);
+      const bool pattern = r.pattern();
       unsigned index = 0;
       const unsigned char *delta = nullptr;
       if (source) {
+        unsigned best = 0;
         for (unsigned i = 0; i < source->rects.size(); ++i) {
           const auto &prev = source->rects[i];
-          if (prev.color || prev.w != r.w || prev.h != r.h) {
+          if (prev.color || prev.pattern() != pattern) {
             continue;
           }
           const auto *old = reinterpret_cast<const unsigned char *>(source->pixels.data() + prev.offset);
-          if (!std::memcmp(bytes, old, length)) {
-            out[8] = 3;
+          const bool same_shape = prev.columns() == r.columns() && prev.rows() == r.rows();
+          if (same_shape && !std::memcmp(bytes, old, length)) {
+            out[8] = pattern ? 6 : 3;
             raw.push_back(static_cast<unsigned char>(i >> 8));
             raw.push_back(static_cast<unsigned char>(i));
             return true;
           }
-          if (prev.x == r.x && prev.y == r.y && length >= 64) {
+          if (length < 64) {
+            continue;
+          }
+          if (pattern) {
+            // A moving edge can split a stationary background into different rectangles.
+            // Choose the old one covering the most source texels, then predict just once.
+            const auto left = std::max(prev.x, r.x), right = std::min(prev.x + prev.w, r.x + r.columns());
+            const auto top = std::max(prev.y, r.y), bottom = std::min(prev.y + prev.h, r.y + r.rows());
+            if (right > left && bottom > top && (right - left) * (bottom - top) > best) {
+              best = (right - left) * (bottom - top);
+              index = i;
+            }
+          } else if (same_shape && prev.x == r.x && prev.y == r.y) {
             // Sample the same position, favoring a difference only when it creates more zeros.
             int savings = 0;
             for (std::size_t j = 0; j < length; j += std::max<std::size_t>(1, length / 128) | 1) {
@@ -371,11 +494,38 @@ namespace platf::dxgi {
             }
           }
         }
+        if (best * 2 > r.columns() * r.rows()) {
+          const auto &prev = source->rects[index];
+          const auto *old = source->pixels.data() + prev.offset;
+          prediction.resize(r.columns() * r.rows());
+          unsigned equal = 0;
+          for (unsigned y = 0; y < r.rows(); ++y) {
+            const auto sy = r.y + y - prev.y;
+            for (unsigned x = 0; x < r.columns(); ++x) {
+              const auto sx = r.x + x - prev.x;
+              const auto pos = y * r.columns() + x;
+              const auto value = sx < prev.w && sy < prev.h ? old[(sy % prev.rows()) * prev.columns() + sx % prev.columns()] : 0;
+              prediction[pos] = value;
+              equal += value && value == image.pixels[r.offset + pos];
+            }
+          }
+          if (equal * 2 > prediction.size()) {
+            delta = reinterpret_cast<const unsigned char *>(prediction.data());
+          }
+        }
       }
-      out[8] = delta ? 4 : 2;
+      out[8] = (pattern ? 5 : 2) + (delta ? 2 : 0);
       if (delta) {
         raw.push_back(static_cast<unsigned char>(index >> 8));
         raw.push_back(static_cast<unsigned char>(index));
+      }
+      if (pattern) {
+        const auto offset = raw.size();
+        raw.resize(offset + 4);
+        boost::endian::store_big_u16(raw.data() + offset, r.columns());
+        boost::endian::store_big_u16(raw.data() + offset + 2, r.rows());
+      }
+      if (delta) {
         const auto offset = raw.size();
         raw.resize(offset + length);
         for (std::size_t i = 0; i < length; ++i) {
@@ -390,6 +540,8 @@ namespace platf::dxgi {
     std::array<snapshot_t, update_t::history + 1> cache;  ///< Confirmed references and one candidate slot.
     std::array<unsigned, sparse> indices;  ///< Sparse tile indices in screen order.
     std::vector<unsigned> previous;  ///< One-based index of the last run in each starting column.
+    std::vector<unsigned> offsets;  ///< Resolved literal location of each v3 bitmap tile.
+    std::vector<word> prediction;  ///< Previous pattern sampled at the new source coordinates.
     std::vector<unsigned char> raw;  ///< Reusable command stream before optional deflate.
 #ifdef SUNSHINE_LIBDEFLATE
     std::unique_ptr<libdeflate_compressor, decltype(&libdeflate_free_compressor)> compressor {nullptr, libdeflate_free_compressor};  ///< Active encoder scratch.

@@ -53,6 +53,7 @@ namespace {
     int unregistrations = 0;  ///< Async event unregistration attempts.
     bool dynamic = false;  ///< Permit a complete fake session and dynamic rate changes.
     int changes = 0;  ///< Reconfiguration attempts.
+    std::uint32_t fps = 0;  ///< Driver's most recent rate-control frame rate numerator.
     int initialization_attempts = 0;  ///< Number of encoder initialization calls received.
   };
 
@@ -167,6 +168,7 @@ namespace {
           EXPECT_EQ(params->resetEncoder, 0u);
           driver.rate_control = params->reInitEncodeParams.encodeConfig->rcParams;
           driver.split = params->reInitEncodeParams.splitEncodeMode;
+          driver.fps = params->reInitEncodeParams.frameRateNum;
           ++driver.changes;
           return driver.dynamic ? NV_ENC_SUCCESS : NV_ENC_ERR_GENERIC;
         };
@@ -445,6 +447,43 @@ TEST(NvencRateControlTest, ChangesRateWithoutResetAndStopsOnFailure) {
   encoder.set_rate_percent(40);
   encoder.set_rate_percent(50);
   EXPECT_EQ(driver.changes, 3);
+  encoder.destroy_encoder();
+}
+
+/** @brief Drawing cadence does not raise bitrate or VBV or interfere with a rate reduction. */
+TEST(NvencRateControlTest, DrawingSlotKeepsBitCeilingsAndRestoresNominalTiming) {
+  driver = {};
+  driver.dynamic = driver.supports_custom_vbv = true;
+  driver.preset_status = NV_ENC_SUCCESS;
+  driver.codec = NV_ENC_CODEC_AV1_GUID;
+  fake_session_encoder_t encoder {false, true};
+  video::config_t client {};
+  client.width = client.height = 128;
+  client.framerate = 120;
+  client.videoFormat = 2;
+  client.bitrate = 30000;
+  EXPECT_FALSE(encoder.set_mixed_cadence(true));
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  ASSERT_TRUE(encoder.set_mixed_cadence(true));
+  ASSERT_TRUE(encoder.set_mixed_cadence(true));
+  EXPECT_EQ(driver.changes, 1);
+  EXPECT_EQ(driver.fps, 105u);
+  EXPECT_EQ(driver.rate_control.averageBitRate, 30000000u);
+  EXPECT_EQ(driver.rate_control.vbvBufferSize, 250000u);
+  ASSERT_TRUE(encoder.set_mixed_cadence(false));
+  EXPECT_EQ(driver.fps, 120u);
+  ASSERT_TRUE(encoder.set_mixed_cadence(true));
+  encoder.set_rate_percent(80);
+  EXPECT_EQ(driver.fps, 120u);
+  EXPECT_EQ(driver.rate_control.averageBitRate, 24000000u);
+  EXPECT_FALSE(encoder.set_mixed_cadence(true));
+  encoder.set_rate_percent(100);
+  driver.dynamic = false;
+  EXPECT_FALSE(encoder.set_mixed_cadence(true));
+  driver.dynamic = true;
+  EXPECT_FALSE(encoder.set_mixed_cadence(true));
+  encoder.set_rate_percent(60);
+  EXPECT_EQ(driver.rate_control.averageBitRate, 18000000u);
   encoder.destroy_encoder();
 }
 

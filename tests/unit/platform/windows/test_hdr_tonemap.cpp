@@ -413,6 +413,206 @@ namespace {
     EXPECT_EQ(detector.damage.count, 0u);
   }
 
+  /** @brief Check v3 repeats, uncropped exceptions and transparent holes against the original desktop. */
+  TEST(WindowsFrameChange, VerifiedPatternsCoverLargeMixedRegionsWithoutLosingOnePixelEdits) {
+    using update_t = video::local_update_t;
+    using enum update_t::mode_e;
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+    dxgi::blob_t code, patterns;
+    const auto root = std::filesystem::path {SUNSHINE_SHADERS_DIR};
+    ASSERT_EQ(D3DCompileFromFile((root / "frame_change_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &code, nullptr), S_OK);
+    ASSERT_EQ(D3DCompileFromFile((root / "pattern_update_cs.hlsl").c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main_cs", "cs_5_0", 0, 0, &patterns, nullptr), S_OK);
+    D3D11_TEXTURE2D_DESC desc {};
+    constexpr unsigned width = 385, height = 273;
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dxgi::texture2d_t texture;
+    dxgi::shader_res_t view;
+    ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &texture), S_OK);
+    ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &view), S_OK);
+    const std::vector<std::uint32_t> base(width * height, 0xff101010);
+    auto pixels = base;
+    dxgi::frame_change_t detector;
+    update_t update;
+    update.patterns = update.adaptive = true;
+    const auto compare = [&](update_t::mode_e mode) {
+      context->UpdateSubresource(texture.get(), 0, nullptr, pixels.data(), width * 4, 0);
+      update.mode = mode;
+      ++update.serial;
+      return detector.compare(device.get(), context.get(), code.get(), texture.get(), view.get(), &update, patterns.get());
+    };
+    ASSERT_EQ(compare(off), video::change_e::full);
+    for (unsigned kind = 0; kind < 7; ++kind) {
+      pixels = base;
+      for (unsigned y = 16; y < 256; ++y) {
+        for (unsigned x = 16; x < 368; ++x) {
+          const auto color = kind == 0 ? x : kind == 1 ? y :
+                                                         ((x & 15) * 31 + (y & 15) * 7);
+          if (kind == 5 || kind == 6) {
+            if ((x & 15) < 4 && (y & 15) < 4 && (kind == 5 || (x & 15) == (y & 15))) {
+              pixels[y * width + x] = 0xff200080;
+            }
+          } else if (kind != 3 || ((x + y) & 7)) {
+            pixels[y * width + x] = 0xff400020 + color;
+          }
+        }
+      }
+      if (kind == 4) {
+        pixels[173 * width + 139] ^= 1;
+      }
+      ASSERT_EQ(compare(kind ? extend : start), video::change_e::full);
+      ASSERT_GT(update.size, update.adaptive_header);
+      ASSERT_GT(update.pattern_count, 0u);
+      const auto *header = update.data.data();
+      ASSERT_EQ(header[3], 3);
+      ASSERT_EQ(boost::endian::load_big_u32(header + 20), 0u);
+      const auto *body = header + update.adaptive_header;
+      std::array<unsigned char, 65536> raw {};
+      uLongf size = raw.size();
+      if (header[19]) {
+        ASSERT_EQ(uncompress(raw.data(), &size, body, update.size - update.adaptive_header), Z_OK);
+        body = raw.data();
+      } else {
+        size = update.size - update.adaptive_header;
+      }
+      const auto *end = body + size;
+      auto restored = base;
+      for (unsigned i = 0; i < boost::endian::load_big_u16(header + 16); ++i) {
+        ASSERT_GE(end - body, 9);
+        const auto x = boost::endian::load_big_u16(body), y = boost::endian::load_big_u16(body + 2);
+        const auto w = boost::endian::load_big_u16(body + 4), h = boost::endian::load_big_u16(body + 6);
+        ASSERT_LE(unsigned(x) + w, width);
+        ASSERT_LE(unsigned(y) + h, height);
+        const auto op = body[8];
+        ASSERT_TRUE(op == 5 || op == 2);
+        body += 9;
+        ASSERT_GE(end - body, 4);
+        const unsigned pw = op == 5 ? boost::endian::load_big_u16(body) : w, ph = op == 5 ? boost::endian::load_big_u16(body + 2) : h;
+        ASSERT_TRUE(pw && ph && pw <= w && ph <= h);
+        body += op == 5 ? 4 : 0;
+        ASSERT_GE(end - body, 4 * pw * ph);
+        for (unsigned j = 0; j < h; ++j) {
+          for (unsigned k = 0; k < w; ++k) {
+            const auto value = boost::endian::load_little_u32(body + 4 * ((j % ph) * pw + k % pw));
+            if (value) {
+              restored[(y + j) * width + x + k] = value;
+            }
+          }
+        }
+        body += 4 * pw * ph;
+      }
+      ASSERT_EQ(body, end);
+      ASSERT_EQ(restored, pixels) << kind;
+      if (kind == 1) {
+        // Edited rows are a difference from a confirmed column, followed by
+        // a move of that reconstructed column without another bitmap upload.
+        update.reference = update.serial;
+        std::fill_n(pixels.begin() + 81 * width + 16, 352, 0xff400020 + 82);
+        std::fill_n(pixels.begin() + 129 * width + 16, 352, 0xff400020 + 128);
+        ASSERT_EQ(compare(extend), video::change_e::local);
+        ASSERT_EQ(header[19], 1);
+        size = raw.size();
+        ASSERT_EQ(uncompress(raw.data(), &size, header + update.adaptive_header, update.size - update.adaptive_header), Z_OK);
+        ASSERT_EQ(size, 15u + 240 * 4);
+        EXPECT_EQ(raw[8], 7);
+        EXPECT_EQ(raw[15 + (81 - 16) * 4], 1);
+        EXPECT_EQ(raw[15 + (129 - 16) * 4], 255);
+        EXPECT_EQ(boost::endian::load_big_u32(header + 20), update.reference);
+        update.reference = update.serial;
+        for (unsigned y = 16; y < 256; ++y) {
+          std::fill_n(pixels.begin() + y * width, 16, pixels[y * width + 16]);
+        }
+        EXPECT_EQ(compare(extend), video::change_e::local);
+        ASSERT_EQ(update.size, update.adaptive_header + 11u);
+        EXPECT_EQ(header[update.adaptive_header + 8], 6);
+        EXPECT_EQ(boost::endian::load_big_u32(header + 20), update.reference);
+        // This large stationary drawing can now become a background. No
+        // foreground may rely on it until its own ACK arrives.
+        const auto background = update.serial;
+        pixels.back() = 0xffaa0011;
+        EXPECT_EQ(compare(extend), video::change_e::local);
+        EXPECT_EQ(update.background, 0u);
+        EXPECT_GT(update.pattern_count, 0u);
+        update.reference = background;
+        pixels.back() = base.back();
+        EXPECT_EQ(compare(extend), video::change_e::local);
+        EXPECT_EQ(update.size, update.adaptive_header);
+        EXPECT_EQ(header[19], 2);
+        EXPECT_EQ(boost::endian::load_big_u32(header + 20), background);
+        // Once the original command list is evicted, recent confirmed
+        // foregrounds still identify the same single background.
+        for (unsigned i = 0; i < 2 * update.history; ++i) {
+          update.reference = i == 0 ? background + 1 : update.serial;
+          pixels.back() = 0xff112200 + i;
+          EXPECT_EQ(compare(extend), video::change_e::local);
+          ASSERT_EQ(update.size, update.adaptive_header + 12u);
+          EXPECT_EQ(update.background, background);
+          EXPECT_EQ(header[19], 2);
+          EXPECT_EQ(boost::endian::load_big_u32(header + 20), i == 0 ? background : update.reference);
+          EXPECT_EQ(update.changed_pixels, 1u);
+        }
+        update.serial += update.history;
+        update.reference = 0;
+        pixels.back() = base.back();
+        EXPECT_EQ(compare(extend), video::change_e::local);
+        EXPECT_EQ(update.background, 0u);
+        EXPECT_GT(update.pattern_count, 0u);
+      }
+    }
+    pixels = base;
+    EXPECT_EQ(compare(extend), video::change_e::full);
+    EXPECT_EQ(update.size, update.adaptive_header);
+    EXPECT_EQ(update.pattern_count, 0u);
+    // During the quality ramp, even one missing pixel exposes the underlying video.
+    update.refining = true;
+    for (unsigned y = 0; y < height; ++y) {
+      std::fill_n(pixels.begin() + y * width, width, 0xff770000 + y);
+    }
+    EXPECT_EQ(compare(extend), video::change_e::full);
+    EXPECT_GT(update.pattern_count, 0u);
+    EXPECT_EQ(update.changed_pixels, width * height);
+    EXPECT_GT(update.size, update.adaptive_header);
+    pixels.back() = base.back();
+    EXPECT_EQ(compare(extend), video::change_e::local);
+    EXPECT_EQ(update.changed_pixels, width * height - 1);
+    EXPECT_EQ(update.size, 0u);
+  }
+
+  /** @brief Only a tiny intervening edit can use an unfinished picture, and a background needs a live reference. */
+  TEST(WindowsFrameChange, LimitsTemporaryEditsAndRequiresTheConfirmedBackground) {
+    dxgi::adaptive_update_encoder_t encoder;
+    video::local_update_t update;
+    update.adaptive = update.patterns = update.refining = update.interleaved = true;
+    update.serial = 1;
+    update.mode = video::local_update_t::mode_e::start;
+    std::vector<std::uint32_t> gpu(encoder.words(128, 128));
+    gpu[0] = gpu[1] = 1;
+    gpu[3] = 1 | (17 << 1);
+    gpu[261] = 0x0f00;
+    gpu[262] = 0xff010203;
+    EXPECT_FALSE(encoder.encode(update, 128, 128, gpu));
+    gpu[3] = 1 | (16 << 1);
+    ASSERT_TRUE(encoder.encode(update, 128, 128, gpu));
+    EXPECT_TRUE(update.interleaved);
+    update.mode = video::local_update_t::mode_e::extend;
+    update.serial = 2;
+    update.reference = 1;
+    update.background = 99;
+    update.refining = false;
+    EXPECT_FALSE(encoder.encode(update, 128, 128, gpu));
+    EXPECT_EQ(update.size, 0u);
+    update.background = 0;
+    gpu[261] |= 4 << 16;
+    EXPECT_FALSE(encoder.encode(update, 128, 128, gpu));
+    gpu[261] = 8 << 16;
+    EXPECT_FALSE(encoder.encode(update, 128, 128, gpu));
+  }
+
   /** @brief Exercise both index paths and the format bounds without needing a physical large monitor. */
   TEST(WindowsFrameChange, AdaptiveGridHandlesAll31800TilesAndFailsClosedOnResourceLimits) {
     using update_t = video::local_update_t;

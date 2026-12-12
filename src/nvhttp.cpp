@@ -1492,6 +1492,7 @@ namespace nvhttp {
       tree.put("root.SunshineLocalUpdateVersion", 1);
       tree.put("root.SunshineLocalUpdateStatsVersion", 1);
       tree.put("root.SunshineAdaptiveUpdateVersion", 2);
+      tree.put("root.SunshinePatternUpdateVersion", 3);
     }
     if (config::audio.stream && !config::audio.external_audio) {
       tree.put("root.SunshineAudioExitVersion", 1);

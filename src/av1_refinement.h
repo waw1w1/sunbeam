@@ -7,12 +7,84 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 // local includes
 #include "video_idle.h"
 
 namespace video {
+  /** @brief Learn whether small edits alternate with already sharp motion at a sustainable cost. */
+  class av1_cadence_t {
+  public:
+    /** @brief Use the actual image size and per-picture share of the capped encoder target. */
+    av1_cadence_t(std::uint32_t pixels, std::uint32_t bytes):
+        pixels(pixels),
+        bytes(bytes) {}
+
+    /** @brief Require real full-rate pairs first. No estimates from an isolated change or a fresh IDR. */
+    bool ready() const {
+      return warm >= 60 && pairs >= 6 && motion && !following;
+    }
+
+    /** @brief A drawing can replace exactly one intermediate picture. */
+    void drawing() {
+      motion = 0;
+      following = true;
+    }
+
+    /** @brief Only the next ordinary picture may use the unused part of a drawing's slot. */
+    bool after_drawing() const {
+      return following;
+    }
+
+    /** @brief Use actual pixels, independent of how scattered the dirty tiles are. */
+    bool moving(std::uint32_t changed) const {
+      return changed && changed >= pixels / 40 && changed <= pixels / 4;
+    }
+
+    /** @brief Learn from actual non-key video outputs and stop on excess cost or unfinished detail. */
+    void observe(change_e change, std::uint32_t changed, std::uint32_t qp, std::uint32_t satd, std::size_t size) {
+      const bool spaced = following;
+      following = false;
+      if (!qp || !satd || !size || change == change_e::unknown || (spaced && size + 1024 >= pair_bytes)) {
+        warm = pairs = motion = pair_bytes = 0;
+        return;
+      }
+      warm = std::min(60u, warm + 1);
+      if (qp > 60 || satd > pixels || size > bytes || changed > pixels / 4) {
+        pairs = motion = pair_bytes = 0;
+        return;
+      }
+      const bool sharp = qp <= 52 && size <= bytes * (spaced ? 9ull : 8ull) / 10;
+      if (sharp && moving(changed)) {
+        if (motion && pairs) {
+          --pairs;
+        }
+        motion = static_cast<std::uint32_t>(size);
+      } else if (sharp && motion && changed && changed <= pixels / 1024 && size * 3 >= motion * 2ull && size > 2048) {
+        // Do not replace cheap repeat pictures, such as scrolling text. Learn
+        // a conservative pair budget before any assisted motion submission.
+        const auto cost = motion + static_cast<std::uint32_t>(size);
+        pair_bytes = pair_bytes ? static_cast<std::uint32_t>((pair_bytes * 7ull + cost) / 8) : cost;
+        pairs = std::min(12u, pairs + 1);
+        motion = 0;
+      } else {
+        pairs = pairs > 2 ? pairs - 2 : 0;
+        motion = 0;
+        if (!pairs) {
+          pair_bytes = 0;
+        }
+      }
+    }
+
+  private:
+    const std::uint32_t pixels, bytes;  ///< Desktop area and nominal encoded bytes per capture.
+    unsigned warm = 0, pairs = 0;  ///< Non-key pictures and observed sharp alternating pairs.
+    std::uint32_t motion = 0, pair_bytes = 0;  ///< Last broad picture and observed two-picture cost.
+    bool following = false;  ///< Set between the drawing and its mandatory successor.
+  };
+
   /** @brief Conservative post-motion check using statistics already returned by the AV1 encoder. */
   class av1_refinement_t {
   public:

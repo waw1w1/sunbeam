@@ -697,6 +697,7 @@ namespace NVENC_NAMESPACE {
     rate_init.encodeConfig = nullptr;
     rate_config = enc_config;
     rate_percent = 100;
+    mixed_cadence = cadence_failed = false;
     dynamic_rate = nvenc->nvEncReconfigureEncoder && get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
 
     encoder_state = {};
@@ -708,19 +709,50 @@ namespace NVENC_NAMESPACE {
     if (!encoder || !dynamic_rate || percent == rate_percent || percent < 40 || percent > 100) {
       return;
     }
+    if (!reconfigure_rate(percent, false)) {
+      dynamic_rate = false;
+      BOOST_LOG(warning) << "NvEnc: keeping last bitrate after reconfigure failed: " << last_nvenc_error_string;
+      return;
+    }
+    BOOST_LOG(info) << "NvEnc: adapted bitrate Kbps=" << std::uint64_t(rate_config.rcParams.averageBitRate) * percent / 100000;
+  }
+
+  bool nvenc_base::set_mixed_cadence(bool mixed) {
+    if (mixed && (!encoder || !dynamic_rate || cadence_failed || rate_percent != 100)) {
+      return false;
+    }
+    if (mixed == mixed_cadence) {
+      return true;
+    }
+    if (encoder && reconfigure_rate(rate_percent, mixed)) {
+      return true;
+    }
+    if (!cadence_failed) {
+      BOOST_LOG(warning) << "NvEnc: disabling interleaved drawings after cadence change failed: " << last_nvenc_error_string;
+      cadence_failed = true;
+    }
+    return false;
+  }
+
+  bool nvenc_base::reconfigure_rate(unsigned percent, bool mixed) {
     auto config = rate_config;
     auto &rc = config.rcParams;
     rc.averageBitRate = static_cast<uint32_t>(uint64_t(rc.averageBitRate) * percent / 100);
     NV_ENC_RECONFIGURE_PARAMS params = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
     params.reInitEncodeParams = rate_init;
     params.reInitEncodeParams.encodeConfig = &config;
-    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &params))) {
-      dynamic_rate = false;
-      BOOST_LOG(warning) << "NvEnc: keeping last bitrate after reconfigure failed: " << last_nvenc_error_string;
-      return;
+    if (mixed) {
+      // A drawing used an entire capture slot. Give the next picture only a
+      // fraction of that headroom, keeping both the CBR and VBV ceilings intact.
+      auto &fps = params.reInitEncodeParams.frameRateNum;
+      fps -= fps / 8;
     }
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &params))) {
+      return false;
+    }
+    mixed_cadence = mixed;
     rate_percent = percent;
-    BOOST_LOG(info) << "NvEnc: adapted bitrate Kbps=" << rc.averageBitRate / 1000;
+    return true;
   }
 
   void nvenc_base::destroy_encoder() {

@@ -57,6 +57,11 @@ namespace nvenc {
     virtual void set_rate_percent(unsigned) {
     }
 
+    /** @brief Account for a drawing between pictures without changing capture or presentation timing. */
+    virtual bool set_mixed_cadence(bool mixed) {
+      return !mixed;
+    }
+
     /**
      * @brief Encode the next frame using the platform-specific input surface.
      *

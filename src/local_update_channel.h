@@ -80,6 +80,10 @@ namespace stream {
       std::uint64_t snapshots = 0, parity = 0, repairs = 0;  ///< First sends, XOR packets and selectively resent data packets.
       std::uint64_t referenced = 0, broad = 0, costly = 0;  ///< Reused drawings, broad patches and video cost wins.
       std::uint64_t beyond_legacy = 0, credit_denied = 0;  ///< Larger than v1's grid and shared budget refusals.
+      std::uint64_t patterned = 0;  ///< Snapshots sent with at least one verified bitmap repeat.
+      std::uint64_t foreground = 0;  ///< Snapshots sent over a confirmed, unchanged drawing.
+      std::uint64_t interleaved = 0;  ///< Single-packet drawings admitted between moving pictures.
+      std::uint64_t patch_pixels = 0, video_pixels = 0, compared_video = 0;  ///< V3 source changes, independent of video compression.
       std::uint64_t padding_saved = 0;  ///< FEC tail bytes omitted from successfully sent AV1 pictures.
     };
 
@@ -111,7 +115,7 @@ namespace stream {
         fields[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + 4 * i);
       }
       const auto [version, status, seq, frame, w, h] = fields;
-      if (version != 1 && version != 2) {
+      if (version < 1 || version > 3) {
         return false;
       }
       std::lock_guard lock(mutex);
@@ -119,7 +123,7 @@ namespace stream {
         return false;
       }
       if (status == 4) {
-        if (protocol != 2 || !available(now) || !seq || !base || seq != sequence || seq != sent || seq == acknowledged || frame != base || !w || h || (w & ~layout.mask()) || requested || attempts >= 3 || layout.count < 2) {
+        if (protocol < 2 || !available(now) || !seq || !base || seq != sequence || seq != sent || seq == acknowledged || frame != base || !w || h || (w & ~layout.mask()) || requested || attempts >= 3 || layout.count < 2) {
           return false;
         }
         requested = true;
@@ -202,6 +206,10 @@ namespace stream {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
       stats.padding_saved += omitted;
+      if (protocol == 3) {
+        // Compare a new drawing against what the compact video actually sent.
+        bytes -= std::min(bytes, omitted);
+      }
       if (bytes) {
         const auto sample = static_cast<unsigned>(std::min<std::uint64_t>(bytes, 65536));
         video_cost = video_cost ? (7 * video_cost + sample + 4) / 8 : sample;
@@ -218,6 +226,14 @@ namespace stream {
     void observe_renderer(const renderer_sample_t &sample, clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
+      if (sample.resets || sample.throttle < 32 || (sample.received >= 4 && (sample.committed + 1 < sample.received || sample.superseded > 1 || std::chrono::microseconds(sample.patch_p95_us) > draw_budget))) {
+        defer_mixing = now + 5s;
+      }
+      if (sample.video_count && sample.video_p95_us && std::chrono::microseconds(sample.video_p95_us) <= draw_budget) {
+        smooth_until = now + 1500ms;
+      } else {
+        smooth_until = {};
+      }
       if (sample.throttle < 32) {
         protect_until = now + 2s;
       }
@@ -231,6 +247,7 @@ namespace stream {
       std::lock_guard lock(mutex);
       base = 0;
       ready_until = {};
+      smooth_until = {};
       failed = false;
       slow_draws = oversize = 0;
     }
@@ -239,12 +256,17 @@ namespace stream {
     update_t::mode_e prepare(clock::time_point now, update_t *update = nullptr) {
       std::lock_guard lock(mutex);
       if (update) {
-        update->adaptive = protocol == 2;
+        update->adaptive = protocol >= 2;
+        update->patterns = protocol == 3;
+        update->interleaved = protocol == 3 && !base && now < smooth_until && now >= defer_mixing && now >= busy_until;
+        update->pattern_count = 0;
+        update->changed_pixels = 0;
+        update->background = 0;
         update->serial = next_serial();
         update->reference = base && drawn && update->serial - acknowledged <= update_t::history ? acknowledged : 0;
         update->budget = allowance(now);
       }
-      if (!available(now) || (protocol != 2 && now < video_only_until)) {
+      if (!available(now) || (protocol < 2 && now < video_only_until)) {
         return update_t::mode_e::off;
       }
       return base ? update_t::mode_e::extend : update_t::mode_e::start;
@@ -263,7 +285,7 @@ namespace stream {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
       const bool lost = base && !available(now);
-      if (!lost && !recovery && frame && (!base || base == frame)) {
+      if (!lost && !recovery && frame && (!base || (base == frame && !latest.interleaved))) {
         if (base && change == video::change_e::unchanged) {
           return decision_e::hold;
         }
@@ -292,7 +314,7 @@ namespace stream {
         }
         // Avoid repeated extraction and compression on an entropy-heavy video inset.
         // Normal video stays at full cadence, with brief probes for a return to desktop work.
-        if (protocol != 2 && change == video::change_e::local && update.mode != update_t::mode_e::off && (!update.size || update.size > limit) && ++oversize >= 4) {
+        if (protocol < 2 && change == video::change_e::local && update.mode != update_t::mode_e::off && (!update.size || update.size > limit) && ++oversize >= 4) {
           video_only_until = now + 60ms;
           oversize = 0;
         }
@@ -311,6 +333,10 @@ namespace stream {
       }
       base = 0;
       failed = false;
+      if (update.changed_pixels && !recovery && update.mode != update_t::mode_e::off) {
+        stats.video_pixels += update.changed_pixels;
+        ++stats.compared_video;
+      }
       return force ? decision_e::restore : decision_e::video;
     }
 
@@ -347,6 +373,10 @@ namespace stream {
       if (!repeat) {
         stats.queued_us += std::chrono::duration_cast<std::chrono::microseconds>(now - queued).count();
         ++stats.snapshots;
+        stats.patterned += latest.pattern_count != 0;
+        stats.foreground += latest.background != 0;
+        stats.interleaved += latest.interleaved;
+        stats.patch_pixels += latest.changed_pixels;
         if (!last_send.time_since_epoch().count() || now - last_send > 500ms) {
           warmup = 4;
         }
@@ -405,12 +435,12 @@ namespace stream {
 
     /** @brief Reserve the complete transmission before suppressing video. Never send half a budget. */
     bool admit(const update_t &update, video::change_e change, clock::time_point now) {
-      if (protocol == 2) {
-        if (!update.adaptive || (change != video::change_e::local && change != video::change_e::full) || update.serial != next_serial()) {
+      if (protocol >= 2) {
+        if (!update.adaptive || update.patterns != (protocol == 3) || (change != video::change_e::local && change != video::change_e::full) || update.serial != next_serial()) {
           return false;
         }
         layout = local_update_fragments_t::plan(update.size, limit, now < protect_until);
-        if (!layout.count) {
+        if (!layout.count || (update.interleaved && (protocol != 3 || base || layout.count != 1 || now >= smooth_until || now < defer_mixing || now < busy_until))) {
           return false;
         }
         const auto cost = layout.wire();
@@ -433,7 +463,7 @@ namespace stream {
 
     /** @brief A stream of unacknowledged changes cannot postpone recovery indefinitely. */
     bool available(clock::time_point now) const {
-      return !failed && now >= cooldown && now < ready_until && limit >= (protocol == 2 ? update_t::adaptive_header : update_t::header) &&
+      return !failed && now >= cooldown && now < ready_until && limit >= (protocol >= 2 ? update_t::adaptive_header : update_t::header) &&
              (!base || acknowledged == sequence || now - progress < deadline);
     }
 
@@ -459,6 +489,7 @@ namespace stream {
     unsigned protocol = 0;  ///< Renderer version selected by the first valid READY.
     unsigned frame_budget = 0, video_cost = 0;  ///< Negotiated wire cap and moving average of non-key pictures.
     clock::time_point protect_until {}, busy_until {};  ///< Fresh loss reports and pressure on the renderer or link.
+    clock::time_point smooth_until {}, defer_mixing {};  ///< Recent healthy video timing and compositor backoff.
     local_update_fragments_t layout;  ///< Immutable split for the currently published snapshot.
     unsigned missing = 0;  ///< Pending selective retransmission mask for the latest drawing.
     bool requested = false, drawn = false;  ///< One request per serial and actual render progress on this base.

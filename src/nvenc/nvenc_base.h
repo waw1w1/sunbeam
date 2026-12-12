@@ -77,6 +77,9 @@ namespace NVENC_NAMESPACE {
     /** @brief Reconfigure CBR without resetting references or forcing an IDR. */
     void set_rate_percent(unsigned percent) override;
 
+    /** @brief Keep the original bitrate and VBV while allowing for a skipped video submission. */
+    bool set_mixed_cadence(bool mixed) override;
+
     /**
      * @brief Encode the next frame using platform-specific input surface.
      * @param frame_index Frame index that uniquely identifies the frame.
@@ -101,6 +104,11 @@ namespace NVENC_NAMESPACE {
     NV_ENC_CONFIG rate_config {};  ///< Original encoder settings after the user bitrate ceiling.
     unsigned rate_percent = 100;  ///< Last successful reconfiguration.
     bool dynamic_rate = false;  ///< Disabled if the driver rejects a change.
+    bool mixed_cadence = false;  ///< The driver is accounting for interleaved drawings.
+    bool cadence_failed = false;  ///< An unsupported cadence must not disable network adaptation.
+
+    /** @brief Reconfigure the current encoder without changing its reference pictures. */
+    bool reconfigure_rate(unsigned percent, bool mixed);
 
   protected:
     /**

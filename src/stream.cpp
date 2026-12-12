@@ -1356,7 +1356,7 @@ namespace stream {
         if (session->overlays->accept(payload, now, limit) && !session->control.local_renderer && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
           session->control.local_renderer = true;
           const auto version = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()));
-          session->compact_av1.store(version == 2 && session->config.monitor.videoFormat == 2, std::memory_order_relaxed);
+          session->compact_av1.store(version >= 2 && session->config.monitor.videoFormat == 2, std::memory_order_relaxed);
           BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit
                           << " version=" << version;
         }

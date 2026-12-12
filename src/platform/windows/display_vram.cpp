@@ -567,7 +567,9 @@ namespace platf::dxgi {
         }
 
         if (difference && !img.dummy) {
-          const auto shader = update && update->adaptive ? adaptive_update_cs_hlsl.get() : local_update_cs_hlsl.get();
+          const auto shader = update && update->patterns ? pattern_update_cs_hlsl.get() :
+                              update && update->adaptive ? adaptive_update_cs_hlsl.get() :
+                                                           local_update_cs_hlsl.get();
           *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get(), allow_tiles ? update : nullptr, shader);
           if (*difference == ::video::change_e::unchanged) {
             // The persistent NVENC texture already contains this exact conversion.

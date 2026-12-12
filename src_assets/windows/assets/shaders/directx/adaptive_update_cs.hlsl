@@ -16,6 +16,18 @@ groupshared uint left;
 groupshared uint top;
 groupshared uint span;
 groupshared uint lines;
+#ifdef PATTERN_UPDATES
+groupshared uint samples[256];
+groupshared uint different;
+
+// Compare the drawing, including its transparent holes, not just the visible colors.
+uint overlay_pixel(uint2 p)
+{
+    float3 rgb = current_image[p].rgb;
+    uint3 c = uint3(round(saturate(rgb) * 255.0));
+    return any(rgb != video_image[p].rgb) ? c.r | (c.g << 8) | (c.b << 16) | 0xff000000 : 0;
+}
+#endif
 
 [numthreads(16, 16, 1)]
 void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 group : SV_GroupID)
@@ -24,6 +36,9 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
         dirty = bounds = changed = largest = 0;
         smallest = 0xffffffff;
         destination = 0;
+#ifdef PATTERN_UPDATES
+        different = 0;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -50,7 +65,31 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
             InterlockedMax(largest, rgba);
         }
     }
+#ifdef PATTERN_UPDATES
+    samples[index] = rgba;
+#endif
     GroupMemoryBarrierWithGroupSync();
+
+#ifdef PATTERN_UPDATES
+    // A copy is valid only if all 256 positions match. The first tile of
+    // each run supplies its literal samples, so no GPU group depends on another.
+    if (changed != 0 && (smallest != largest || changed < 256)) {
+        uint mismatch = 0;
+        uint first_x = firstbitlow(bounds & 65535);
+        uint first_y = firstbitlow(bounds >> 16);
+        if (x >= first_x && x <= firstbithigh(bounds & 65535) && rgba != samples[16 * y + first_x])
+            mismatch |= 1;
+        if (y >= first_y && y <= firstbithigh(bounds >> 16) && rgba != samples[16 * first_y + x])
+            mismatch |= 2;
+        if (group.x == 0 || rgba != overlay_pixel(pixel.xy - uint2(16, 0)))
+            mismatch |= 4;
+        if (group.y == 0 || rgba != overlay_pixel(pixel.xy - uint2(0, 16)))
+            mismatch |= 8;
+        if (mismatch != 0)
+            InterlockedOr(different, mismatch);
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
 
     if (index == 0) {
         if ((dirty & 1) != 0) {
@@ -63,6 +102,12 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
         }
         if ((dirty & 2) != 0)
             InterlockedOr(results[3], 1);
+#ifdef PATTERN_UPDATES
+        // Bit zero identifies non-uniform screens. The other bits count opaque pixels.
+        // Even the largest D3D11 texture fits in 31 bits.
+        if (changed != 0)
+            InterlockedAdd(results[3], changed << 1);
+#endif
         if (pixel.x == 0 && pixel.y == 0) {
             uint3 origin = uint3(round(saturate(current_image[uint2(0, 0)].rgb) * 255.0));
             results[4] = origin.r | (origin.g << 8) | (origin.b << 16) | 0xff000000;
@@ -79,14 +124,32 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
             lines = firstbithigh(bounds >> 16) + 1 - top;
             uint area = span * lines;
             uint info = smallest;
+            uint flags = 0;
+            uint edges = left | (top << 4) | ((span - 1) << 8) | ((lines - 1) << 12);
+#ifdef PATTERN_UPDATES
             if (smallest != largest || changed != area) {
-                uint offset;
-                InterlockedAdd(results[2], area, offset);
-                info = offset + 1;
-                if (offset + area <= 16384)
-                    destination = 261 + 2 * grid + offset;
+                flags = 15 & ~different;
+                if ((flags & 1) != 0)
+                    span = 1;
+                if ((flags & 2) != 0)
+                    lines = 1;
+            } else if (changed < 256) {
+                // Separated dots and lines can have a solid crop and transparent margins.
+                flags = 12 & ~different;
             }
-            results[261 + 2 * tile] = left | (top << 4) | ((span - 1) << 8) | ((lines - 1) << 12);
+#endif
+            if (smallest != largest || changed != area) {
+                if ((flags & 12) != 0) {
+                    info = 1; // The host resolves the earlier tile's offset in scan order.
+                } else {
+                    uint offset;
+                    InterlockedAdd(results[2], span * lines, offset);
+                    info = offset + 1;
+                    if (offset + span * lines <= 16384)
+                        destination = 261 + 2 * grid + offset;
+                }
+            }
+            results[261 + 2 * tile] = edges | (flags << 16);
             results[262 + 2 * tile] = info;
         }
     }

@@ -207,6 +207,10 @@ namespace audio {
    */
   void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
+#ifdef _WIN32
+    // Only established streams reach this worker. Even video-only streams can send phone audio.
+    auto microphone_route = channel_data && !shutdown_event->peek() ? platf::audio::route_microphone() : nullptr;
+#endif
     if (!config::audio.stream) {
       shutdown_event->view();
       return;

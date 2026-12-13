@@ -924,6 +924,14 @@ endpoint after Sunshine restores the render roles it switched. Omitting the para
 capture determines the exit preference. Changing a default role during capture preserves the new
 selection. The in-stream host playback option remains `localAudioPlayMode`.
 
+On Windows, an established stream temporarily selects **CABLE Output** as the default
+recording and communications microphone when both standard VB-CABLE endpoints are active.
+Set voice apps to use the system default. The phone only sends audio when its microphone
+is enabled. Muting it leaves the cable selected. The last stream to disconnect restores
+each previous microphone default unless it was changed manually during streaming.
+This also applies when host audio streaming is disabled. [External audio](#external_audio)
+leaves microphone selection to your audio router.
+
 ### external_audio
 
 <table>

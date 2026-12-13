@@ -79,6 +79,16 @@ Under **Configuration → DDNS Go**, select your DNS provider and enter your cre
 
 DDNS does not open ports or bypass carrier-grade NAT. For IPv6 streaming, enable both address families under **Configuration → Network** and make sure the client network supports IPv6.
 
+### Phone microphone and automatic keyboard
+
+These features work independently with a compatible Moonbeam Android client and an encrypted control channel.
+
+- **Phone microphone.** Run the full Windows x64 installer. It includes standard VB-CABLE and skips installation if the driver is already registered. Restart Windows after first installing the driver. Set your voice app to the **system default** microphone and keep your usual speakers or headphones. Sunbeam temporarily selects **CABLE Output** for Windows recording and communications during streaming. Enable the microphone in Moonbeam and grant recording permission to send your voice to **CABLE Input**. Muting the phone keeps the cable selected. The last disconnect restores previous defaults and respects manual changes. External audio management or an unavailable cable endpoint disables automatic switching.
+- **Automatic keyboard.** Allow keyboard input on the host and enable the automatic keyboard in Moonbeam. Tap an editable field to bring up the keyboard. Moonbeam shifts the picture up as needed. Sunbeam reports the relative height of the bottom of the caret or field without reading its text. Use the manual keyboard for games or custom controls that Windows cannot identify.
+- **Physical keyboards.** Moonbeam Android pauses automatic keyboard display and screen movement while a physical keyboard is available on the phone or tablet. On supported OPPO tablets, version 12.2.44 lets the input method handle direct screen taps on text fields when the cover may be folded back. If the keyboard stays hidden, check the last tap in the input panel or enable the soft keyboard preference. This override lasts for the current stream and ends when you type on the physical keyboard.
+
+> [VB-CABLE](https://www.vb-cable.com/) by VB-Audio is donationware. [Contributions are welcome](https://vb-audio.com/Cable/). See the [licensing terms](https://vb-audio.com/Services/licensing.htm) for professional deployments. Uninstalling Sunbeam keeps this shared driver. To remove it separately, use Windows Installed Apps and restart. A copy of the original installer and license is in `drivers/VB-CABLE`.
+
 ### 🔇 Mute the PC on disconnect
 
 Enable **Mute the PC when streaming ends** in Moonbeam. When the last audio capture session ends, Sunbeam follows that session’s preference and attempts to mute the default Windows playback device after restoring audio routing. It skips this step when external audio management is enabled.
@@ -97,6 +107,7 @@ Standard Moonlight clients support basic streaming. For remote Super Screen cont
 | On-demand video retransmission | — | ✅ |
 | Host and client diagnostics | — | ✅ |
 | Mute on disconnect | — | ✅ |
+| Phone microphone (VB-CABLE) and automatic keyboard | — | ✅ |
 
 This table describes the features supported by this fork. Older builds may include only some of them. Check the release notes before downloading.
 

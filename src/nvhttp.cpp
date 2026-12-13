@@ -1488,6 +1488,7 @@ namespace nvhttp {
     tree.put("root.SunshineNetworkFeedbackVersion", 1);
     tree.put("root.SunshineVideoRepairVersion", 1);
 #ifdef _WIN32
+    tree.put("root.SunshineStreamAssistVersion", 1);
     if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0) {
       tree.put("root.SunshineLocalUpdateVersion", 1);
       tree.put("root.SunshineLocalUpdateStatsVersion", 1);

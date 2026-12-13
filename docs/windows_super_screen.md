@@ -77,6 +77,21 @@ with the `.inf`, `.cat` and `.dll` extensions. CMake checks all four hashes. The
 shared keyboard and mouse driver and keeps it on uninstall. The MSI includes the Nonary client license
 and seeds `config/stream.live` only when absent. Keep using the outer EXE for driver installation.
 
+### Optional phone microphone for Windows x64
+
+The full x64 EXE includes the original [VB-CABLE Pack 46](https://vb-audio.com/Cable/) by default.
+For offline builds set `SUNBEAM_VBCABLE_ARCHIVE` to the standard ZIP. CMake checks its SHA-256.
+Set `SUNBEAM_PACKAGE_VBCABLE=OFF` to omit the driver. Keep the [donationware notice](../cmake/packaging/VB-CABLE.txt)
+and follow the [distribution terms](https://vb-audio.com/Services/licensing.htm). Paid variants are excluded.
+
+The outer bundle checks the standard VBAudioVACMME service registration. It skips an existing
+installation and runs the original x64 setup on a fresh machine. Restart Windows after driver setup.
+The MSI includes the original ZIP and license under `drivers/VB-CABLE` for manual repair.
+Uninstalling Sunbeam leaves the shared driver in place.
+
+Select the **system default** microphone in the receiving app. Keep normal speakers or headphones
+as the Windows playback default. If both cable endpoints are active and external audio management is off, the host temporarily selects **CABLE Output** for recording and communications. It writes phone audio only to **CABLE Input**. The final stream disconnect restores the original recording defaults unless the user changed them.
+
 Native Windows Release builds precompile the D3D11 shaders. Changes to installed HLSL files or their
 includes trigger compilation from source. The compact Windows x64 FFmpeg registry uses the matching
 build-deps source and bundled config. Set `SUNSHINE_COMPACT_FFMPEG=OFF` to use the full registry

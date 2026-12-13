@@ -38,6 +38,9 @@ extern "C" {
 #include "nvenc/stage_times.h"
 #include "platform/common.h"
 #include "stream.h"
+#ifdef _WIN32
+  #include "platform/windows/stream_assist.h"
+#endif
 #include "stream_diagnostics.h"
 #include "super_screen.h"
 #include "sync.h"
@@ -2939,6 +2942,9 @@ namespace video {
 
     // absolute mouse coordinates require that the dimensions of the screen are known
     ctx.touch_port_events->raise(make_port(disp, ctx.config));
+#ifdef _WIN32
+    stream::assist::display(ctx.channel_data, {disp->offset_x, disp->offset_y, disp->width, disp->height});
+#endif
 
     // Update client with our current HDR display state
     auto hdr_info = std::make_unique<hdr_info_raw_t>(false);
@@ -3218,6 +3224,9 @@ namespace video {
 
       // absolute mouse coordinates require that the dimensions of the screen are known
       touch_port_event->raise(make_port(display.get(), config));
+#ifdef _WIN32
+      stream::assist::display(channel_data, {display->offset_x, display->offset_y, display->width, display->height});
+#endif
 
       // Update client with our current HDR display state
       auto hdr_info = std::make_unique<hdr_info_raw_t>(false);

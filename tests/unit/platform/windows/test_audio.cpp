@@ -20,6 +20,7 @@
   // platform includes
   #include <audioclient.h>
   #include <endpointvolume.h>
+  #include <functiondiscoverykeys_devpkey.h>
   #include <mmdeviceapi.h>
   #include <mmreg.h>
   #include <propsys.h>
@@ -28,6 +29,7 @@
   #include "src/config.h"
   #include "src/platform/common.h"
   #include "src/platform/windows/audio_restore.h"
+  #include "src/platform/windows/stream_assist.h"
 
 namespace platf::audio::tests {
   std::vector<WAVEFORMATEXTENSIBLE> virtual_sink_waveformats(WORD channel_count);
@@ -71,18 +73,19 @@ namespace {
       return E_NOTIMPL;
     }
 
-    HRESULT STDMETHODCALLTYPE GetValue(REFPROPERTYKEY, PROPVARIANT *value) override {
-      if (friendly_name.empty()) {
+    HRESULT STDMETHODCALLTYPE GetValue(REFPROPERTYKEY key, PROPVARIANT *value) override {
+      const auto &name = !adapter.empty() && IsEqualPropertyKey(key, PKEY_DeviceInterface_FriendlyName) ? adapter : friendly_name;
+      if (name.empty()) {
         return E_NOTIMPL;
       }
 
-      const auto byte_count = (friendly_name.size() + 1) * sizeof(wchar_t);
+      const auto byte_count = (name.size() + 1) * sizeof(wchar_t);
       value->pwszVal = static_cast<wchar_t *>(CoTaskMemAlloc(byte_count));
       if (!value->pwszVal) {
         return E_OUTOFMEMORY;
       }
 
-      std::memcpy(value->pwszVal, friendly_name.c_str(), byte_count);
+      std::memcpy(value->pwszVal, name.c_str(), byte_count);
       value->vt = VT_LPWSTR;
       return S_OK;
     }
@@ -96,6 +99,7 @@ namespace {
     }
 
     std::wstring friendly_name;
+    std::wstring adapter;  ///< Optional adapter name distinct from the endpoint description.
   };
 
   /** @brief Endpoint volume recording actual WASAPI mute calls. */
@@ -321,13 +325,13 @@ namespace {
       return 1;
     }
 
-    HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(EDataFlow, DWORD, IMMDeviceCollection **devices) override {
+    HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(EDataFlow flow, DWORD, IMMDeviceCollection **devices) override {
       if (FAILED(enumeration_status)) {
         return enumeration_status;
       }
 
-      collection.AddRef();
-      *devices = &collection;
+      *devices = flow == eCapture && inputs ? inputs : &collection;
+      (*devices)->AddRef();
       return S_OK;
     }
 
@@ -378,6 +382,7 @@ namespace {
 
     fake_device_t device;
     fake_device_collection_t collection;
+    IMMDeviceCollection *inputs = nullptr;  ///< Separate capture endpoints for microphone routing tests.
     IMMDevice *default_endpoint = &device;
     IMMNotificationClient *notifications = nullptr;
     std::function<void()> on_default_lookup;
@@ -874,6 +879,106 @@ TEST(WindowsAudioTest, ExitMuteOnlyWritesWhenRequestedAndTargetsCurrentDefault) 
   EXPECT_TRUE(current.volume.muted);
   EXPECT_EQ(current.volume.writes, 1U);
   EXPECT_EQ(enumerator.device.volume.writes, 0U);
+}
+
+TEST_F(ExternalAudioTest, LeavesMicrophoneDefaultsToExternalRouter) {
+  EXPECT_FALSE(platf::audio::route_microphone());
+}
+
+TEST(WindowsAudioTest, MicrophoneSelectsRecordingIdOnlyWithBothCableEndpoints) {
+  fake_device_enumerator_t devices {L"playback-id", L"CABLE Input"};
+  fake_device_t mic {L"recording-id", L"CABLE Output"};
+  fake_device_collection_t inputs {mic};
+  devices.inputs = &inputs;
+  EXPECT_TRUE(stream::assist::cable_capture_id(&devices).empty());
+  mic.properties.adapter = L"VB-Audio Virtual Cable";
+  EXPECT_TRUE(stream::assist::cable_capture_id(&devices).empty());
+  devices.device.properties.adapter = mic.properties.adapter;
+  mic.get_id_failures = 1;
+  EXPECT_TRUE(stream::assist::cable_capture_id(&devices).empty());
+  EXPECT_EQ(stream::assist::cable_capture_id(&devices), L"recording-id");
+  EXPECT_EQ(devices.device.get_id_calls, 0);
+  devices.enumeration_status = E_FAIL;
+  EXPECT_TRUE(stream::assist::cable_capture_id(&devices).empty());
+}
+
+TEST(WindowsAudioTest, MicrophoneDefaultsAreSharedUntilTheLastStreamAndRespectManualChanges) {
+  platf::audio::microphone_routes_t<3> routes;
+  std::array<std::wstring, 3> devices {L"headset", L"desk", L"calls"};
+  auto read = [&](auto role) {
+    return devices[role];
+  };
+  auto write = [&](auto role, const auto &id) {
+    devices[role] = id;
+    return true;
+  };
+  auto retry = [] {
+    ADD_FAILURE() << "No retry expected";
+  };
+  ASSERT_TRUE(routes.connect(L"cable", read, write));
+  EXPECT_EQ(devices, (std::array<std::wstring, 3> {L"cable", L"cable", L"cable"}));
+  devices[1] = L"manual";
+  ASSERT_TRUE(routes.connect(L"cable", read, write));
+  EXPECT_TRUE(routes.disconnect(read, write, retry));
+  EXPECT_EQ(devices, (std::array<std::wstring, 3> {L"cable", L"manual", L"cable"}));
+  EXPECT_TRUE(routes.disconnect(read, write, retry));
+  EXPECT_EQ(devices, (std::array<std::wstring, 3> {L"headset", L"manual", L"calls"}));
+  EXPECT_TRUE(routes.disconnect(read, write, retry));
+}
+
+TEST(WindowsAudioTest, MissingMicrophoneOrPartialSwitchLeavesOriginalRolesIntact) {
+  platf::audio::microphone_routes_t<3> routes;
+  std::array<std::wstring, 3> devices {L"desk", L"", L"cable"};
+  auto read = [&](auto role) {
+    return devices[role];
+  };
+  int writes = 0;
+  auto write = [&](auto role, const auto &id) {
+    ++writes;
+    if (role == 1) {
+      return false;
+    }
+    devices[role] = id;
+    return true;
+  };
+  EXPECT_FALSE(routes.connect(L"", read, write));
+  EXPECT_FALSE(routes.connect(L"cable", read, write));
+  EXPECT_EQ(writes, 0);
+  devices[1] = L"calls";
+  EXPECT_FALSE(routes.connect(L"cable", read, write));
+  EXPECT_EQ(writes, 3);
+  EXPECT_EQ(devices, (std::array<std::wstring, 3> {L"desk", L"calls", L"cable"}));
+}
+
+TEST(WindowsAudioTest, MicrophoneRecoveryRetriesAndPreservesTheOriginalAcrossReconnects) {
+  platf::audio::microphone_routes_t<1> routes;
+  std::wstring device = L"desk";
+  auto read = [&](auto) {
+    return device;
+  };
+  bool available = true;
+  auto write = [&](auto, const auto &id) {
+    if (!available) {
+      return false;
+    }
+    device = id;
+    return true;
+  };
+  ASSERT_TRUE(routes.connect(L"cable", read, write));
+  available = false;
+  int retries = 0;
+  EXPECT_FALSE(routes.disconnect(read, write, [&] {
+    ++retries;
+  }));
+  EXPECT_EQ(retries, 2);
+  EXPECT_FALSE(routes.connect(L"cable", read, write));
+  available = true;
+  ASSERT_TRUE(routes.connect(L"cable", read, write));
+  available = false;
+  EXPECT_TRUE(routes.disconnect(read, write, [&] {
+    available = true;
+  }));
+  EXPECT_EQ(device, L"desk");
 }
 
 TEST(WindowsAudioTest, ExitRestoresDistinctRolesAndKeepsUserSwitch) {

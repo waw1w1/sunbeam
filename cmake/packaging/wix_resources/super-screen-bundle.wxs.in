@@ -1,4 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
      xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
   <Bundle Name="Sunbeam" Manufacturer="@SUNSHINE_PUBLISHER_NAME@"
           Version="@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@"
@@ -8,6 +9,11 @@
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
           LicenseUrl="https://github.com/waw1w1/sunbeam/blob/main/LICENSE" />
     </BootstrapperApplication>
+    @SUNBEAM_WIX_MIC@
+    <?ifdef IncludeMicrophone?>
+    <util:RegistrySearch Id="StandardVbCable" Variable="VbCableInstalled" Root="HKLM" Bitness="always64"
+        Key="SYSTEM\CurrentControlSet\Services\VBAudioVACMME" Result="exists" />
+    <?endif?>
     <Chain>
       <!-- Burn stages the signed driver on the user's elevated desktop, before the MSI service takes over. -->
       <ExePackage Id="StageDisplayDriver" SourceFile="@CMAKE_BINARY_DIR@/tools/sunshine-mtt-setup.exe"
@@ -33,6 +39,16 @@
         <Payload SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepad.cat" />
         <Payload SourceFile="@SUNSHINE_VHF_PAYLOAD_DIR@/VibeshineVhfGamepad.dll" />
       </ExePackage>
+      <?endif?>
+      <?ifdef IncludeMicrophone?>
+      <!-- Preserve a shared installation across host upgrades and uninstall. -->
+      <ExePackage Id="StandardVbCableDriver" SourceFile="@VBCABLE_DIR@/VBCABLE_Setup_x64.exe"
+          DisplayName="VB-CABLE by VB-Audio (donationware, www.vb-cable.com)"
+          PerMachine="yes" Permanent="yes" Vital="yes" DetectCondition="VbCableInstalled"
+          InstallArguments="-i -h">
+        <ExitCode Value="0" Behavior="scheduleReboot" />
+        <ExitCode Value="3010" Behavior="scheduleReboot" />
+@VBCABLE_PAYLOADS@      </ExePackage>
       <?endif?>
       <MsiPackage Id="Sunshine" SourceFile="@CPACK_PACKAGE_DIRECTORY@/Sunshine-SuperScreen.msi" Vital="yes" />
     </Chain>

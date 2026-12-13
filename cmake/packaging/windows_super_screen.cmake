@@ -49,6 +49,41 @@ if(SUNSHINE_VHF_PAYLOAD_DIR)
     set(SUNSHINE_WIX_VHF "<?define IncludeVhf = 1?>")
 endif()
 
+# Keep the complete, unmodified standard VB-CABLE package. The paid variants are not redistributable.
+option(SUNBEAM_PACKAGE_VBCABLE "Include the shared VB-CABLE microphone driver in the offline bundle" ON)
+set(SUNBEAM_WIX_MIC "")
+set(VBCABLE_PAYLOADS "")
+if(SUNBEAM_PACKAGE_VBCABLE)
+    set(_vb_file "VBCABLE_Driver_Pack46.zip")
+    set(SUNBEAM_VBCABLE_ARCHIVE "${CMAKE_BINARY_DIR}/_deps/${_vb_file}" CACHE FILEPATH "Original VB-CABLE Pack 46")
+    set(_vb_hash "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90")
+    if(NOT EXISTS "${SUNBEAM_VBCABLE_ARCHIVE}")
+        file(DOWNLOAD "https://download.vb-audio.com/Download_CABLE/${_vb_file}" "${SUNBEAM_VBCABLE_ARCHIVE}"
+                EXPECTED_HASH "SHA256=${_vb_hash}" TLS_VERIFY ON)
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SUNBEAM_VBCABLE_ARCHIVE}")
+    file(SHA256 "${SUNBEAM_VBCABLE_ARCHIVE}" _vb_actual)
+    if(NOT _vb_actual STREQUAL _vb_hash)
+        message(FATAL_ERROR "Unexpected VB-CABLE archive. Use the original standard Pack 46.")
+    endif()
+    set(VBCABLE_DIR "${CMAKE_BINARY_DIR}/_deps/vbcable-46")
+    file(ARCHIVE_EXTRACT  # cmake-lint: disable=E1126
+            INPUT "${SUNBEAM_VBCABLE_ARCHIVE}" DESTINATION "${VBCABLE_DIR}")
+    # Use only members of the verified archive, excluding unrelated local files.
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E tar tf "${SUNBEAM_VBCABLE_ARCHIVE}"
+            OUTPUT_VARIABLE _vb_members OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    string(REPLACE "\n" ";" _vb_members "${_vb_members}")
+    foreach(member IN LISTS _vb_members)
+        if(NOT member STREQUAL "VBCABLE_Setup_x64.exe")
+            string(APPEND VBCABLE_PAYLOADS "        <Payload SourceFile=\"${VBCABLE_DIR}/${member}\" />\n")
+        endif()
+    endforeach()
+    install(FILES "${SUNBEAM_VBCABLE_ARCHIVE}" DESTINATION "drivers/VB-CABLE" RENAME "${_vb_file}" COMPONENT application)
+    install(FILES "${CMAKE_CURRENT_LIST_DIR}/VB-CABLE.txt" "${VBCABLE_DIR}/readme.txt"
+            DESTINATION "drivers/VB-CABLE" COMPONENT application)
+    set(SUNBEAM_WIX_MIC "<?define IncludeMicrophone = 1?>")
+endif()
+
 configure_file("${CMAKE_CURRENT_LIST_DIR}/wix_resources/super-screen-bundle.wxs.in"
         "${CMAKE_BINARY_DIR}/super-screen-bundle.wxs" @ONLY)
 add_custom_target(super-screen-installer
@@ -56,7 +91,7 @@ add_custom_target(super-screen-installer
         COMMAND "${CMAKE_CPACK_COMMAND}" -G WIX -D CPACK_PACKAGE_FILE_NAME=Sunshine-SuperScreen
                 -D "CPACK_PACKAGE_VERSION=${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}"
         COMMAND "${CMAKE_BINARY_DIR}/.wix/wix.exe" build -arch x64 -ext WixToolset.Bal.wixext
-                -out "${CPACK_PACKAGE_DIRECTORY}/Sunbeam-Windows-AMD64-SuperScreen-Setup.exe"
+                -ext WixToolset.Util.wixext -out "${CPACK_PACKAGE_DIRECTORY}/Sunbeam-Windows-AMD64-SuperScreen-Setup.exe"
                 "${CMAKE_BINARY_DIR}/super-screen-bundle.wxs"
         DEPENDS sunshine web-ui sunshine-mtt-setup audio-info dxgi-info sunshinesvc
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"

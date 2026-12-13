@@ -1,0 +1,14 @@
+VB-CABLE Virtual Audio Device by VB-Audio
+https://www.vb-cable.com/
+
+VB-CABLE is donationware. All contributions are welcome.
+Donate or purchase a license at https://vb-audio.com/Cable/
+Distribution and professional licensing terms: https://vb-audio.com/Services/licensing.htm
+
+The Sunbeam installer includes the original standard VB-CABLE Driver Pack 46.
+See readme.txt for the author's license. The driver is separate from Sunbeam
+and remains installed when Sunbeam is removed.
+
+Restart Windows after driver installation. Choose CABLE Output as the
+microphone in your voice app. Keep your normal speakers as the default
+playback device. Sunbeam sends the phone audio to CABLE Input.

@@ -33,6 +33,7 @@
 #include "platform/common.h"
 #ifdef _WIN32
   #include "platform/windows/control_wake.h"
+  #include "platform/windows/stream_assist.h"
 #endif
 #include "process.h"
 #include "stream.h"
@@ -433,8 +434,9 @@ namespace stream {
      * @brief Visit each active control server session.
      *
      * @param interactive Whether a renderer is ready for low-latency desktop updates.
+     * @param awaiting_focus Whether a click or microphone setup is awaiting a reply.
      */
-    void iterate(bool interactive);
+    void iterate(bool interactive, bool awaiting_focus);
 
     /**
      * @brief Call the handler for a given control stream message.
@@ -521,6 +523,9 @@ namespace stream {
     video_pacing_t pacing;  ///< Independent video pacing for this client.
     video_repair_t repair;  ///< Short-lived packet cache scoped to this connection.
     adaptation_t adaptation;  ///< Per-client link observations and parity budget.
+#ifdef _WIN32
+    std::unique_ptr<assist::session_t> assistant;  ///< Optional encrypted Moonbeam microphone and focus channel.
+#endif
     std::unique_ptr<local_update_channel_t> overlays;  ///< Optional V2 session mailbox, owned until both workers exit.
     std::atomic<std::uint64_t> video_bytes {0};  ///< UDP payload including parity and repairs for idle reporting.
     std::atomic<bool> compact_av1 {false};  ///< A negotiated Moonbeam receiver can restore omitted FEC tail zeros.
@@ -840,9 +845,9 @@ namespace stream {
     }
   }
 
-  void control_server_t::iterate(bool interactive) {
+  void control_server_t::iterate(bool interactive, bool awaiting_focus) {
     ENetEvent event;
-    enet_uint32 timeout = interactive ? 1 : 150;
+    enet_uint32 timeout = interactive ? 1 : (awaiting_focus ? 8 : 150);
 #ifdef _WIN32
     if (interactive && wake) {
       timeout = 0;
@@ -1311,6 +1316,21 @@ namespace stream {
     return true;
   }
 
+#ifdef _WIN32
+  /** @brief Return the latest asynchronous focus or microphone status on reliable channel zero. */
+  static void send_assist_status(session_t *session) {
+    if (session->assistant) {
+      if (auto reply = session->assistant->poll()) {
+        std::array<std::uint8_t, sizeof(control_header_v2) + 16> message {};
+        boost::endian::store_little_u16(message.data(), assist::status);
+        boost::endian::store_little_u16(message.data() + 2, reply->size());
+        std::copy(reply->begin(), reply->end(), message.begin() + sizeof(control_header_v2));
+        std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(message)) + crypto::cipher::tag_size> encrypted;
+        session->broadcast_ref->control_server.send(encode_control(session, util::view(message), encrypted), session->control.peer);
+      }
+    }
+  }
+#endif
   /**
    * @brief Run the broadcast control-channel worker thread.
    *
@@ -1320,6 +1340,19 @@ namespace stream {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
+
+#ifdef _WIN32
+    server->map(assist::settings, [](session_t *session, const std::string_view &payload) {
+      if (session->assistant) {
+        session->assistant->configure(payload, config::input.keyboard);
+      }
+    });
+    server->map(assist::audio, [](session_t *session, const std::string_view &payload) {
+      if (session->assistant) {
+        session->assistant->receive(payload);
+      }
+    });
+#endif
 
     // Protocol 13 is dispatched only after control channel authentication.
     server->map(video_repair_t::type, [](session_t *session, const std::string_view &payload) {
@@ -1589,6 +1622,7 @@ namespace stream {
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
       bool servicing_overlays = false;
+      bool awaiting_focus = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1656,6 +1690,10 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+#ifdef _WIN32
+            send_assist_status(session);
+            awaiting_focus |= session->assistant && session->assistant->pending();
+#endif
             if (session->overlays) {
               servicing_overlays |= session->overlays->service(local_update_channel_t::clock::now(), session->control.peer->roundTripTime, [session](std::string_view body) {
                 return send_local_update(session, body);
@@ -1675,7 +1713,7 @@ namespace stream {
 
       // The encoder produces overlays independently of incoming input. Keep the original
       // wait for clients without a live renderer, including all legacy Moonlight clients.
-      server->iterate(servicing_overlays);
+      server->iterate(servicing_overlays, awaiting_focus);
     }
 
     // Let all remaining connections know the server is shutting down
@@ -2662,6 +2700,14 @@ namespace stream {
     audio::capture(session->mail, session->config.audio, session);
   }
 
+#ifdef _WIN32
+  void assist::display(stream::session_t *session, screen_t screen) {
+    if (session && session->assistant) {
+      session->assistant->display(screen);
+    }
+  }
+#endif
+
   namespace session {
     std::atomic_uint running_sessions;  ///< Running sessions.
 
@@ -2843,6 +2889,9 @@ namespace stream {
 
       session->config = config;
 #ifdef _WIN32
+      if (config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+        session->assistant = std::make_unique<assist::session_t>();
+      }
       if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0 && config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
         session->overlays = std::make_unique<local_update_channel_t>(config.monitor.width, config.monitor.height, config.packetsize, config.monitor.bitrate, config.monitor.framerate, config::stream.auto_fec ? &session->adaptation.budget : nullptr);
       }

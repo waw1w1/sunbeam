@@ -12,6 +12,7 @@
 #include <format>
 #include <functional>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "stream_assist.h"
 #include "utf_utils.h"
 
 // Must be the last included file
@@ -1240,17 +1242,17 @@ namespace platf::audio {
       return success ? 0 : -1;
     }
 
-    /** @brief Read the endpoint ID for one default Windows render role. */
-    std::wstring role_id(size_t role) {
+    /** @brief Read the endpoint ID for one Windows playback or recording role. */
+    std::wstring role_id(size_t role, EDataFlow flow = eRender) {
       device_t device;
       wstring_t id;
-      if (SUCCEEDED(device_enum->GetDefaultAudioEndpoint(eRender, static_cast<ERole>(role), &device)) && SUCCEEDED(device->GetId(&id))) {
+      if (SUCCEEDED(device_enum->GetDefaultAudioEndpoint(flow, static_cast<ERole>(role), &device)) && device && SUCCEEDED(device->GetId(&id)) && id) {
         return id.get();
       }
       return {};
     }
 
-    /** @brief Assign one Windows render role without changing endpoint visibility or volume. */
+    /** @brief Assign one playback or recording role without changing endpoint visibility or volume. */
     bool set_role(size_t role, const std::wstring &id) {
       auto status = policy->SetDefaultEndpoint(id.c_str(), static_cast<ERole>(role));
       if (FAILED(status)) {
@@ -1525,6 +1527,63 @@ namespace platf::audio {
     audio::device_enum_t device_enum;  ///< Device enumerator used to query and watch audio endpoints.
     std::string assigned_sink;  ///< Sink assigned while Sunshine captures host audio, captured directly by the microphone.
   };
+
+  namespace {
+    /** @brief Keep COM objects local to each worker while sharing only the original endpoint IDs. */
+    struct microphone_route_t final: platf::deinit_t {
+      co_init_t apartment;  ///< Outlives the worker's audio interfaces.
+      audio_control_t control;  ///< Independent of the host's loopback capture and mixer.
+      inline static microphone_routes_t<ERole_enum_count> routes;  ///< Shared across stream workers.
+      bool joined = false;  ///< This worker holds a reference to the temporary recording defaults.
+
+      /** @brief Select CABLE Output for applications using Windows default microphones. */
+      bool connect() {
+        if (control.init() || !control.policy) {
+          return false;
+        }
+        const auto id = stream::assist::cable_capture_id(control.device_enum.get());
+        if (id.empty()) {
+          return false;
+        }
+        joined = routes.connect(id, [this](auto role) {
+          return control.role_id(role, eCapture);
+        },
+                                [this](auto role, const auto &endpoint) {
+                                  return control.set_role(role, endpoint);
+                                });
+        if (!joined) {
+          BOOST_LOG(warning) << "Couldn't switch Windows microphone defaults to CABLE Output";
+        }
+        return joined;
+      }
+
+      /** @brief Restore owned microphone roles before the session waits for display recovery. */
+      ~microphone_route_t() override {
+        if (joined && !routes.disconnect([this](auto role) {
+              return control.role_id(role, eCapture);
+            },
+                                         [this](auto role, const auto &endpoint) {
+                                           return control.set_role(role, endpoint);
+                                         },
+                                         [] {
+                                           std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                         })) {
+          BOOST_LOG(warning) << "Couldn't restore all previous Windows microphone defaults";
+        }
+      }
+    };
+  }  // namespace
+
+  std::unique_ptr<platf::deinit_t> route_microphone() {
+    if (config::audio.external_audio) {
+      return nullptr;
+    }
+    auto route = std::make_unique<microphone_route_t>();
+    if (!route->connect()) {
+      return nullptr;
+    }
+    return route;
+  }
 
   bool finish_capture(platf::audio_control_t &control, bool mute) {
     return static_cast<audio_control_t &>(control).finish(mute);

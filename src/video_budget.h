@@ -87,6 +87,12 @@ namespace stream {
       return true;
     }
 
+    /** @brief Return an unsent reservation without exceeding the current burst limit. */
+    void refund(size_t bytes) {
+      std::lock_guard lock(mutex);
+      balance = std::min(ceiling, balance + bytes);
+    }
+
   private:
     /** @brief Ignore reordered timestamps and discard idle credit above the short burst cap. */
     void refill(clock::time_point now) {

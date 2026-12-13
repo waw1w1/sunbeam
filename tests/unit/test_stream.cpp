@@ -23,10 +23,12 @@
 
 // local includes
 #include <src/network.h>
+#include <src/stream_client_feedback.h>
+
 #ifdef _WIN32
+  // local includes
   #include <src/platform/windows/control_wake.h>
 #endif
-#include <src/stream_client_feedback.h>
 
 namespace stream {
   void concat_and_insert(uint64_t insert_size, uint64_t slice_size, std::string_view data1, std::string_view data2, std::vector<uint8_t> &result);

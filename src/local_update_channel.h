@@ -139,6 +139,7 @@ namespace stream {
       }
       if (status == 3) {
         // A surface may already have changed dimensions or disappeared.
+        cancel_pending();
         ready_until = {};
         recheck.reset();
         last_mixed = stats.interleaved;
@@ -295,6 +296,7 @@ namespace stream {
     /** @brief Stop retransmission when the encoder or its capture device is replaced. Retain the session serial. */
     void retire() {
       std::lock_guard lock(mutex);
+      cancel_pending();
       base = 0;
       ready_until = {};
       smooth_until = {};
@@ -308,10 +310,11 @@ namespace stream {
     /** @brief Supply a confirmed reference and byte estimate without waiting for a newer acknowledgment. */
     update_t::mode_e prepare(clock::time_point now, update_t *update = nullptr) {
       std::lock_guard lock(mutex);
+      const bool active = available(now) && (protocol >= 2 || now >= video_only_until);
       if (update) {
-        update->adaptive = protocol >= 2;
-        update->patterns = protocol == 3;
-        update->interleaved = protocol == 3 && !base && now < smooth_until && now >= defer_mixing && now >= busy_until;
+        update->adaptive = active && protocol >= 2;
+        update->patterns = active && protocol == 3;
+        update->interleaved = update->patterns && !base && now < smooth_until && now >= defer_mixing && now >= busy_until;
         update->pattern_count = 0;
         update->changed_pixels = 0;
         update->background = 0;
@@ -319,7 +322,7 @@ namespace stream {
         update->reference = base && drawn && update->serial - acknowledged <= update_t::history ? acknowledged : 0;
         update->budget = allowance(now);
       }
-      if (!available(now) || (protocol < 2 && now < video_only_until)) {
+      if (!active) {
         return update_t::mode_e::off;
       }
       return base ? update_t::mode_e::extend : update_t::mode_e::start;
@@ -338,10 +341,13 @@ namespace stream {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
       const bool lost = base && !available(now);
-      if (!lost && !recovery && frame && (!base || (base == frame && !latest.interleaved))) {
-        if (base && change == video::change_e::unchanged) {
-          return decision_e::hold;
-        }
+      const bool eligible = !lost && !recovery && frame && (!base || (base == frame && !latest.interleaved));
+      if (eligible && base && change == video::change_e::unchanged) {
+        return decision_e::hold;
+      }
+      // Both a replacement drawing and a return to video discard the queued snapshot.
+      cancel_pending();
+      if (eligible) {
         if (update.mode == (base ? update_t::mode_e::extend : update_t::mode_e::start) && available(now) && admit(update, change, now)) {
           oversize = 0;
           if (!base || acknowledged == sequence) {
@@ -438,6 +444,7 @@ namespace stream {
         deadline = std::max(45ms, rtt + 30ms);
       }
       sent = sequence;
+      reserved = 0;  // The control thread owns this transmission even while the mutex is released.
       last_send = now;
       // The encoder may publish the next snapshot while ENet encrypts and queues this one.
       // A failed, already superseded transmission must not invalidate the new snapshot.
@@ -486,6 +493,27 @@ namespace stream {
       return now < busy_until ? bytes / 2 : bytes;
     }
 
+    /** @brief Charge only the snapshot waiting for its first send. Retries are charged separately. */
+    bool reserve(clock::time_point now, unsigned bytes) {
+      if (!credit) {
+        return true;
+      }
+      if (!credit->repair(now, bytes)) {
+        ++stats.credit_denied;
+        return false;
+      }
+      reserved = bytes;
+      return true;
+    }
+
+    /** @brief Release unused credit before replacing the mailbox contents, under the channel mutex. */
+    void cancel_pending() {
+      if (reserved) {
+        credit->refund(reserved);
+        reserved = 0;
+      }
+    }
+
     /** @brief Reserve the complete transmission before suppressing video. Never send half a budget. */
     bool admit(const update_t &update, video::change_e change, clock::time_point now) {
       if (protocol >= 2) {
@@ -501,8 +529,7 @@ namespace stream {
           ++stats.costly;
           return false;
         }
-        if (credit && !credit->repair(now, cost)) {
-          ++stats.credit_denied;
+        if (!reserve(now, cost)) {
           return false;
         }
         stats.broad += change == video::change_e::full;
@@ -511,7 +538,7 @@ namespace stream {
         return true;
       }
       return !update.adaptive && change == video::change_e::local && update.size >= update_t::header && update.size <= limit &&
-             (!credit || credit->repair(now, update.size + overhead));
+             reserve(now, update.size + overhead);
     }
 
     /** @brief A stream of unacknowledged changes cannot postpone recovery indefinitely. */
@@ -547,6 +574,7 @@ namespace stream {
     std::mutex mutex;  ///< Serializes renderer reports with the two producers of transport work.
     const std::uint32_t width, height;  ///< Expected visible dimensions.
     video_budget_t *const credit;  ///< Session-owned transport credit, when automatic protection is enabled.
+    unsigned reserved = 0;  ///< Unsent first transmission, including all fragments and parity.
     unsigned protocol = 0;  ///< Renderer version selected by the first valid READY.
     unsigned frame_budget = 0, video_cost = 0;  ///< Negotiated wire cap and moving average of non-key pictures.
     clock::time_point protect_until {}, busy_until {};  ///< Fresh loss reports and pressure on the renderer or link.

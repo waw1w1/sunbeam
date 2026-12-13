@@ -1248,6 +1248,69 @@ namespace {
     EXPECT_EQ(update.reference, 0u);
   }
 
+  /** @brief A single snapshot's credit can be reused until the control thread takes ownership. */
+  TEST(LocalUpdates, RefundsOnlyUnsentSnapshots) {
+    const auto now = overlay_t::clock::time_point {30s};
+    for (const bool adaptive : {false, true}) {
+      stream::video_budget_t credit;
+      overlay_t channel(65, 33, 1392, 33962, 120, &credit);
+      ASSERT_TRUE(channel.accept(adaptive ? adaptive_status(1) : overlay_status(1), now));
+      auto update = clear_update();
+      if (adaptive) {
+        update.size = update.adaptive_header + 900;
+        channel.observe_video(4000, true, false, now);
+      }
+      const auto cost = adaptive ? stream::local_update_fragments_t::plan(update.size, 1100, true).wire() : update.size + overlay_t::overhead;
+      // 800 kbps at 100 fps gives a two-frame credit ceiling of 2000 bytes.
+      credit.frame(now, 800, 100, 2000 - cost, 1, 0, [](int) {
+        return std::optional<unsigned> {};
+      });
+      const auto queue = [&] {
+        update.mode = channel.prepare(now, &update);
+        return channel.submit(now, 101, video::change_e::local, update, false);
+      };
+      ASSERT_EQ(queue(), decision_e::patch);
+      EXPECT_EQ(channel.submit(now, 101, video::change_e::unchanged, {}, false), decision_e::hold);
+      EXPECT_FALSE(credit.repair(now, 1));
+      ASSERT_EQ(queue(), decision_e::patch);
+      EXPECT_EQ(channel.counters().coalesced, 1u);
+      EXPECT_EQ(channel.submit(now, 101, video::change_e::unchanged, {}, true), decision_e::restore);
+      ASSERT_EQ(queue(), decision_e::patch);
+      channel.retire();
+      ASSERT_TRUE(channel.accept(adaptive ? adaptive_status(1) : overlay_status(1), now));
+      ASSERT_EQ(queue(), decision_e::patch);
+      ASSERT_TRUE(channel.service(now, 5, [&](auto) {
+        channel.retire();
+        EXPECT_FALSE(credit.repair(now, 1));
+        return true;
+      }));
+      EXPECT_FALSE(credit.repair(now, 1));
+    }
+  }
+
+  /** @brief A stale or reset renderer must restore motion bypass even when reusing the same request. */
+  TEST(LocalUpdates, DisablesAdaptiveComparisonUntilRendererReturns) {
+    const auto now = overlay_t::clock::time_point {30s};
+    overlay_t channel(65, 33, 1392, 33962, 120);
+    video::local_update_t update;
+    const auto ready = feedback_packet({3, 1, 0, 101, 65, 33}).substr(0, 24);
+    ASSERT_TRUE(channel.accept(ready, now));
+    ASSERT_EQ(channel.prepare(now, &update), mode_e::start);
+    EXPECT_TRUE(update.adaptive);
+    EXPECT_TRUE(update.patterns);
+    EXPECT_EQ(channel.prepare(now + 2500ms, &update), mode_e::off);
+    EXPECT_FALSE(update.adaptive);
+    EXPECT_FALSE(update.patterns);
+    ASSERT_TRUE(channel.accept(ready, now + 3s));
+    EXPECT_EQ(channel.prepare(now + 3s, &update), mode_e::start);
+    EXPECT_TRUE(update.adaptive);
+    ASSERT_TRUE(channel.accept(feedback_packet({3, 3, 0, 0, 0, 0}).substr(0, 24), now + 3s));
+    EXPECT_EQ(channel.prepare(now + 3s, &update), mode_e::off);
+    EXPECT_FALSE(update.adaptive);
+    EXPECT_FALSE(update.patterns);
+    EXPECT_FALSE(update.interleaved);
+  }
+
   /** @brief Prefer video when it costs less, without a tile cooldown or consuming unearned FEC credit. */
   TEST(LocalUpdates, AdaptiveReevaluatesEveryCaptureAndSharesTheTransportBudget) {
     using enum video::change_e;

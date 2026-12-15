@@ -34,40 +34,92 @@ namespace stream::assist {
     int y;  ///< Top edge relative to the virtual desktop.
     int width;  ///< Captured width in pixels.
     int height;  ///< Captured height in pixels.
-    /** @brief Convert the caret bottom to ten-thousandths of the captured display height. */
+    /**
+     * @brief Convert the caret bottom to ten-thousandths of the captured display height.
+     *
+     * @param left Caret left edge in desktop pixels.
+     * @param bottom Caret bottom edge in desktop pixels.
+     * @return Position from 1 to 10000, or zero outside the captured display.
+     */
     std::uint32_t position(int left, int bottom) const;
   };
 
-  /** @brief Publish fresh capture bounds from either video capture path. */
+  /**
+   * @brief Publish fresh capture bounds from either video capture path.
+   *
+   * @param session Stream that owns the control channel.
+   * @param screen Current capture rectangle in desktop pixels.
+   */
   void display(stream::session_t *session, screen_t screen);
 
-  /** @brief Decode one validated microphone packet without referring to earlier audio. */
+  /**
+   * @brief Decode one validated microphone packet without referring to earlier audio.
+   *
+   * @param packet Independent IMA block and header.
+   * @param samples Receives 20 ms of mono PCM.
+   * @return True if the packet was valid and decoded.
+   */
   bool decode(std::string_view packet, samples_t &samples);
 
-  /** @brief Match the standard VB-CABLE endpoint for a capture or render device. */
+  /**
+   * @brief Match the standard VB-CABLE endpoint for a capture or render device.
+   *
+   * @param adapter Audio adapter name.
+   * @param endpoint Endpoint name.
+   * @param capture Select the recording side instead of playback.
+   * @return True for the requested side of standard VB-CABLE.
+   */
   bool cable(std::wstring_view adapter, std::wstring_view endpoint, bool capture = false);
 
-  /** @brief Resolve the recording endpoint only when both sides of standard VB-CABLE are active. */
+  /**
+   * @brief Resolve the recording endpoint only when both sides of standard VB-CABLE are active.
+   *
+   * @param devices Windows endpoint enumerator.
+   * @return Recording endpoint ID, or an empty string if either side is unavailable.
+   */
   std::wstring cable_capture_id(IMMDeviceEnumerator *devices);
 
-  /** @brief Recognize the foreground chat executable by its complete basename. */
+  /**
+   * @brief Recognize the foreground chat executable by its complete basename.
+   *
+   * @param name Foreground executable basename.
+   * @return True for a supported QQ or WeChat process.
+   */
   bool chat_application(std::wstring_view name);
 
-  /** @brief Match editor class tokens reported by Chromium and Weixin accessibility providers. */
+  /**
+   * @brief Match editor class tokens reported by Chromium and Weixin accessibility providers.
+   *
+   * @param classes Space-separated accessibility class names.
+   * @return True when a known message editor is present.
+   */
   bool chat_editor(std::wstring_view classes);
 
   /** @brief Keep up to 60 ms of fresh audio for one microphone activation. */
   class microphone_queue_t {
   public:
-    /** @brief Accept independent blocks in ascending sequence order, allowing wraparound. */
+    /**
+     * @brief Accept independent blocks in ascending sequence order, allowing wraparound.
+     *
+     * @param packet Microphone packet with a sequence number.
+     * @return True if the queue accepted the block.
+     */
     bool push(std::string_view packet);
 
-    /** @brief Return whether the render worker should wait for another packet. */
+    /**
+     * @brief Return whether the render worker should wait for another packet.
+     *
+     * @return True if no decoded block is waiting.
+     */
     bool empty() const {
       return frames.empty();
     }
 
-    /** @brief Consume the oldest available frame from a nonempty queue. */
+    /**
+     * @brief Consume the oldest available frame from a nonempty queue.
+     *
+     * @return The decoded block removed from the front of the queue.
+     */
     samples_t pop();
 
   private:
@@ -80,15 +132,36 @@ namespace stream::assist {
   public:
     /** @brief Cancel workers and discard queued audio before stream teardown. */
     ~session_t();
-    /** @brief Update the capture bounds on display changes. */
+    /**
+     * @brief Update the capture bounds on display changes.
+     *
+     * @param screen Current capture rectangle in desktop pixels.
+     */
     void display(screen_t screen);
-    /** @brief Apply a versioned request from the encrypted control channel. */
+    /**
+     * @brief Apply a versioned request from the encrypted control channel.
+     *
+     * @param packet Client feature settings and tap identifier.
+     * @param keyboard Whether the host accepts keyboard input.
+     */
     void configure(std::string_view packet, bool keyboard);
-    /** @brief Enqueue only valid, newer packets while a virtual cable is open. */
+    /**
+     * @brief Enqueue only valid, newer packets while a virtual cable is open.
+     *
+     * @param packet Microphone payload received on the control channel.
+     */
     void receive(std::string_view packet);
-    /** @brief Request a shorter network wait only while a worker is preparing a response. */
+    /**
+     * @brief Request a shorter network wait only while a worker is preparing a response.
+     *
+     * @return True while a response is in progress.
+     */
     bool pending();
-    /** @brief Collect responses for reliable transmission by the control thread. */
+    /**
+     * @brief Collect responses for reliable transmission by the control thread.
+     *
+     * @return A pending status message, or no value if no update is ready.
+     */
     std::optional<std::array<std::uint8_t, 16>> poll();
 
   private:

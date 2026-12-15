@@ -57,7 +57,12 @@ namespace nvenc {
     virtual void set_rate_percent(unsigned) {
     }
 
-    /** @brief Account for a drawing between pictures without changing capture or presentation timing. */
+    /**
+     * @brief Account for a drawing between pictures without changing capture or presentation timing.
+     *
+     * @param mixed Whether a local drawing replaces one video submission.
+     * @return True if the encoder accepts the requested cadence.
+     */
     virtual bool set_mixed_cadence(bool mixed) {
       return !mixed;
     }

@@ -15,7 +15,12 @@ namespace platf {
   /** @brief Wake a single ENet owner from another thread without touching the peer or cipher. */
   class control_wake_t {
   public:
-    /** @brief Bind once, before workers start. The nonblocking socket must outlive all waits. */
+    /**
+     * @brief Bind once, before workers start. The nonblocking socket must outlive all waits.
+     *
+     * @param socket Nonblocking socket used by the control worker.
+     * @return True when both wake events are ready.
+     */
     bool init(SOCKET socket) {
       input.reset(WSACreateEvent());
       work.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
@@ -39,7 +44,12 @@ namespace platf {
       return work != nullptr;
     }
 
-    /** @brief Wait for a queued update or socket input. Return false on a timeout or wait failure. */
+    /**
+     * @brief Wait for a queued update or socket input. Return false on a timeout or wait failure.
+     *
+     * @param socket Socket registered during initialization.
+     * @return True when a producer or the socket signals work.
+     */
     bool wait(SOCKET socket) {
       HANDLE events[] {work.get(), input.get()};
       const auto status = WaitForMultipleObjects(2, events, FALSE, 8);

@@ -11,6 +11,7 @@
   #include <array>
   #include <cstdint>
   #include <cstring>
+  #include <utility>
   #include <vector>
 
   // local includes
@@ -327,6 +328,75 @@ TEST(WindowsRamCaptureTest, CompositesCursorAfterRotation) {
     ASSERT_EQ(capture.snapshot(image, false), platf::capture_e::ok);
     EXPECT_EQ(read_pixel(*image, 1, 1), orientation.pixels[orientation.width + 1]);
   }
+}
+
+/**
+ * @brief WGC already presents an upright image. Exercise the shared staging code with raw HDR pixels.
+ */
+TEST(WindowsRamCaptureTest, PreservesFp16BytesAndUnmapsAfterImageCreationFails) {
+  platf::dxgi::display_wgc_ram_t display;
+  ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &display.device, nullptr, &display.device_ctx), S_OK);
+  display.width = 3;
+  display.height = 2;
+  display.capture_format = DXGI_FORMAT_UNKNOWN;
+  constexpr std::array<std::uint64_t, 6> pixels {
+    0x3c003c003c003c00ULL,
+    0x3c00000038004000ULL,
+    0x3c00480038000000ULL,
+    0x3c0038003c004800ULL,
+    0x3c00bc0034000000ULL,
+    0x3c0048003c003c00ULL,
+  };
+  const D3D11_SUBRESOURCE_DATA data {pixels.data(), 3 * sizeof(std::uint64_t), 0};
+  D3D11_TEXTURE2D_DESC desc {};
+  desc.Width = display.width;
+  desc.Height = display.height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  desc.SampleDesc.Count = 1;
+  platf::dxgi::texture2d_t src;
+  ASSERT_EQ(display.device->CreateTexture2D(&desc, &data, &src), S_OK);
+  EXPECT_EQ(display.stage_frame(src.get(), 0, 2, true), platf::capture_e::capture_error);
+  ASSERT_EQ(display.stage_frame(src.get(), 3, 2, true), platf::capture_e::ok);
+  EXPECT_EQ(display.capture_format, desc.Format);
+  auto image = display.alloc_img();
+
+  display.capture_format = DXGI_FORMAT_UNKNOWN;
+  EXPECT_EQ(display.read_frame(*image, DXGI_MODE_ROTATION_IDENTITY), platf::capture_e::capture_error);
+  EXPECT_EQ(display.img_info.pData, nullptr);
+  EXPECT_EQ(display.stage_frame(src.get(), 3, 2, false), platf::capture_e::reinit);
+  display.capture_format = desc.Format;
+  ASSERT_EQ(display.stage_frame(src.get(), 3, 2, false), platf::capture_e::ok);
+  ASSERT_EQ(display.read_frame(*image, DXGI_MODE_ROTATION_IDENTITY), platf::capture_e::ok);
+  EXPECT_EQ(display.img_info.pData, nullptr);
+  EXPECT_EQ(image->pixel_pitch, 8);
+  EXPECT_EQ(image->row_pitch, 24);
+  EXPECT_EQ(std::memcmp(image->data, pixels.data(), sizeof(pixels)), 0);
+
+  // A default-usage texture cannot be mapped for CPU reads.
+  display.texture = std::move(src);
+  EXPECT_EQ(display.read_frame(*image, DXGI_MODE_ROTATION_IDENTITY), platf::capture_e::capture_error);
+}
+
+/**
+ * @brief A resource recreated as a different texture type cannot be copied as a desktop frame.
+ */
+TEST(WindowsRamCaptureTest, RejectsAResourceThatIsNotADesktopSurface) {
+  ram_capture_t capture;
+  ASSERT_NO_FATAL_FAILURE(capture.initialize(rotation_cases[1]));
+  D3D11_TEXTURE1D_DESC desc {};
+  desc.Width = 2;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  platf::com_ptr_t<ID3D11Texture1D> texture;
+  ASSERT_EQ(capture.display.device->CreateTexture1D(&desc, nullptr, &texture), S_OK);
+  capture.duplication.resource.reset();
+  ASSERT_EQ(texture->QueryInterface(IID_IDXGIResource, reinterpret_cast<void **>(&capture.duplication.resource)), S_OK);
+  std::shared_ptr<platf::img_t> image;
+  EXPECT_EQ(capture.snapshot(image), platf::capture_e::capture_error);
+  EXPECT_EQ(capture.display.texture.get(), nullptr);
 }
 
 /**

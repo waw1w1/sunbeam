@@ -2,4 +2,7 @@
   <CPackWiXFragment Id="CM_G_Core">
     <FeatureRef Id="RunSunshineInstallScripts"/>
   </CPackWiXFragment>
+  <!-- Keep the two Go binaries out of the compression window shared by the native tools. -->
+  <CPackWiXFragment Id="CM_FP_application.tools.ddns_go.exe" DiskId="2"/>
+  <CPackWiXFragment Id="CM_FP_application.tools.ddns_once.exe" DiskId="2"/>
 </CPackWiXPatch>

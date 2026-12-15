@@ -19,7 +19,13 @@ namespace platf::dxgi {
     std::array<D3D11_RECT, bins> regions {};  ///< Even-aligned luma rectangles including chroma filter neighbors.
     unsigned count = 0;  ///< Empty selects the ordinary full-surface draw.
 
-    /** @brief Reduce projected GPU masks to a bounded number of draws for widely separated edits. */
+    /**
+     * @brief Reduce projected GPU masks to a bounded number of draws for widely separated edits.
+     *
+     * @param mask Per-region row and column masks from the GPU.
+     * @param width Input width in pixels.
+     * @param height Input height in pixels.
+     */
     void read(const std::uint32_t *mask, unsigned width, unsigned height) {
       std::array<std::uint32_t, bins * 4> bounds {};
       for (unsigned y = 0; y < height; y += 256) {
@@ -38,7 +44,13 @@ namespace platf::dxgi {
       collect(bounds.data(), width, height);
     }
 
-    /** @brief Collect changed groups, combining nearby draws only when the extra work is small. */
+    /**
+     * @brief Collect changed groups, combining nearby draws only when the extra work is small.
+     *
+     * @param bounds Per-group change bounds from the GPU.
+     * @param width Input width in pixels.
+     * @param height Input height in pixels.
+     */
     void collect(const std::uint32_t *bounds, unsigned width, unsigned height) {
       count = 0;
       const auto area = [](D3D11_RECT r) {
@@ -70,7 +82,12 @@ namespace platf::dxgi {
       }
     }
 
-    /** @brief Draw the original full viewport clipped to the matching luma or chroma texels. */
+    /**
+     * @brief Draw the original full viewport clipped to the matching luma or chroma texels.
+     *
+     * @param context Device context containing the conversion pipeline.
+     * @param chroma Whether to project the region onto the subsampled chroma plane.
+     */
     void draw(ID3D11DeviceContext *context, bool chroma) const {
       for (unsigned i = 0; i < count; ++i) {
         const auto &r = regions[i];
@@ -106,8 +123,8 @@ namespace platf::dxgi {
       }
 
       buf_t data, readback;  ///< Kernel output and its CPU-readable copy.
-      util::safe_ptr<ID3D11ComputeShader, &Release<ID3D11ComputeShader>> shader;  ///< Group comparison kernel.
-      util::safe_ptr<ID3D11UnorderedAccessView, &Release<ID3D11UnorderedAccessView>> output;  ///< Typed output view.
+      com_ptr_t<ID3D11ComputeShader> shader;  ///< Group comparison kernel.
+      com_ptr_t<ID3D11UnorderedAccessView> output;  ///< Typed output view.
     };
 
   public:
@@ -122,9 +139,10 @@ namespace platf::dxgi {
      * @param view View also used by the conversion shaders.
      * @param update Optional result relative to the most recent normal video frame.
      * @param tile_code Optional compacting shader matching the negotiated renderer version.
+     * @param clip_hdr Track conversion damage for an unscaled HDR video surface independently of overlay support.
      * @return Scope of the change, or unknown if comparison is unavailable.
      */
-    ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr) {
+    ::video::change_e compare(ID3D11Device *device, ID3D11DeviceContext *context, ID3DBlob *code, ID3D11Texture2D *input, ID3D11ShaderResourceView *view, update_t *update = nullptr, ID3DBlob *tile_code = nullptr, bool clip_hdr = false) {
       using enum ::video::change_e;
       damage.count = 0;
       if (update) {
@@ -139,7 +157,7 @@ namespace platf::dxgi {
       D3D11_TEXTURE2D_DESC desc {};
       input->GetDesc(&desc);
       if (!previous) {
-        if (!code || !init(device, code, desc)) {
+        if (!code || !init(device, code, desc, clip_hdr)) {
           disabled = true;
           return unknown;
         }
@@ -160,7 +178,7 @@ namespace platf::dxgi {
         return full;
       }
 
-      const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code, adaptive);
+      const bool extract = update && update->mode != update_t::mode_e::off && tiles_available(device, tile_code, *update);
       const bool extending = extract && update->mode == update_t::mode_e::extend;
       if (!extending || !update->patterns) {
         candidate = confirmed = small_edits = 0;
@@ -212,10 +230,12 @@ namespace platf::dxgi {
         if (confirmed) {
           confirmed = 0;
           context->Unmap(kernel.readback.get(), 0);
-          return compare(device, context, code, input, view, update, tile_code);
+          return compare(device, context, code, input, view, update, tile_code, clip_hdr);
         }
       }
-      if (extract && changed && adaptive) {
+      if (!extract && changed && hdr_damage) {
+        damage.read(words + 1, width, height);
+      } else if (extract && changed && adaptive) {
         update->changed_tiles = words[1];
         const auto length = adaptive_update_encoder_t::words(width, height);
         damage.read(words + length - adaptive_update_encoder_t::damage_words(width, height), width, height);
@@ -273,8 +293,8 @@ namespace platf::dxgi {
     }
 
   private:
-    /** @brief Allocate one reference texture and a four-byte GPU counter for this capture format. */
-    bool init(ID3D11Device *device, ID3DBlob *code, D3D11_TEXTURE2D_DESC desc) {
+    /** @brief Allocate the comparison reference, group counter and optional HDR conversion mask. */
+    bool init(ID3D11Device *device, ID3DBlob *code, D3D11_TEXTURE2D_DESC desc, bool clip_hdr) {
       if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1 || (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)) {
         return false;
       }
@@ -285,12 +305,16 @@ namespace platf::dxgi {
       desc.MiscFlags = 0;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.CPUAccessFlags = 0;
-      return count.init(device, code, 1) && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &previous)) && SUCCEEDED(device->CreateShaderResourceView(previous.get(), nullptr, &reference));
+      hdr_damage = clip_hdr && format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const unsigned words = 1 + (hdr_damage ? adaptive_update_encoder_t::damage_words(width, height) : 0);
+      return count.init(device, code, words) && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &previous)) && SUCCEEDED(device->CreateShaderResourceView(previous.get(), nullptr, &reference));
     }
 
     /** @brief Only allocate a second reference after an eligible receiver has reported a rendered frame. */
-    bool tiles_available(ID3D11Device *device, ID3DBlob *code, bool adaptive) {
-      if (tiles_disabled || !code || format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    bool tiles_available(ID3D11Device *device, ID3DBlob *code, const update_t &update) {
+      const bool hdr = update.color == update_t::color_e::hdr;
+      const bool adaptive = update.adaptive;
+      if (tiles_disabled || !code || hdr != (format == DXGI_FORMAT_R16G16B16A16_FLOAT) || (hdr && (!adaptive || !update.patterns))) {
         return false;
       }
       auto &kernel = adaptive ? grid : tiles;
@@ -317,6 +341,7 @@ namespace platf::dxgi {
     kernel_t count, tiles, grid;  ///< Static detection, legacy tiles and adaptive grid.
     local_update_encoder_t packer;  ///< Encoder-local compression scratch.
     adaptive_update_encoder_t rectangles;  ///< Complete-grid merger with confirmed bitmap reuse.
+    bool hdr_damage = false;  ///< The counter also contains a mask relative to the last FP16 conversion.
     bool tiles_disabled = false;  ///< Preserve ordinary static savings when tile allocation fails.
     UINT width = 0, height = 0;  ///< Dimensions of the retained input.
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  ///< Format of the retained input.

@@ -28,7 +28,11 @@ namespace video {
     clock::time_point next_trim {};  ///< Avoid walking the pool twice on every frame.
 
   public:
-    /** @brief Retire only idle, exclusively held slots, including when capture has timed out. */
+    /**
+     * @brief Retire only idle, exclusively held slots, including when capture has timed out.
+     *
+     * @param now Time used to measure slot inactivity.
+     */
     void trim(clock::time_point now) {
       if (now < next_trim) {
         return;
@@ -41,7 +45,12 @@ namespace video {
       }
     }
 
-    /** @brief Prefer a hot image over allocating one. A null slot pointer indicates backpressure. */
+    /**
+     * @brief Prefer a hot image over allocating one. A null slot pointer indicates backpressure.
+     *
+     * @param now Capture time recorded for the selected slot.
+     * @return An available image slot, or null while all slots are in use.
+     */
     std::shared_ptr<platf::img_t> *acquire(clock::time_point now) {
       slot_t *best = nullptr;
       for (auto &slot : slots) {

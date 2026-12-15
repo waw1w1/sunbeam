@@ -43,6 +43,7 @@ Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立�
 超级屏需要安装 MttVDD 虚拟显示驱动。启用后，Sunbeam 会为串流创建虚拟显示器。例如，即使电脑接的是 16∶9 显示器，也可以在 4∶3 平板上使用 4∶3 的 Windows 桌面。
 
 - 桌面尺寸可跟随电脑原屏、跟随客户端，或自行设置分辨率和刷新率。
+- 超级屏跟随 Moonbeam 的 HDR 设置。开启后，支持的设备可通过 AV1 或 HEVC 串流 HDR10。不支持时自动回退 SDR。只切换专用虚拟屏的 HDR，改设置后请重连。
 - 切换成功后，Windows 只向虚拟显示器输出画面，实体显示器不再显示桌面。断开串流后，Sunbeam 会尝试恢复原来的显示器布局。
 - 配对后，在 Moonbeam 的主机菜单中选择 **更多 → 超级屏**。串流中也可以点悬浮球，进入 **画面 → 超级屏** 切换。
 
@@ -66,7 +67,9 @@ Sunbeam 是基于 [Sunshine](https://github.com/SunshineStream/Sunshine) 独立�
 
 Windows 原生 NVENC 可在 **配置 → NVIDIA NVENC 编码器** 开启 **Save bandwidth on static screens**（静止画面省流），保持最低帧率目标为 0。静止后先保留细节优化帧，再跳过重复画面。收到 Moonbeam 的解码提交确认后，完全静止时可暂停发送视频。音频和控制数据照常传输。
 
-搭配 Moonbeam Android 12.2.31 或更高版本，还可以开启 **Send desktop changes losslessly**（局部无损更新）。适用于分辨率匹配、无旋转的 SDR 桌面。只关闭这一项即可保留静止省流。手机端可在 **串流控制岛 → 状态** 钉选实时流量。12.2.32 起，普通视频帧率与局部更新频率分开统计，静止时读数可降至 0。
+开启 **Send desktop changes losslessly**（局部无损更新）后，原尺寸、无旋转的桌面可单独发送变化区域。SDR 支持 Moonbeam Android 12.2.31 起的客户端，10 位 SDR 视频也能使用。HDR10 局部更新从 Sunbeam 0.0.21 和 Moonbeam Android 12.2.46 开始支持，设备还要能显示独立的 HDR 图层。条件不满足时，仍能正常看 HDR 视频和使用静止省流。
+
+在主机日志中看 `Moonbeam local updates`。`patches` 表示选中了多少次局部更新，`applied` 表示收到多少次绘制确认。静止省流日志中的 `local` 只表示视频帧的变化范围小。手机端可在 **串流控制岛 → 状态** 钉选实时流量。12.2.32 起，普通视频帧率与局部更新频率分开统计，静止时读数可降至 0。
 
 配合 12.2.33 起的客户端，主机会检查每次画面变化，按传输成本、网络预算和手机绘制速度选择更新方式。大块同色区域可合并发送，移动图案能复用手机已确认的内容。复杂运动、细化底图或丢包恢复仍可用原设置编码视频。匹配的 4:2:0 桌面可只对变化区域转换颜色，继续沿用同一条视频流。AV1 还能省去尾包的空白填充。旧版客户端保留单包更新。详见[局部更新协议](docs/configuration.md#nvenc_local_updates)。
 
@@ -114,6 +117,8 @@ DDNS 不会开放端口或穿透运营商 NAT。通过 IPv6 串流时，请在 *
 | 手机麦克风（VB-CABLE）与自动键盘 | — | ✅ |
 
 表中列出的是本分支支持的功能。旧版安装包可能只包含其中一部分，下载前请查看对应版本的发布说明。
+
+自行构建 Windows x64 完整离线包请看[打包说明](docs/windows_super_screen.md#build-the-offline-installer)。发布时请提供外层 EXE，单独的 MSI 不会安装全部驱动。
 
 ## 项目来源与致谢
 

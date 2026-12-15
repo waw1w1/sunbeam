@@ -100,12 +100,6 @@ namespace platf::dxgi {
     return high_depth_requested || preserve_hdr_source ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
   }
 
-  /**
-   * @brief Initialize the Windows.Graphics.Capture backend.
-   * @param display Display supplying the D3D device and capture output.
-   * @param format Capture format used by the frame pool.
-   * @return 0 on success, -1 on failure.
-   */
   int wgc_capture_t::init(display_base_t *display, DXGI_FORMAT format) {
     HRESULT status;
     dxgi::dxgi_t dxgi;
@@ -139,6 +133,10 @@ namespace platf::dxgi {
     }
 
     display->capture_format = format;
+    if (display->super_screen_hdr == true && (format != DXGI_FORMAT_R16G16B16A16_FLOAT || !dynamic_cast<display_vram_t *>(display))) {
+      BOOST_LOG(warning) << "Super Screen HDR: WGC lacks the GPU FP16 conversion path, using SDR";
+      display->super_screen_hdr = false;
+    }
     try {
       frame_pool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(uwp_device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(display->capture_format), 2, item.Size());
       capture_session = frame_pool.CreateCaptureSession(item);
@@ -266,7 +264,6 @@ namespace platf::dxgi {
    * @brief Get the next frame from the Windows.Graphics.Capture API and copy it into a new snapshot texture.
    */
   capture_e display_wgc_ram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
-    HRESULT status;
     texture2d_t src;
     std::chrono::steady_clock::time_point frame_timestamp;
     dup.set_cursor_visible(cursor_visible);
@@ -275,73 +272,18 @@ namespace platf::dxgi {
       return capture_status;
     }
 
-    D3D11_TEXTURE2D_DESC desc;
-    src->GetDesc(&desc);
-
-    // Create the staging texture if it doesn't exist. It should match the source in size and format.
-    if (texture == nullptr) {
-      capture_format = desc.Format;
-      BOOST_LOG(info) << "Capture format ["sv << dxgi_format_to_string(capture_format) << ']';
-
-      D3D11_TEXTURE2D_DESC t {};
-      t.Width = width;
-      t.Height = height;
-      t.MipLevels = 1;
-      t.ArraySize = 1;
-      t.SampleDesc.Count = 1;
-      t.Usage = D3D11_USAGE_STAGING;
-      t.Format = capture_format;
-      t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-      auto texture_status = device->CreateTexture2D(&t, nullptr, &texture);
-
-      if (FAILED(texture_status)) {
-        BOOST_LOG(error) << "Failed to create staging texture [0x"sv << util::hex(texture_status).to_string_view() << ']';
-        return capture_e::capture_error;
-      }
+    capture_status = stage_frame(src.get(), width, height, texture == nullptr);
+    if (capture_status != capture_e::ok) {
+      return capture_status;
     }
-
-    // It's possible for our display enumeration to race with mode changes and result in
-    // mismatched image pool and desktop texture sizes. If this happens, just reinit again.
-    if (desc.Width != width || desc.Height != height) {
-      BOOST_LOG(info) << "Capture size changed ["sv << width << 'x' << height << " -> "sv << desc.Width << 'x' << desc.Height << ']';
-      return capture_e::reinit;
-    }
-    // It's also possible for the capture format to change on the fly. If that happens,
-    // reinitialize capture to try format detection again and create new images.
-    if (capture_format != desc.Format) {
-      BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(desc.Format) << ']';
-      return capture_e::reinit;
-    }
-
-    // Copy from GPU to CPU
-    device_ctx->CopyResource(texture.get(), src.get());
-
     if (!pull_free_image_cb(img_out)) {
       return capture_e::interrupted;
     }
-    auto img = (img_t *) img_out.get();
-
-    // Map the staging texture for CPU access (making it inaccessible for the GPU)
-    if (FAILED(status = device_ctx->Map(texture.get(), 0, D3D11_MAP_READ, 0, &img_info))) {
-      BOOST_LOG(error) << "Failed to map texture [0x"sv << util::hex(status).to_string_view() << ']';
-
-      return capture_e::capture_error;
-    }
-
-    // Now that we know the capture format, we can finish creating the image
-    if (complete_img(img, false)) {
-      device_ctx->Unmap(texture.get(), 0);
-      img_info.pData = nullptr;
-      return capture_e::capture_error;
-    }
-
+    auto img = img_out.get();
     // WGC already supplies pixels in desktop orientation.
-    copy_mapped_image(img_info, *img, DXGI_MODE_ROTATION_IDENTITY);
-
-    // Unmap the staging texture to allow GPU access again
-    device_ctx->Unmap(texture.get(), 0);
-    img_info.pData = nullptr;
+    if (read_frame(*img, DXGI_MODE_ROTATION_IDENTITY) != capture_e::ok) {
+      return capture_e::capture_error;
+    }
 
     if (img) {
       img->frame_timestamp = frame_timestamp;

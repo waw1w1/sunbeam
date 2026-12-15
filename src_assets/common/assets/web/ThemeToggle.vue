@@ -27,6 +27,35 @@ import {
   Waves,
 } from '@lucide/vue'
 
+/** @brief Theme IDs and their icons in menu order. */
+const themeGroups = {
+  dark: {
+    dark: Moon,
+    dracula: Ghost,
+    mocha: Coffee,
+    ember: Flame,
+    'rose-pine': TreePine,
+    moonlight: CloudMoon,
+    slate: Layers,
+    midnight: CloudRain,
+    nord: Mountain,
+  },
+  light: {
+    light: Sun,
+    alucard: Droplet,
+    latte: Milk,
+    'ember-light': Sunset,
+    'rose-pine-dawn': Sprout,
+    sunshine: Sunrise,
+    indigo: Sparkles,
+    ocean: Waves,
+    forest: Trees,
+    rose: Flower,
+    lavender: Flower2,
+    monochrome: Contrast,
+  },
+}
+
 onMounted(() => {
   loadAutoTheme()
   setupThemeToggleListener()
@@ -57,96 +86,12 @@ onMounted(() => {
           {{ $t('navbar.theme_random') }}
         </button>
       </li>
-      <!-- Dark Themes -->
-      <li class="theme-menu-group">
-        <h6 class="dropdown-header">{{ $t('navbar.theme_group_dark') }}</h6>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="dark" aria-pressed="false">
-          <Moon :size="18" class="theme-icon icon"></Moon>
-          {{ $t('navbar.theme_dark') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="dracula" aria-pressed="false">
-          <Ghost :size="18" class="theme-icon icon"></Ghost>
-          {{ $t('navbar.theme_dracula') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="mocha" aria-pressed="false">
-          <Coffee :size="18" class="theme-icon icon"></Coffee>
-          {{ $t('navbar.theme_mocha') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="ember" aria-pressed="false">
-          <Flame :size="18" class="theme-icon icon"></Flame>
-          {{ $t('navbar.theme_ember') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="rose-pine" aria-pressed="false">
-          <TreePine :size="18" class="theme-icon icon"></TreePine>
-          {{ $t('navbar.theme_rose_pine') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="moonlight" aria-pressed="false">
-          <CloudMoon :size="18" class="theme-icon icon"></CloudMoon>
-          {{ $t('navbar.theme_moonlight') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="slate" aria-pressed="false">
-          <Layers :size="18" class="theme-icon icon"></Layers>
-          {{ $t('navbar.theme_slate') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="midnight" aria-pressed="false">
-          <CloudRain :size="18" class="theme-icon icon"></CloudRain>
-          {{ $t('navbar.theme_midnight') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="nord" aria-pressed="false">
-          <Mountain :size="18" class="theme-icon icon"></Mountain>
-          {{ $t('navbar.theme_nord') }}
-        </button>
-      </li>
-      <!-- Light Themes -->
-      <li class="theme-menu-group">
-        <h6 class="dropdown-header">{{ $t('navbar.theme_group_light') }}</h6>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="light" aria-pressed="false">
-          <Sun :size="18" class="theme-icon icon"></Sun>
-          {{ $t('navbar.theme_light') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="alucard" aria-pressed="false">
-          <Droplet :size="18" class="theme-icon icon"></Droplet>
-          {{ $t('navbar.theme_alucard') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="latte" aria-pressed="false">
-          <Milk :size="18" class="theme-icon icon"></Milk>
-          {{ $t('navbar.theme_latte') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="ember-light" aria-pressed="false">
-          <Sunset :size="18" class="theme-icon icon"></Sunset>
-          {{ $t('navbar.theme_ember_light') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="rose-pine-dawn" aria-pressed="false">
-          <Sprout :size="18" class="theme-icon icon"></Sprout>
-          {{ $t('navbar.theme_rose_pine_dawn') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="sunshine" aria-pressed="false">
-          <Sunrise :size="18" class="theme-icon icon"></Sunrise>
-          {{ $t('navbar.theme_sunshine') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="indigo" aria-pressed="false">
-          <Sparkles :size="18" class="theme-icon icon"></Sparkles>
-          {{ $t('navbar.theme_indigo') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="ocean" aria-pressed="false">
-          <Waves :size="18" class="theme-icon icon"></Waves>
-          {{ $t('navbar.theme_ocean') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="forest" aria-pressed="false">
-          <Trees :size="18" class="theme-icon icon"></Trees>
-          {{ $t('navbar.theme_forest') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="rose" aria-pressed="false">
-          <Flower :size="18" class="theme-icon icon"></Flower>
-          {{ $t('navbar.theme_rose') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="lavender" aria-pressed="false">
-          <Flower2 :size="18" class="theme-icon icon"></Flower2>
-          {{ $t('navbar.theme_lavender') }}
-        </button>
-        <button type="button" class="dropdown-item d-flex align-items-center" data-bs-theme-value="monochrome" aria-pressed="false">
-          <Contrast :size="18" class="theme-icon icon"></Contrast>
-          {{ $t('navbar.theme_monochrome') }}
+      <li v-for="(themes, group) in themeGroups" :key="group" class="theme-menu-group">
+        <h6 class="dropdown-header">{{ $t('navbar.theme_group_' + group) }}</h6>
+        <button v-for="(icon, id) in themes" :key="id" type="button" class="dropdown-item d-flex align-items-center"
+                :data-bs-theme-value="id" aria-pressed="false">
+          <component :is="icon" :size="18" class="theme-icon icon" />
+          {{ $t('navbar.theme_' + id.replaceAll('-', '_')) }}
         </button>
       </li>
     </ul>

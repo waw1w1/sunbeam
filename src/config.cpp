@@ -11,6 +11,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <thread>
 #include <unordered_map>
@@ -64,6 +65,38 @@ const std::string CERTIFICATE_FILE = std::string(CA_DIR) + "/cacert.pem";  ///< 
 const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  ///< Default path to the applications JSON file.
 
 namespace config {
+
+  /**
+   * @brief Resolve an exact configuration spelling without allocating a lookup map.
+   * @param value User-provided setting.
+   * @param fallback Value to keep for an unknown setting.
+   * @param choices Accepted spellings and their backend-specific values.
+   * @return The matching value or the caller's fallback.
+   */
+  template<class T>
+  static T named_value(std::string_view value, T fallback, std::initializer_list<std::pair<std::string_view, T>> choices) {
+    for (const auto &[name, result] : choices) {
+      if (value == name) {
+        return result;
+      }
+    }
+    return fallback;
+  }
+
+  /**
+   * @brief Map the shared AMD and VA-API quality names to the selected codec's constants.
+   * @param value Requested quality.
+   * @param original Current setting to retain if the name is unknown.
+   * @return Matching backend value or the current setting.
+   */
+  template<class T>
+  static std::optional<int> quality_from_view(std::string_view value, std::optional<int> original) {
+    return named_value(value, original, {
+                                          {"balanced", std::to_underlying(T::balanced)},
+                                          {"quality", std::to_underlying(T::quality)},
+                                          {"speed", std::to_underlying(T::speed)},
+                                        });
+  }
 
   namespace nv {
 
@@ -262,75 +295,38 @@ namespace config {
     };
 
     /**
-     * @brief Parse an AMD quality preset while preserving the current value on invalid input.
-     *
-     * @param quality_type Configuration text naming the AMD quality preset.
-     * @param original Original text value used when reporting a parsing failure.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
-     */
-    template<class T>
-    ::std::optional<int> quality_from_view(const ::std::string_view &quality_type, const ::std::optional<int>(&original)) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (quality_type == #x##sv) \
-    return (int) T::x
-#endif
-      _CONVERT_(balanced);
-      _CONVERT_(quality);
-      _CONVERT_(speed);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return original;
-    }
-
-    /**
      * @brief Parse an AMD rate-control mode while preserving the current value on invalid input.
      *
      * @param rc Rate-control mode selected in the configuration.
-     * @param original Original text value used when reporting a parsing failure.
+     * @param original Current setting to retain if the name is unknown.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
     template<class T>
-    ::std::optional<int> rc_from_view(const ::std::string_view &rc, const ::std::optional<int>(&original)) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (rc == #x##sv) \
-    return (int) T::x
-#endif
-      _CONVERT_(cbr);
-      _CONVERT_(cqp);
-      _CONVERT_(vbr_latency);
-      _CONVERT_(vbr_peak);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return original;
+    std::optional<int> rc_from_view(std::string_view rc, std::optional<int> original) {
+      return named_value(rc, original, {
+                                         {"cbr", std::to_underlying(T::cbr)},
+                                         {"cqp", std::to_underlying(T::cqp)},
+                                         {"vbr_latency", std::to_underlying(T::vbr_latency)},
+                                         {"vbr_peak", std::to_underlying(T::vbr_peak)},
+                                       });
     }
 
     /**
      * @brief Parse an AMD encoder usage mode while preserving the current value on invalid input.
      *
      * @param usage Encoder usage mode selected in the configuration.
-     * @param original Original text value used when reporting a parsing failure.
+     * @param original Current setting to retain if the name is unknown.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
     template<class T>
-    ::std::optional<int> usage_from_view(const ::std::string_view &usage, const ::std::optional<int>(&original)) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (usage == #x##sv) \
-    return (int) T::x
-#endif
-      _CONVERT_(lowlatency);
-      _CONVERT_(lowlatency_high_quality);
-      _CONVERT_(transcoding);
-      _CONVERT_(ultralowlatency);
-      _CONVERT_(webcam);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return original;
+    std::optional<int> usage_from_view(std::string_view usage, std::optional<int> original) {
+      return named_value(usage, original, {
+                                            {"lowlatency", std::to_underlying(T::lowlatency)},
+                                            {"lowlatency_high_quality", std::to_underlying(T::lowlatency_high_quality)},
+                                            {"transcoding", std::to_underlying(T::transcoding)},
+                                            {"ultralowlatency", std::to_underlying(T::ultralowlatency)},
+                                            {"webcam", std::to_underlying(T::webcam)},
+                                          });
     }
 
     /**
@@ -383,23 +379,16 @@ namespace config {
      * @param preset Encoder preset value supplied by the configuration.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
-    std::optional<int> preset_from_view(const std::string_view &preset) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (preset == #x##sv) \
-    return x
-#endif
-      _CONVERT_(veryslow);
-      _CONVERT_(slower);
-      _CONVERT_(slow);
-      _CONVERT_(medium);
-      _CONVERT_(fast);
-      _CONVERT_(faster);
-      _CONVERT_(veryfast);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return std::nullopt;
+    std::optional<int> preset_from_view(std::string_view preset) {
+      return named_value(preset, std::optional<int> {}, {
+                                                          {"veryslow", veryslow},
+                                                          {"slower", slower},
+                                                          {"slow", slow},
+                                                          {"medium", medium},
+                                                          {"fast", fast},
+                                                          {"faster", faster},
+                                                          {"veryfast", veryfast},
+                                                        });
     }
 
     /**
@@ -456,52 +445,22 @@ namespace config {
     };
 
     /**
-     * @brief Parse a VA-API quality preset while preserving the current value on invalid input.
-     *
-     * @param quality_type Configuration text naming the VA-API quality preset.
-     * @param original Original text value used when reporting a parsing failure.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
-     */
-    template<class T>
-    ::std::optional<int> quality_from_view(const ::std::string_view &quality_type, const ::std::optional<int>(&original)) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (quality_type == #x##sv) \
-    return (int) T::x
-#endif
-      _CONVERT_(balanced);
-      _CONVERT_(quality);
-      _CONVERT_(speed);
-#ifdef _CONVERT_
-  #undef _CONVERT_
-#endif
-      return original;
-    }
-
-    /**
      * @brief Parse a VA-API rate-control mode while preserving the current value on invalid input.
      *
      * @param rc Rate-control mode selected in the configuration.
-     * @param original Original text value used when reporting a parsing failure.
+     * @param original Current setting to retain if the name is unknown.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
     template<class T>
-    ::std::optional<int> rc_from_view(const ::std::string_view &rc, const ::std::optional<int>(&original)) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (rc == #x##sv) \
-    return (int) T::x
-#endif
-      _CONVERT_(avbr);
-      _CONVERT_(cbr);
-      _CONVERT_(cqp);
-      _CONVERT_(icq);
-      _CONVERT_(qvbr);
-      _CONVERT_(vbr);
-#ifdef _CONVERT_
-  #undef _CONVERT_
-#endif
-      return original;
+    std::optional<int> rc_from_view(std::string_view rc, std::optional<int> original) {
+      return named_value(rc, original, {
+                                         {"avbr", std::to_underlying(T::avbr)},
+                                         {"cbr", std::to_underlying(T::cbr)},
+                                         {"cqp", std::to_underlying(T::cqp)},
+                                         {"icq", std::to_underlying(T::icq)},
+                                         {"qvbr", std::to_underlying(T::qvbr)},
+                                         {"vbr", std::to_underlying(T::vbr)},
+                                       });
     }
 
   }  // namespace vaapi
@@ -560,25 +519,19 @@ namespace config {
      * @param preset Encoder preset value supplied by the configuration.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
-    int svtav1_preset_from_view(const std::string_view &preset) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x, y) \
-    if (preset == #x##sv) \
-    return y
-#endif
-      _CONVERT_(veryslow, 1);
-      _CONVERT_(slower, 2);
-      _CONVERT_(slow, 4);
-      _CONVERT_(medium, 5);
-      _CONVERT_(fast, 7);
-      _CONVERT_(faster, 9);
-      _CONVERT_(veryfast, 10);
-      _CONVERT_(superfast, 11);
-      _CONVERT_(ultrafast, 12);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return 11;  // Default to superfast
+    int svtav1_preset_from_view(std::string_view preset) {
+      return named_value(preset, 11, {
+                                       // Default to superfast.
+                                       {"veryslow", 1},
+                                       {"slower", 2},
+                                       {"slow", 4},
+                                       {"medium", 5},
+                                       {"fast", 7},
+                                       {"faster", 9},
+                                       {"veryfast", 10},
+                                       {"superfast", 11},
+                                       {"ultrafast", 12},
+                                     });
     }
   }  // namespace sw
 
@@ -589,89 +542,34 @@ namespace config {
      * @param value Configuration text from the display-device preparation setting.
      * @return Parsed enum value, or the setting-specific default when the text is unknown.
      */
-    video_t::dd_t::config_option_e config_option_from_view(const std::string_view value) {
-#ifndef DOXYGEN
-  #define _CONVERT_(x) \
-    if (value == #x##sv) \
-    return video_t::dd_t::config_option_e::x
-#endif
-      _CONVERT_(disabled);
-      _CONVERT_(verify_only);
-      _CONVERT_(ensure_active);
-      _CONVERT_(ensure_primary);
-      _CONVERT_(ensure_only_display);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-#endif
-      return video_t::dd_t::config_option_e::disabled;  // Default to this if value is invalid
+    video_t::dd_t::config_option_e config_option_from_view(std::string_view value) {
+      using enum video_t::dd_t::config_option_e;
+      return named_value(value, disabled, {
+                                            {"verify_only", verify_only},
+                                            {"ensure_active", ensure_active},
+                                            {"ensure_primary", ensure_primary},
+                                            {"ensure_only_display", ensure_only_display},
+                                          });
     }
 
     /**
-     * @brief Parse display-device resolution mode from configuration text.
-     *
-     * @param value Configuration text from the display-device resolution setting.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
+     * @brief Parse the selection mode for either resolution or refresh rate.
+     * @param value Display setting from the configuration.
+     * @return Automatic, manual or disabled for any other input.
      */
-    video_t::dd_t::resolution_option_e resolution_option_from_view(const std::string_view value) {
-#ifndef DOXYGEN
-  #define _CONVERT_2_ARG_(str, val) \
-    if (value == #str##sv) \
-    return video_t::dd_t::resolution_option_e::val
-  #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
-#endif
-      _CONVERT_(disabled);
-      _CONVERT_2_ARG_(auto, automatic);
-      _CONVERT_(manual);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-  #undef _CONVERT_2_ARG_
-#endif
-      return video_t::dd_t::resolution_option_e::disabled;  // Default to this if value is invalid
+    template<class T>
+    T mode_from_view(std::string_view value) {
+      return named_value(value, T::disabled, {{"auto", T::automatic}, {"manual", T::manual}});
     }
 
     /**
-     * @brief Parse display-device refresh-rate mode from configuration text.
-     *
-     * @param value Configuration text from the display-device refresh-rate setting.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
+     * @brief HDR selection supports automatic mode only.
+     * @param value HDR setting from the configuration.
+     * @return Automatic for "auto", disabled otherwise.
      */
-    video_t::dd_t::refresh_rate_option_e refresh_rate_option_from_view(const std::string_view value) {
-#ifndef DOXYGEN
-  #define _CONVERT_2_ARG_(str, val) \
-    if (value == #str##sv) \
-    return video_t::dd_t::refresh_rate_option_e::val
-  #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
-#endif
-      _CONVERT_(disabled);
-      _CONVERT_2_ARG_(auto, automatic);
-      _CONVERT_(manual);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-  #undef _CONVERT_2_ARG_
-#endif
-      return video_t::dd_t::refresh_rate_option_e::disabled;  // Default to this if value is invalid
-    }
-
-    /**
-     * @brief Parse display-device HDR mode from configuration text.
-     *
-     * @param value Configuration text from the display-device HDR setting.
-     * @return Parsed enum value, or the setting-specific default when the text is unknown.
-     */
-    video_t::dd_t::hdr_option_e hdr_option_from_view(const std::string_view value) {
-#ifndef DOXYGEN
-  #define _CONVERT_2_ARG_(str, val) \
-    if (value == #str##sv) \
-    return video_t::dd_t::hdr_option_e::val
-  #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
-#endif
-      _CONVERT_(disabled);
-      _CONVERT_2_ARG_(auto, automatic);
-#ifndef DOXYGEN
-  #undef _CONVERT_
-  #undef _CONVERT_2_ARG_
-#endif
-      return video_t::dd_t::hdr_option_e::disabled;  // Default to this if value is invalid
+    video_t::dd_t::hdr_option_e hdr_option_from_view(std::string_view value) {
+      using enum video_t::dd_t::hdr_option_e;
+      return value == "auto" ? automatic : disabled;
     }
 
     /**
@@ -1224,66 +1122,11 @@ namespace config {
    * @param name Configuration key to consume.
    * @param destination Destination field updated when the setting exists and parses successfully.
    */
-  void int_f(config_map_t &vars, const std::string &name, int &destination) {
-    auto it = vars.find(name);
-
-    if (it == std::end(vars)) {
-      return;
-    }
-
-    destination = parse_config_integer(it->second);
-    vars.erase(it);
-  }
-
-  /**
-   * @brief Consume an integer setting from decimal or hexadecimal configuration text.
-   *
-   * @param vars Parsed configuration entries; consumed keys are erased.
-   * @param name Configuration key to consume.
-   * @param destination Destination field updated when the setting exists and parses successfully.
-   */
-  void int_f(config_map_t &vars, const std::string &name, std::optional<int> &destination) {
-    auto it = vars.find(name);
-
-    if (it == std::end(vars)) {
-      return;
-    }
-
-    destination = parse_config_integer(it->second);
-    vars.erase(it);
-  }
-
-  /**
-   * @brief Consume an integer setting from decimal or hexadecimal configuration text.
-   *
-   * @param vars Parsed configuration entries; consumed keys are erased.
-   * @param name Configuration key to consume.
-   * @param destination Destination field updated when the setting exists and parses successfully.
-   * @param f Converter applied to the raw configuration string.
-   */
-  template<class F>
-  void int_f(config_map_t &vars, const std::string &name, int &destination, F &&f) {
-    std::string tmp;
-    string_f(vars, name, tmp);
-    if (!tmp.empty()) {
-      destination = f(tmp);
-    }
-  }
-
-  /**
-   * @brief Consume an integer setting from decimal or hexadecimal configuration text.
-   *
-   * @param vars Parsed configuration entries; consumed keys are erased.
-   * @param name Configuration key to consume.
-   * @param destination Destination field updated when the setting exists and parses successfully.
-   * @param f Converter applied to the raw configuration string.
-   */
-  template<class F>
-  void int_f(config_map_t &vars, const std::string &name, std::optional<int> &destination, F &&f) {
-    std::string tmp;
-    string_f(vars, name, tmp);
-    if (!tmp.empty()) {
-      destination = f(tmp);
+  template<class T>
+  void int_f(config_map_t &vars, const std::string &name, T &destination) {
+    if (auto it = vars.find(name); it != vars.end()) {
+      destination = parse_config_integer(it->second);
+      vars.erase(it);
     }
   }
 
@@ -1703,21 +1546,21 @@ namespace config {
     video.nv_legacy.vbv_percentage_increase = video.nv.vbv_percentage_increase;
 #endif
 
-    int_f(vars, "qsv_preset", video.qsv.qsv_preset, qsv::preset_from_view);
-    int_f(vars, "qsv_coder", video.qsv.qsv_cavlc, qsv::coder_from_view);
+    generic_f(vars, "qsv_preset", video.qsv.qsv_preset, qsv::preset_from_view);
+    generic_f(vars, "qsv_coder", video.qsv.qsv_cavlc, qsv::coder_from_view);
     bool_f(vars, "qsv_slow_hevc", video.qsv.qsv_slow_hevc);
 
     std::string quality;
     string_f(vars, "amd_quality", quality);
     if (!quality.empty()) {
-      video.amd.amd_quality_h264 = amd::quality_from_view<amd::quality_h264_e>(quality, video.amd.amd_quality_h264);
-      video.amd.amd_quality_hevc = amd::quality_from_view<amd::quality_hevc_e>(quality, video.amd.amd_quality_hevc);
-      video.amd.amd_quality_av1 = amd::quality_from_view<amd::quality_av1_e>(quality, video.amd.amd_quality_av1);
+      video.amd.amd_quality_h264 = quality_from_view<amd::quality_h264_e>(quality, video.amd.amd_quality_h264);
+      video.amd.amd_quality_hevc = quality_from_view<amd::quality_hevc_e>(quality, video.amd.amd_quality_hevc);
+      video.amd.amd_quality_av1 = quality_from_view<amd::quality_av1_e>(quality, video.amd.amd_quality_av1);
     }
 
     std::string rc;
     string_f(vars, "amd_rc", rc);
-    int_f(vars, "amd_coder", video.amd.amd_coder, amd::coder_from_view);
+    generic_f(vars, "amd_coder", video.amd.amd_coder, amd::coder_from_view);
     if (!rc.empty()) {
       video.amd.amd_rc_h264 = amd::rc_from_view<amd::rc_h264_e>(rc, video.amd.amd_rc_h264);
       video.amd.amd_rc_hevc = amd::rc_from_view<amd::rc_hevc_e>(rc, video.amd.amd_rc_hevc);
@@ -1743,13 +1586,13 @@ namespace config {
       }
     }
 
-    int_f(vars, "vt_coder", video.vt.vt_coder, vt::coder_from_view);
-    int_f(vars, "vt_realtime", video.vt.vt_realtime, vt::rt_from_view);
+    generic_f(vars, "vt_coder", video.vt.vt_coder, vt::coder_from_view);
+    generic_f(vars, "vt_realtime", video.vt.vt_realtime, vt::rt_from_view);
 
     std::string vaapi_quality;
     string_f(vars, "vaapi_quality", vaapi_quality);
     if (!vaapi_quality.empty()) {
-      video.vaapi.vaapi_quality = vaapi::quality_from_view<vaapi::quality_e>(vaapi_quality, video.vaapi.vaapi_quality);
+      video.vaapi.vaapi_quality = quality_from_view<vaapi::quality_e>(vaapi_quality, video.vaapi.vaapi_quality);
     }
     string_f(vars, "vaapi_rc", video.vaapi.vaapi_rc_str);
     if (!video.vaapi.vaapi_rc_str.empty()) {
@@ -1762,14 +1605,7 @@ namespace config {
     int_f(vars, "vk_rc_mode", video.vk.rc_mode);
     std::string vk_quality;
     string_f(vars, "vk_quality", vk_quality);
-    static const std::unordered_map<std::string_view, int> vk_quality_map = {
-      {"speed"sv, 1},
-      {"balanced"sv, 2},
-      {"quality"sv, 3}
-    };
-    if (auto it = vk_quality_map.find(vk_quality); it != vk_quality_map.end()) {
-      video.vk.quality = it->second;
-    }
+    video.vk.quality = named_value(vk_quality, video.vk.quality, {{"speed", 1}, {"balanced", 2}, {"quality", 3}});
 
     string_f(vars, "capture", video.capture);
     bool_f(vars, "fp16_sdr_gamma_encoded", video.fp16_sdr_gamma_encoded);
@@ -1778,9 +1614,9 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
-    generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);
+    generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::mode_from_view<video_t::dd_t::resolution_option_e>);
     string_f(vars, "dd_manual_resolution", video.dd.manual_resolution);
-    generic_f(vars, "dd_refresh_rate_option", video.dd.refresh_rate_option, dd::refresh_rate_option_from_view);
+    generic_f(vars, "dd_refresh_rate_option", video.dd.refresh_rate_option, dd::mode_from_view<video_t::dd_t::refresh_rate_option_e>);
     string_f(vars, "dd_manual_refresh_rate", video.dd.manual_refresh_rate);
     generic_f(vars, "dd_hdr_option", video.dd.hdr_option, dd::hdr_option_from_view);
     {

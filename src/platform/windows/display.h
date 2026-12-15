@@ -19,15 +19,47 @@
 #include <winrt/windows.graphics.capture.h>
 
 // local includes
+#include "com_ptr.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "src/video.h"
 
 namespace platf::dxgi {
-  /** @brief Bound both cursor passes in unrotated texture coordinates, clipping off-screen pixels. */
+  /** @brief Texture pass used to draw a DXGI pointer shape. */
+  enum class cursor_blend_e {
+    alpha,  ///< Copy opaque pixels and blend normal color cursors.
+    invert  ///< XOR the cursor with pixels from the desktop.
+  };
+
+  /**
+   * @brief Decode the pixels for one pass over a DXGI pointer shape.
+   * @param data Pointer-shape bytes supplied by desktop duplication.
+   * @param shape Format and dimensions of the cursor.
+   * @param blend Which texture to produce.
+   * @return BGRA pixels or an empty buffer when this pass is unused.
+   */
+  util::buffer_t<std::uint8_t> make_cursor_image(const util::buffer_t<std::uint8_t> &data, const DXGI_OUTDUPL_POINTER_SHAPE_INFO &shape, cursor_blend_e blend);
+
+  /**
+   * @brief Bound both cursor passes in unrotated texture coordinates, clipping off-screen pixels.
+   *
+   * @param alpha Viewport for the alpha-blended cursor.
+   * @param xor_view Viewport for the XOR cursor.
+   * @param width Texture width in pixels.
+   * @param height Texture height in pixels.
+   * @return Clipped texture region touched by either pass.
+   */
   D3D11_BOX cursor_bounds(const D3D11_VIEWPORT &alpha, const D3D11_VIEWPORT &xor_view, UINT width, UINT height);
 
-  /** @brief Restore the previous cursor pixels or the whole texture when the desktop changed. */
+  /**
+   * @brief Restore the previous cursor pixels or the whole texture when the desktop changed.
+   *
+   * @param context Copy command context.
+   * @param target Previously composited desktop.
+   * @param clean Desktop without the cursor.
+   * @param same_desktop Whether both textures represent the same desktop frame.
+   * @param damage Region covered by the previous cursor.
+   */
   void restore_cursor_background(ID3D11DeviceContext *context, ID3D11Texture2D *target, ID3D11Texture2D *clean, bool same_desktop, const D3D11_BOX &damage);
   /**
    * @brief Diagnostic names indexed by DXGI_FORMAT.
@@ -38,162 +70,44 @@ namespace platf::dxgi {
   // You should have a debugger like WinDbg attached to receive debug messages.
   auto constexpr D3D11_CREATE_DEVICE_FLAGS = 0;  ///< Protocol or platform constant for d3 d11 create device flags.
 
-  /**
-   * @brief Release the COM or platform reference owned by the pointer.
-   *
-   * @param dxgi DXGI object whose COM reference should be released.
-   */
-  template<class T>
-  void Release(T *dxgi) {
-    dxgi->Release();
-  }
-
-  /**
-   * @brief Owning COM pointer for the DXGI factory used to enumerate adapters.
-   */
-  using factory1_t = util::safe_ptr<IDXGIFactory1, &Release<IDXGIFactory1>>;
-  /**
-   * @brief Owning COM pointer for a DXGI device interface.
-   */
-  using dxgi_t = util::safe_ptr<IDXGIDevice, &Release<IDXGIDevice>>;
-  /**
-   * @brief Owning COM pointer for a DXGI 1.1 device interface.
-   */
-  using dxgi1_t = util::safe_ptr<IDXGIDevice1, &Release<IDXGIDevice1>>;
-  /**
-   * @brief Owning COM pointer for the D3D11 device used by capture and conversion.
-   */
-  using device_t = util::safe_ptr<ID3D11Device, &Release<ID3D11Device>>;
-  /**
-   * @brief Owning COM pointer for the D3D11.1 device interface.
-   */
-  using device1_t = util::safe_ptr<ID3D11Device1, &Release<ID3D11Device1>>;
-  /**
-   * @brief Owning COM pointer for the immediate D3D11 device context.
-   */
-  using device_ctx_t = util::safe_ptr<ID3D11DeviceContext, &Release<ID3D11DeviceContext>>;
-  /**
-   * @brief Owning COM pointer for a DXGI display adapter.
-   */
-  using adapter_t = util::safe_ptr<IDXGIAdapter1, &Release<IDXGIAdapter1>>;
-  /**
-   * @brief Owning COM pointer for a DXGI output.
-   */
-  using output_t = util::safe_ptr<IDXGIOutput, &Release<IDXGIOutput>>;
-  /**
-   * @brief Owning COM pointer for a DXGI output that supports duplication.
-   */
-  using output1_t = util::safe_ptr<IDXGIOutput1, &Release<IDXGIOutput1>>;
-  /**
-   * @brief Owning COM pointer for a DXGI output with HDR metadata support.
-   */
-  using output5_t = util::safe_ptr<IDXGIOutput5, &Release<IDXGIOutput5>>;
-  /**
-   * @brief Owning COM pointer for a DXGI output with modern display descriptors.
-   */
-  using output6_t = util::safe_ptr<IDXGIOutput6, &Release<IDXGIOutput6>>;
-  /**
-   * @brief Owning COM pointer for the DXGI desktop duplication session.
-   */
-  using dup_t = util::safe_ptr<IDXGIOutputDuplication, &Release<IDXGIOutputDuplication>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 2D texture.
-   */
-  using texture2d_t = util::safe_ptr<ID3D11Texture2D, &Release<ID3D11Texture2D>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 1D texture.
-   */
-  using texture1d_t = util::safe_ptr<ID3D11Texture1D, &Release<ID3D11Texture1D>>;
-  /**
-   * @brief Owning COM pointer for the DXGI resource view of a shared texture.
-   */
-  using resource_t = util::safe_ptr<IDXGIResource, &Release<IDXGIResource>>;
-  /**
-   * @brief Owning COM pointer for the DXGI 1.1 resource sharing interface.
-   */
-  using resource1_t = util::safe_ptr<IDXGIResource1, &Release<IDXGIResource1>>;
-  /**
-   * @brief Owning COM pointer for the D3D11 multithread-protection interface.
-   */
-  using multithread_t = util::safe_ptr<ID3D11Multithread, &Release<ID3D11Multithread>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 vertex shader.
-   */
-  using vs_t = util::safe_ptr<ID3D11VertexShader, &Release<ID3D11VertexShader>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 pixel shader.
-   */
-  using ps_t = util::safe_ptr<ID3D11PixelShader, &Release<ID3D11PixelShader>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 blend state.
-   */
-  using blend_t = util::safe_ptr<ID3D11BlendState, &Release<ID3D11BlendState>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 input layout.
-   */
-  using input_layout_t = util::safe_ptr<ID3D11InputLayout, &Release<ID3D11InputLayout>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 render-target view.
-   */
-  using render_target_t = util::safe_ptr<ID3D11RenderTargetView, &Release<ID3D11RenderTargetView>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 shader-resource view.
-   */
-  using shader_res_t = util::safe_ptr<ID3D11ShaderResourceView, &Release<ID3D11ShaderResourceView>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 buffer.
-   */
-  using buf_t = util::safe_ptr<ID3D11Buffer, &Release<ID3D11Buffer>>;
-  /**
-   * @brief D3D rasterizer state handle type.
-   */
-  using raster_state_t = util::safe_ptr<ID3D11RasterizerState, &Release<ID3D11RasterizerState>>;
-  /**
-   * @brief D3D sampler state handle type.
-   */
-  using sampler_state_t = util::safe_ptr<ID3D11SamplerState, &Release<ID3D11SamplerState>>;
-  /**
-   * @brief Owning COM pointer for a compiled shader bytecode blob.
-   */
-  using blob_t = util::safe_ptr<ID3DBlob, &Release<ID3DBlob>>;
-  /**
-   * @brief D3D depth-stencil state handle type.
-   */
-  using depth_stencil_state_t = util::safe_ptr<ID3D11DepthStencilState, &Release<ID3D11DepthStencilState>>;
-  /**
-   * @brief Owning COM pointer for a D3D11 depth-stencil view.
-   */
-  using depth_stencil_view_t = util::safe_ptr<ID3D11DepthStencilView, &Release<ID3D11DepthStencilView>>;
-  /**
-   * @brief Owning COM pointer for a keyed mutex on a shared DXGI resource.
-   */
-  using keyed_mutex_t = util::safe_ptr<IDXGIKeyedMutex, &Release<IDXGIKeyedMutex>>;
+  using factory1_t = com_ptr_t<IDXGIFactory1>;  ///< DXGI factory used to enumerate adapters.
+  using dxgi_t = com_ptr_t<IDXGIDevice>;  ///< DXGI device interface.
+  using dxgi1_t = com_ptr_t<IDXGIDevice1>;  ///< DXGI 1.1 device interface.
+  using device_t = com_ptr_t<ID3D11Device>;  ///< D3D11 device used by capture and conversion.
+  using device1_t = com_ptr_t<ID3D11Device1>;  ///< D3D11.1 device interface.
+  using device_ctx_t = com_ptr_t<ID3D11DeviceContext>;  ///< Immediate D3D11 device context.
+  using adapter_t = com_ptr_t<IDXGIAdapter1>;  ///< DXGI display adapter.
+  using output_t = com_ptr_t<IDXGIOutput>;  ///< DXGI output.
+  using output1_t = com_ptr_t<IDXGIOutput1>;  ///< DXGI output that supports duplication.
+  using output5_t = com_ptr_t<IDXGIOutput5>;  ///< DXGI output with HDR metadata support.
+  using output6_t = com_ptr_t<IDXGIOutput6>;  ///< DXGI output with modern display descriptors.
+  using dup_t = com_ptr_t<IDXGIOutputDuplication>;  ///< DXGI desktop duplication session.
+  using texture2d_t = com_ptr_t<ID3D11Texture2D>;  ///< D3D11 2D texture.
+  using texture1d_t = com_ptr_t<ID3D11Texture1D>;  ///< D3D11 1D texture.
+  using resource_t = com_ptr_t<IDXGIResource>;  ///< DXGI resource view of a shared texture.
+  using resource1_t = com_ptr_t<IDXGIResource1>;  ///< DXGI 1.1 resource sharing interface.
+  using multithread_t = com_ptr_t<ID3D11Multithread>;  ///< D3D11 multithread-protection interface.
+  using vs_t = com_ptr_t<ID3D11VertexShader>;  ///< D3D11 vertex shader.
+  using ps_t = com_ptr_t<ID3D11PixelShader>;  ///< D3D11 pixel shader.
+  using blend_t = com_ptr_t<ID3D11BlendState>;  ///< D3D11 blend state.
+  using input_layout_t = com_ptr_t<ID3D11InputLayout>;  ///< D3D11 input layout.
+  using render_target_t = com_ptr_t<ID3D11RenderTargetView>;  ///< D3D11 render-target view.
+  using shader_res_t = com_ptr_t<ID3D11ShaderResourceView>;  ///< D3D11 shader-resource view.
+  using buf_t = com_ptr_t<ID3D11Buffer>;  ///< D3D11 buffer.
+  using raster_state_t = com_ptr_t<ID3D11RasterizerState>;  ///< D3D rasterizer state handle type.
+  using sampler_state_t = com_ptr_t<ID3D11SamplerState>;  ///< D3D sampler state handle type.
+  using blob_t = com_ptr_t<ID3DBlob>;  ///< Compiled shader bytecode blob.
+  using depth_stencil_state_t = com_ptr_t<ID3D11DepthStencilState>;  ///< D3D depth-stencil state handle type.
+  using depth_stencil_view_t = com_ptr_t<ID3D11DepthStencilView>;  ///< D3D11 depth-stencil view.
+  using keyed_mutex_t = com_ptr_t<IDXGIKeyedMutex>;  ///< Keyed mutex on a shared DXGI resource.
 
   namespace video {
-    /**
-     * @brief Owning COM pointer for the D3D11 video device interface.
-     */
-    using device_t = util::safe_ptr<ID3D11VideoDevice, &Release<ID3D11VideoDevice>>;
-    /**
-     * @brief Owning COM pointer for the D3D11 video context interface.
-     */
-    using ctx_t = util::safe_ptr<ID3D11VideoContext, &Release<ID3D11VideoContext>>;
-    /**
-     * @brief Owning COM pointer for a D3D11 video processor.
-     */
-    using processor_t = util::safe_ptr<ID3D11VideoProcessor, &Release<ID3D11VideoProcessor>>;
-    /**
-     * @brief Owning COM pointer for a video processor output view.
-     */
-    using processor_out_t = util::safe_ptr<ID3D11VideoProcessorOutputView, &Release<ID3D11VideoProcessorOutputView>>;
-    /**
-     * @brief Owning COM pointer for a video processor input view.
-     */
-    using processor_in_t = util::safe_ptr<ID3D11VideoProcessorInputView, &Release<ID3D11VideoProcessorInputView>>;
-    /**
-     * @brief Owning COM pointer for a video processor capability enumerator.
-     */
-    using processor_enum_t = util::safe_ptr<ID3D11VideoProcessorEnumerator, &Release<ID3D11VideoProcessorEnumerator>>;
+    using device_t = com_ptr_t<ID3D11VideoDevice>;  ///< D3D11 video device interface.
+    using ctx_t = com_ptr_t<ID3D11VideoContext>;  ///< D3D11 video context interface.
+    using processor_t = com_ptr_t<ID3D11VideoProcessor>;  ///< D3D11 video processor.
+    using processor_out_t = com_ptr_t<ID3D11VideoProcessorOutputView>;  ///< Video processor output view.
+    using processor_in_t = com_ptr_t<ID3D11VideoProcessorInputView>;  ///< Video processor input view.
+    using processor_enum_t = com_ptr_t<ID3D11VideoProcessorEnumerator>;  ///< Video processor capability enumerator.
   }  // namespace video
 
   /**
@@ -603,6 +517,24 @@ namespace platf::dxgi {
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override;
 
+    /**
+     * @brief Check the capture surface and queue its copy for CPU readback.
+     * @param src Captured surface in the backend's native orientation.
+     * @param expected_width Expected source width before software rotation.
+     * @param expected_height Expected source height before software rotation.
+     * @param first_frame Whether this backend needs a new staging texture.
+     * @return Reinit if the format or size changed, an error on allocation failure, or success.
+     */
+    capture_e stage_frame(ID3D11Texture2D *src, int expected_width, int expected_height, bool first_frame);
+
+    /**
+     * @brief Copy a staged desktop frame into a tightly packed image.
+     * @param img Image supplied by the capture pool.
+     * @param rotation Rotation still needed to present the desktop upright.
+     * @return Success after unmapping the texture, or a capture error.
+     */
+    capture_e read_frame(img_t &img, DXGI_MODE_ROTATION rotation);
+
     D3D11_MAPPED_SUBRESOURCE img_info;  ///< CPU mapping information for the captured texture.
     texture2d_t texture;  ///< D3D11 texture backing the captured frame.
   };
@@ -744,6 +676,13 @@ namespace platf::dxgi {
    */
   class display_ddup_vram_t: public display_vram_t {
   public:
+    /**
+     * @brief Only reuse the current, verified virtual desktop for dummy-frame encoder probes.
+     *
+     * @return True if the verified Super Screen capture can serve another probe.
+     */
+    bool can_reuse_for_probe() override;
+
     /**
      * @brief Initialize D3D cursor rendering resources for RAM capture.
      *

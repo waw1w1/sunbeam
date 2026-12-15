@@ -23,6 +23,7 @@
 
 // local includes
 #include <src/network.h>
+#include <src/platform/common.h>
 #include <src/stream_client_feedback.h>
 
 #ifdef _WIN32
@@ -34,6 +35,8 @@ namespace stream {
   void concat_and_insert(uint64_t insert_size, uint64_t slice_size, std::string_view data1, std::string_view data2, std::vector<uint8_t> &result);
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
+  /** @brief Return a packed gamepad feedback message before transport encoding. */
+  std::string test_feedback_wire(const platf::gamepad_feedback_msg_t &msg);
 
   namespace fec {
     /**
@@ -49,6 +52,21 @@ namespace stream {
     std::vector<std::string> test_encode_blocks(const std::vector<std::string> &frames, size_t blocksize, size_t percentage, size_t minimum);
   }  // namespace fec
 }  // namespace stream
+
+TEST(GamepadFeedbackTest, PreservesTypeLengthIdAndAllPayloadBytes) {
+  using msg = platf::gamepad_feedback_msg_t;
+  using namespace std::literals;
+  EXPECT_EQ(stream::test_feedback_wire(msg::make_rumble(0x1234, 0x8765, 0xabcd)), "\x0b\x01\x0a\x00\xee\xff\xc0\x00\x34\x12\x65\x87\xcd\xab"s);
+  EXPECT_EQ(stream::test_feedback_wire(msg::make_rumble_triggers(0x1234, 0x8765, 0xabcd)), "\x00\x55\x06\x00\x34\x12\x65\x87\xcd\xab"s);
+  EXPECT_EQ(stream::test_feedback_wire(msg::make_motion_event_state(0x1234, 2, 0x2345)), "\x01\x55\x05\x00\x34\x12\x45\x23\x02"s);
+  EXPECT_EQ(stream::test_feedback_wire(msg::make_rgb_led(0x1234, 0, 127, 255)), "\x02\x55\x05\x00\x34\x12\x00\x7f\xff"s);
+  EXPECT_EQ(stream::test_feedback_wire(msg::make_player_leds(0x1234, 10, 5)), "\x04\x55\x04\x00\x34\x12\x0a\x05"s);
+  const auto effects = msg::make_adaptive_triggers(0x1234, 12, 2, 8, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {10, 11, 12, 13, 14, 15, 16, 17, 18, 255});
+  EXPECT_EQ(stream::test_feedback_wire(effects), "\x03\x55\x19\x00\x34\x12\x0c\x02\x08\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\xff"s);
+  msg unknown {};
+  unknown.type = static_cast<platf::gamepad_feedback_e>(255);
+  EXPECT_TRUE(stream::test_feedback_wire(unknown).empty());
+}
 
 /**
  * @brief Preserve the 8-bit shard limits for disabled, default, and maximum FEC.

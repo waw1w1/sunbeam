@@ -398,8 +398,8 @@ int main(int argc, char *argv[]) {
 
   // Create signal handler after logging has been initialized
   auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-  on_signal(SIGINT, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
-    BOOST_LOG(info) << "Interrupt handler called"sv;
+  const auto request_shutdown = [&force_shutdown, &display_device_deinit_guard, shutdown_event](std::string_view message) {
+    BOOST_LOG(info) << message;
 
     auto task = []() {
       BOOST_LOG(fatal) << "10 seconds passed, yet Sunbeam's still running: Forcing shutdown"sv;
@@ -417,27 +417,12 @@ int main(int argc, char *argv[]) {
 
     super_screen::backend::stop_retry();
     display_device_deinit_guard = nullptr;
+  };
+  on_signal(SIGINT, [request_shutdown]() {
+    request_shutdown("Interrupt handler called"sv);
   });
-
-  on_signal(SIGTERM, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
-    BOOST_LOG(info) << "Terminate handler called"sv;
-
-    auto task = []() {
-      BOOST_LOG(fatal) << "10 seconds passed, yet Sunbeam's still running: Forcing shutdown"sv;
-      logging::log_flush();
-      lifetime::debug_trap();
-    };
-    force_shutdown = task_pool.pushDelayed(task, 10s).task_id;
-
-    // Break out of the main loop
-    shutdown_event->raise(true);
-
-    if (tray_is_enabled && config::sunshine.system_tray) {
-      system_tray::end_tray();
-    }
-
-    super_screen::backend::stop_retry();
-    display_device_deinit_guard = nullptr;
+  on_signal(SIGTERM, [request_shutdown]() {
+    request_shutdown("Terminate handler called"sv);
   });
 
 #ifdef _WIN32

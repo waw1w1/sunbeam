@@ -19,6 +19,7 @@ extern "C" {
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1556,28 +1557,39 @@ namespace input {
   }
 
   /**
+   * @brief Resolve an auxiliary gamepad event without creating a controller on demand.
+   * @param input Stream that owns the client controller number.
+   * @param number Unsigned controller slot from a touch, motion or battery packet.
+   * @return Global and client slot IDs, or no destination for a disabled or missing controller.
+   */
+  static std::optional<platf::gamepad_id_t> gamepad_for_event(const std::shared_ptr<input_t> &input, std::uint8_t number) {
+    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+      return std::nullopt;
+    }
+    if (number >= input->gamepads.size()) {
+      BOOST_LOG(warning) << "ControllerNumber out of range ["sv << number << ']';
+      return std::nullopt;
+    }
+    const int id = input->gamepads[number].id;
+    if (id < 0) {
+      BOOST_LOG(warning) << "ControllerNumber ["sv << number << "] not allocated"sv;
+      return std::nullopt;
+    }
+    return platf::gamepad_id_t {id, number};
+  }
+
+  /**
    * @brief Called to pass a controller touch message to the platform backend.
    * @param input The input context pointer.
    * @param packet The controller touch packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_TOUCH_PACKET packet) {
-    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+    const auto id = gamepad_for_event(input, packet->controllerNumber);
+    if (!id) {
       return;
     }
-
-    if (packet->controllerNumber < 0 || packet->controllerNumber >= input->gamepads.size()) {
-      BOOST_LOG(warning) << "ControllerNumber out of range ["sv << packet->controllerNumber << ']';
-      return;
-    }
-
-    auto &gamepad = input->gamepads[packet->controllerNumber];
-    if (gamepad.id < 0) {
-      BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
-      return;
-    }
-
     platf::gamepad_touch_t touch {
-      {gamepad.id, packet->controllerNumber},
+      *id,
       packet->eventType,
       util::endian::little(packet->pointerId),
       from_clamped_netfloat(packet->x, 0.0f, 1.0f),
@@ -1594,23 +1606,12 @@ namespace input {
    * @param packet The controller motion packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_MOTION_PACKET packet) {
-    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+    const auto id = gamepad_for_event(input, packet->controllerNumber);
+    if (!id) {
       return;
     }
-
-    if (packet->controllerNumber < 0 || packet->controllerNumber >= input->gamepads.size()) {
-      BOOST_LOG(warning) << "ControllerNumber out of range ["sv << packet->controllerNumber << ']';
-      return;
-    }
-
-    auto &gamepad = input->gamepads[packet->controllerNumber];
-    if (gamepad.id < 0) {
-      BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
-      return;
-    }
-
     platf::gamepad_motion_t motion {
-      {gamepad.id, packet->controllerNumber},
+      *id,
       packet->motionType,
       from_netfloat(packet->x),
       from_netfloat(packet->y),
@@ -1626,23 +1627,12 @@ namespace input {
    * @param packet The controller battery packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_BATTERY_PACKET packet) {
-    if (!config::input.controller || config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
+    const auto id = gamepad_for_event(input, packet->controllerNumber);
+    if (!id) {
       return;
     }
-
-    if (packet->controllerNumber < 0 || packet->controllerNumber >= input->gamepads.size()) {
-      BOOST_LOG(warning) << "ControllerNumber out of range ["sv << packet->controllerNumber << ']';
-      return;
-    }
-
-    auto &gamepad = input->gamepads[packet->controllerNumber];
-    if (gamepad.id < 0) {
-      BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
-      return;
-    }
-
     platf::gamepad_battery_t battery {
-      {gamepad.id, packet->controllerNumber},
+      *id,
       packet->batteryState,
       packet->batteryPercentage
     };

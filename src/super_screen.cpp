@@ -32,7 +32,6 @@ namespace super_screen::backend {
     /** @brief State shared between HTTPS session setup, teardown and the video capture worker. */
     struct desktop_t {
       std::mutex mutex;  ///< Serializes adapter and layout operations.
-      std::mutex capture_mutex;  ///< Protects the published name without waiting for a topology transition.
       win::mtt_display_t driver;  ///< Dedicated Sunshine virtual adapter.
   #ifdef SUNSHINE_JOINT_TEST_PRESERVE_DISPLAYS
       win::layout_t layout {{}, true};  ///< Use only an exact extended desktop in the dedicated joint-test build.
@@ -42,6 +41,8 @@ namespace super_screen::backend {
       win::mode_t host {};  ///< Original capture device dimensions for host mode.
       std::optional<win::mode_t> current;  ///< Previously verified mode for rolling back a failed live edit.
       std::string capture;  ///< GDI device name resolved from the specific virtual adapter and target.
+      bool hdr {};  ///< Permit PQ only after Windows and DXGI agree on the active output.
+      bool requested_hdr {};  ///< Client intent to restore when a live mode change fails.
       bool saved {};  ///< An original snapshot remains available for recovery.
       bool restoring {};  ///< Retry an unfinished restoration even when no new client connects.
       bool driver_released {};  ///< The temporary adapter has been disabled since the last activation.
@@ -65,30 +66,26 @@ namespace super_screen::backend {
       }
     }
 
-    /** @brief Publish a verified source or clear an obsolete virtual source. */
-    bool publish_capture(desktop_t &state, std::string capture) {
-      std::lock_guard lock(state.capture_mutex);
-      if (state.capture == capture) {
-        return false;
-      }
-      state.capture = std::move(capture);
-      return true;
-    }
-
-    /** @brief Apply and read back one requested monitor mode. Caller holds the desktop lock. */
-    bool set_mode(desktop_t &state, const win::mode_t &mode, std::stop_token stop) {
+    /** @brief Verify the desktop before publishing its source and HDR state together, under the desktop lock. */
+    bool set_mode(desktop_t &state, const win::mode_t &mode, bool hdr, std::stop_token stop) {
       LUID adapter {};
       UINT32 target {};
       std::string diagnostic, capture;
       state.driver_released = false;
-      if (!state.driver.prepare(mode.width, mode.height, static_cast<unsigned>(mode.refresh_rate), adapter, target, diagnostic, stop) || !state.layout.activate(adapter, target, mode, capture, diagnostic, stop) || stop.stop_requested()) {
+      if (!state.driver.prepare(mode.width, mode.height, static_cast<unsigned>(mode.refresh_rate), adapter, target, diagnostic, stop) || !state.layout.activate(adapter, target, mode, capture, diagnostic, stop)) {
         if (!stop.stop_requested()) {
           BOOST_LOG(error) << "Super screen: " << diagnostic;
         }
         return false;
       }
-      publish_capture(state, std::move(capture));
+      const auto verified = state.layout.configure_hdr(hdr, capture, stop);
+      if (!verified || stop.stop_requested()) {
+        return false;
+      }
+      state.capture = std::move(capture);
       state.current = mode;
+      state.requested_hdr = hdr;
+      state.hdr = *verified;
       reselect_output();
       return true;
     }
@@ -132,7 +129,9 @@ namespace super_screen::backend {
       auto layout = state.layout.restore_physical(diagnostic, state.driver_released);
       auto result = restore_result_t::failed;
       if (layout != win::layout_result_t::failed) {
-        const bool capture_changed = publish_capture(state, {});
+        const bool capture_changed = !state.capture.empty();
+        state.capture.clear();
+        state.hdr = state.requested_hdr = false;
         state.current.reset();
         std::string cleanup_error;
         if (!state.driver_released) {
@@ -197,10 +196,44 @@ namespace super_screen::backend {
     desktop().retry_worker.stop();
   }
 
-  std::string capture_name() {
+  std::optional<std::string> capture_name(bool refresh) {
     auto &state = desktop();
-    std::lock_guard lock(state.capture_mutex);
+    // Capture initialization must not observe a half-applied desktop during a live switch.
+    std::lock_guard lock(state.mutex);
+    if (refresh && state.current && !state.restoring) {
+      // Recheck only at capture creation, never on the per-frame path. A failed HDR attempt
+      // remains SDR until the next mode change or new connection.
+      const auto verified = state.layout.configure_hdr(state.hdr, state.capture);
+      if (!verified) {
+        return std::nullopt;
+      }
+      state.hdr = *verified;
+    }
     return state.capture;
+  }
+
+  bool fallback_to_sdr(const std::string &capture) {
+    auto &state = desktop();
+    std::lock_guard lock(state.mutex);
+    if (!state.hdr || !state.current || state.restoring || (!capture.empty() && capture != state.capture)) {
+      return false;
+    }
+    state.hdr = false;
+    if (!capture.empty()) {
+      // Release the failing duplicator before the next capture initialization applies SDR.
+      return true;
+    }
+    BOOST_LOG(warning) << "Super Screen HDR: encoder probe failed on the HDR desktop, retrying once in SDR";
+    return state.layout.configure_hdr(false, state.capture).has_value();
+  }
+
+  std::optional<bool> capture_hdr(const std::string &name) {
+    auto &state = desktop();
+    std::lock_guard lock(state.mutex);
+    if (state.capture.empty()) {
+      return std::nullopt;
+    }
+    return state.hdr && state.capture == name;
   }
 
   bool apply(const request_t &request, std::stop_token stop) {
@@ -235,15 +268,15 @@ namespace super_screen::backend {
       static_cast<double>(request.hz)
     };
     auto previous = state.current;
-    if (previous && previous->width == mode.width && previous->height == mode.height && previous->refresh_rate == mode.refresh_rate) {
+    if (previous && request.hdr == state.requested_hdr && previous->width == mode.width && previous->height == mode.height && previous->refresh_rate == mode.refresh_rate) {
       return !stop.stop_requested();
     }
-    if (set_mode(state, mode, stop)) {
+    if (set_mode(state, mode, request.hdr, stop)) {
       state.restoring = false;
       state.partial_layout = false;
       return true;
     }
-    if (previous && !stop.stop_requested() && !set_mode(state, *previous, stop) && !stop.stop_requested()) {
+    if (previous && !stop.stop_requested() && !set_mode(state, *previous, state.requested_hdr, stop) && !stop.stop_requested()) {
       restore_locked(state);
     }
     return false;
@@ -269,8 +302,16 @@ namespace super_screen::backend {
     return false;
   }
 
-  std::string capture_name() {
-    return {};
+  std::optional<std::string> capture_name(bool) {
+    return std::string {};
+  }
+
+  bool fallback_to_sdr(const std::string &) {
+    return false;
+  }
+
+  std::optional<bool> capture_hdr(const std::string &) {
+    return std::nullopt;
   }
 
   bool apply(const request_t &, std::stop_token) {

@@ -39,6 +39,7 @@
 #include <src/utility.h>
 
 #ifdef SUNSHINE_BUILD_PORTAL
+  // local includes
   #include <src/platform/linux/misc.h>
 #endif
 
@@ -660,6 +661,15 @@ INSTANTIATE_TEST_SUITE_P(
   ),
   invalid_license_request_name
 );
+
+/** @brief A malformed media type still takes precedence over a missing login on JSON routes. */
+TEST_F(ConfigHttpTest, ReportsJsonMediaTypeErrorsBeforeAuthentication) {
+  for (const auto *method : {"POST", "DELETE"}) {
+    const auto response = client->request(method, "/pairing-test", "{}", {{"Content-Type", "text/plain"}});
+    ASSERT_EQ(response->status_code, "400 Bad Request");
+    assert_json_error_response(response, "Content type mismatch", "400");
+  }
+}
 
 TEST_F(ConfigHttpTest, PairingMutationsRejectUnauthenticatedRestRequests) {
   SimpleWeb::CaseInsensitiveMultimap headers;

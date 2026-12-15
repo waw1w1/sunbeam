@@ -106,16 +106,36 @@ namespace stream {
      */
     std::shared_ptr<diagnostics::session_t> video_diagnostics(session_t *session);
 
-    /** @brief Check for a current Moonbeam acknowledgment of this exact video frame. */
+    /**
+     * @brief Check for a current Moonbeam acknowledgment of this exact video frame.
+     *
+     * @param session Stream that owns the control channel.
+     * @param frame Video frame number to check.
+     * @return True when fresh feedback confirms decoder submission.
+     */
     bool video_submitted(session_t *session, std::uint32_t frame);
 
-    /** @brief Access this session's lossless overlay channel when the control protocol supports it. */
+    /**
+     * @brief Access this session's lossless overlay channel when the control protocol supports it.
+     *
+     * @param session Stream that owns the control channel.
+     * @return The negotiated channel, or null if unavailable.
+     */
     local_update_channel_t *local_updates(session_t *session);
 
-    /** @brief Wake the control thread after placing a new lossless snapshot in its mailbox. */
+    /**
+     * @brief Wake the control thread after placing a new lossless snapshot in its mailbox.
+     *
+     * @param session Stream that owns the control channel.
+     */
     void notify_local_update(session_t *session);
 
-    /** @brief Cumulative sent video UDP payload, including FEC, encryption and retransmits when savings are enabled. */
+    /**
+     * @brief Cumulative sent video UDP payload, including FEC, encryption and retransmits when savings are enabled.
+     *
+     * @param session Stream that owns the control channel.
+     * @return Total payload bytes recorded for this stream.
+     */
     std::uint64_t video_bytes(session_t *session);
   }  // namespace session
 }  // namespace stream

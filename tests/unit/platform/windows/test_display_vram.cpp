@@ -18,27 +18,39 @@
   // local includes
   #include <src/platform/windows/display.h>
 
-namespace platf::dxgi {
-  /**
-   * @brief Convert cursor mask bytes to pixels for XOR blending.
-   *
-   * @param img_data Raw DXGI cursor data.
-   * @param shape_info Cursor format and dimensions.
-   * @return Cursor pixels for XOR blending.
-   */
-  util::buffer_t<std::uint8_t> make_cursor_xor_image(const util::buffer_t<std::uint8_t> &img_data, DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info);
-
-  /**
-   * @brief Convert cursor mask bytes to pixels for alpha blending.
-   *
-   * @param img_data Raw DXGI cursor data.
-   * @param shape_info Cursor format and dimensions.
-   * @return Cursor pixels for alpha blending.
-   */
-  util::buffer_t<std::uint8_t> make_cursor_alpha_image(const util::buffer_t<std::uint8_t> &img_data, DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info);
-}  // namespace platf::dxgi
+using platf::dxgi::cursor_blend_e;
+using platf::dxgi::make_cursor_image;
 
 namespace {
+  /** @brief Verify probe reuse eligibility without acquiring a desktop frame or modifying a monitor. */
+  TEST(SuperScreenProbe, RequiresCurrentDeviceAndMatchingColorOnTheExclusiveDesktop) {
+    namespace dxgi = platf::dxgi;
+    dxgi::display_ddup_vram_t display;
+    EXPECT_FALSE(display.can_reuse_for_probe());
+    display.super_screen_hdr = false;
+    EXPECT_FALSE(display.can_reuse_for_probe());
+    ASSERT_EQ(CreateDXGIFactory1(IID_IDXGIFactory1, reinterpret_cast<void **>(&display.factory)), S_OK);
+    EXPECT_FALSE(display.can_reuse_for_probe());
+    ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &display.device, nullptr, &display.device_ctx), S_OK);
+    EXPECT_FALSE(display.can_reuse_for_probe());
+    for (UINT i = 0; !display.output; ++i) {
+      dxgi::adapter_t adapter;
+      if (display.factory->EnumAdapters1(i, &adapter) != S_OK) {
+        break;
+      }
+      adapter->EnumOutputs(0, &display.output);
+    }
+    if (display.output) {
+      const bool pq = display.is_hdr();
+      display.super_screen_hdr = !pq;
+      EXPECT_FALSE(display.can_reuse_for_probe());
+      display.super_screen_hdr = pq;
+      EXPECT_TRUE(display.can_reuse_for_probe());
+      display.super_screen_hdr.reset();
+      EXPECT_FALSE(display.can_reuse_for_probe());
+    }
+  }
+
   /** @brief Restore both clipped cursor passes on SDR and FP16 textures using real D3D11 copy operations. */
   TEST(WindowsCursorTest, PartialRestoreMatchesFullCopyForUnchangedDesktop) {
     namespace dxgi = platf::dxgi;
@@ -210,6 +222,18 @@ TEST(WindowsWgcFormatTest, PreservesTheSdrRamFormatAndSelectsFp16ForHighDepthOrG
   EXPECT_EQ(select_wgc_capture_format(true, true), DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
+/** @brief A color cursor retains its alpha channel and needs no inversion texture. */
+TEST(WindowsCursorTest, CopiesOnlyTheAlphaPassForColorPointers) {
+  util::buffer_t<std::uint8_t> input {4, 0x7f};
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO shape {.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, .Width = 1, .Height = 1, .Pitch = 4};
+  const auto image = make_cursor_image(input, shape, cursor_blend_e::alpha);
+  EXPECT_TRUE(std::ranges::equal(image, input));
+  EXPECT_NE(image.begin(), input.begin());
+  EXPECT_EQ(make_cursor_image(input, shape, cursor_blend_e::invert).size(), 0U);
+  shape.Type = 0;
+  EXPECT_EQ(make_cursor_image(input, shape, cursor_blend_e::alpha).size(), 0U);
+}
+
 TEST(WindowsCursorTest, DecodesEveryMonochromeMaskCombinationAcrossByteBoundaries) {
   // Each pair of AND/XOR bits selects black, white, transparent, or inverted.
   util::buffer_t<std::uint8_t> masks {4};
@@ -223,8 +247,8 @@ TEST(WindowsCursorTest, DecodesEveryMonochromeMaskCombinationAcrossByteBoundarie
     .Height = 2,
     .Pitch = 2,
   };
-  const auto alpha = platf::dxgi::make_cursor_alpha_image(masks, shape);
-  const auto xor_image = platf::dxgi::make_cursor_xor_image(masks, shape);
+  const auto alpha = make_cursor_image(masks, shape, cursor_blend_e::alpha);
+  const auto xor_image = make_cursor_image(masks, shape, cursor_blend_e::invert);
   ASSERT_EQ(alpha.size(), 16U * sizeof(std::uint32_t));
   ASSERT_EQ(xor_image.size(), alpha.size());
   const std::array<std::uint32_t, 4> expected_alpha {0xFF000000, 0xFFFFFFFF, 0, 0};
@@ -249,8 +273,8 @@ TEST(WindowsCursorTest, StopsAtTheLastPixelInAPartialMaskByte) {
     .Height = 2,
     .Pitch = 1,
   };
-  const auto alpha = platf::dxgi::make_cursor_alpha_image(masks, shape);
-  const auto xor_image = platf::dxgi::make_cursor_xor_image(masks, shape);
+  const auto alpha = make_cursor_image(masks, shape, cursor_blend_e::alpha);
+  const auto xor_image = make_cursor_image(masks, shape, cursor_blend_e::invert);
   EXPECT_EQ(alpha.size(), 12U);
   EXPECT_EQ(xor_image.size(), 12U);
   EXPECT_TRUE(std::all_of(alpha.begin(), alpha.end(), [](auto byte) {
@@ -273,8 +297,8 @@ TEST(WindowsCursorTest, ProcessesEveryMaskedColorPixelAndPreservesTheInput) {
     .Pitch = 12,
   };
 
-  const auto alpha = platf::dxgi::make_cursor_alpha_image(input, shape);
-  const auto xor_image = platf::dxgi::make_cursor_xor_image(input, shape);
+  const auto alpha = make_cursor_image(input, shape, cursor_blend_e::alpha);
+  const auto xor_image = make_cursor_image(input, shape, cursor_blend_e::invert);
   const std::array<std::uint32_t, 3> expected_alpha {0, 0xFF123456, 0x7F445566};
   const std::array<std::uint32_t, 3> expected_xor {0xFF112233, 0, 0x7F445566};
   EXPECT_TRUE((std::ranges::equal(alpha, std::bit_cast<std::array<std::uint8_t, 12>>(expected_alpha))));

@@ -1,12 +1,12 @@
 <script setup>
-import {ref} from 'vue'
-import {$tp} from '../../platform-i18n'
+import { ref } from 'vue'
+import { $tp } from '../../platform-i18n'
 import PlatformLayout from '../../PlatformLayout.vue'
 import AdapterNameSelector from './audiovideo/AdapterNameSelector.vue'
 import DisplayOutputSelector from './audiovideo/DisplayOutputSelector.vue'
-import DisplayDeviceOptions from "./audiovideo/DisplayDeviceOptions.vue";
-import DisplayModesSettings from "./audiovideo/DisplayModesSettings.vue";
-import Checkbox from "../../Checkbox.vue";
+import DisplayDeviceOptions from './audiovideo/DisplayDeviceOptions.vue'
+import DisplayModesSettings from './audiovideo/DisplayModesSettings.vue'
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps({
   platform: String,
@@ -30,11 +30,7 @@ const config = ref(props.config)
           <template #windows>
             <pre>tools\audio-info.exe</pre>
           </template>
-          <template #freebsd>
-            <pre>pacmd list-sinks | grep "name:"</pre>
-            <pre>pactl list short sinks</pre>
-          </template>
-          <template #linux>
+          <template #linuxFreebsd>
             <pre>pacmd list-sinks | grep "name:"</pre>
             <pre>pactl list short sinks</pre>
           </template>
@@ -45,7 +41,6 @@ const config = ref(props.config)
         </PlatformLayout>
       </div>
     </div>
-
 
     <PlatformLayout :platform="platform">
       <template #windows>
@@ -58,55 +53,31 @@ const config = ref(props.config)
         </div>
 
         <!-- Install Steam Audio Drivers -->
-        <Checkbox class="mb-3"
-                  id="install_steam_audio_drivers"
-                  locale-prefix="config"
-                  v-model="config.install_steam_audio_drivers"
-                  default="true"
-        ></Checkbox>
+        <Checkbox class="mb-3" id="install_steam_audio_drivers" locale-prefix="config"
+                  v-model="config.install_steam_audio_drivers" default="true" />
       </template>
     </PlatformLayout>
 
     <!-- Disable Audio -->
-    <Checkbox class="mb-3"
-              id="stream_audio"
-              locale-prefix="config"
-              v-model="config.stream_audio"
-              default="true"
-    ></Checkbox>
+    <Checkbox class="mb-3" id="stream_audio" locale-prefix="config"
+              v-model="config.stream_audio" default="true" />
 
     <PlatformLayout :platform="platform">
       <template #windows>
         <!-- Externally Managed Audio -->
-        <Checkbox class="mb-3"
-                  id="external_audio"
-                  locale-prefix="config"
-                  v-model="config.external_audio"
-                  default="false"
-        ></Checkbox>
+        <Checkbox class="mb-3" id="external_audio" locale-prefix="config"
+                  v-model="config.external_audio" default="false" />
       </template>
     </PlatformLayout>
 
-    <AdapterNameSelector
-        :platform="platform"
-        :config="config"
-    />
+    <AdapterNameSelector :platform="platform" :config="config" />
 
-    <DisplayOutputSelector
-      :platform="platform"
-      :config="config"
-    />
+    <DisplayOutputSelector :platform="platform" :config="config" />
 
-    <DisplayDeviceOptions
-      :platform="platform"
-      :config="config"
-    />
+    <DisplayDeviceOptions :platform="platform" :config="config" />
 
     <!-- Display Modes -->
-    <DisplayModesSettings
-        :platform="platform"
-        :config="config"
-    />
+    <DisplayModesSettings :platform="platform" :config="config" />
 
   </div>
 </template>

@@ -207,6 +207,207 @@ namespace {
     EXPECT_EQ(unavailable.compare(device.get(), context.get(), code.get(), texture.get(), view.get()), unknown);
   }
 
+  /** @brief Exercise the production HDR comparison shader with synthetic, linear scRGB half-floats. */
+  struct HdrLocalUpdates: BaseTest {
+    using pixel = std::array<std::uint16_t, 4>;  ///< Four binary16 channels.
+    using update_t = video::local_update_t;
+    static constexpr unsigned width = 514, height = 258;  ///< Cross both 256-pixel cell boundaries.
+    static constexpr pixel black {0, 0, 0, 0x3c00};  ///< The unmodified video reference.
+    static constexpr pixel white {0x3c00, 0x3c00, 0x3c00, 0x3c00};  ///< 80 nits.
+    static constexpr pixel bright {0x4a40, 0x4a40, 0x4a40, 0x3c00};  ///< 1000 nits.
+    dxgi::device_t device;
+    dxgi::device_ctx_t context;
+    dxgi::blob_t count, patterns;
+    dxgi::texture2d_t texture;
+    dxgi::shader_res_t view;
+    dxgi::frame_change_t detector;
+    update_t update;
+    std::vector<pixel> pixels = std::vector<pixel>(width * height, black);
+
+    /** @brief Create a private WARP device without duplicating the desktop. */
+    void SetUp() override {
+      BaseTest::SetUp();
+      ASSERT_EQ(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), S_OK);
+      const auto root = std::filesystem::path {SUNSHINE_SHADERS_DIR};
+      ASSERT_EQ(D3DCompileFromFile((root / "frame_change_cs.hlsl").c_str(), nullptr, nullptr, "main_cs", "cs_5_0", 0, 0, &count, nullptr), S_OK);
+      ASSERT_EQ(D3DCompileFromFile((root / "hdr_update_cs.hlsl").c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main_cs", "cs_5_0", 0, 0, &patterns, nullptr), S_OK);
+      D3D11_TEXTURE2D_DESC desc {};
+      desc.Width = width;
+      desc.Height = height;
+      desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+      desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      ASSERT_EQ(device->CreateTexture2D(&desc, nullptr, &texture), S_OK);
+      ASSERT_EQ(device->CreateShaderResourceView(texture.get(), nullptr, &view), S_OK);
+      update.patterns = update.adaptive = true;
+      update.color = update_t::color_e::hdr;
+      ASSERT_EQ(compare(update_t::mode_e::off), video::change_e::full);
+    }
+
+    /** @brief Upload the next image and read the same damage and packet data used in live capture. */
+    video::change_e compare(update_t::mode_e mode) {
+      context->UpdateSubresource(texture.get(), 0, nullptr, pixels.data(), width * sizeof(pixel), 0);
+      update.mode = mode;
+      ++update.serial;
+      return detector.compare(device.get(), context.get(), count.get(), texture.get(), view.get(), &update, patterns.get(), true);
+    }
+  };
+
+  /** @brief Preserve absolute luminance, primary conversion, opaque black and transparent holes in HDR. */
+  TEST_F(HdrLocalUpdates, KeepsHighlightsAndLiteralAlphaInTenBitPq) {
+    using enum update_t::mode_e;
+    // A clipped negative sample must cover a nonblack base with opaque black.
+    pixels[width] = white;
+    ASSERT_EQ(compare(off), video::change_e::local);
+    std::fill(pixels.begin(), pixels.end(), white);
+    ASSERT_EQ(compare(start), video::change_e::full);
+    ASSERT_EQ(update.size, 45u);
+    const auto *header = update.data.data();
+    const auto *body = header + update.adaptive_header;
+    EXPECT_EQ(boost::endian::load_big_u32(header), 4u);
+    EXPECT_EQ(boost::endian::load_big_u16(header + 18), update.hdr_flag);
+    EXPECT_EQ(body[8], 1u);
+    EXPECT_EQ(boost::endian::load_little_u32(body + 9), 0xdf17c5f1u);
+    std::fill(pixels.begin(), pixels.end(), bright);
+    ASSERT_EQ(compare(extend), video::change_e::full);
+    EXPECT_EQ(boost::endian::load_little_u32(body + 9), 0xf01c0701u);
+    std::fill(pixels.begin(), pixels.end(), black);
+    pixels[0] = {0x4400, 0, 0, 0x3c00};
+    pixels[1] = {0, 0x4400, 0, 0x3c00};
+    pixels[2] = {0, 0, 0x4400, 0x3c00};
+    pixels[width] = {0xbc00, 0xbc00, 0xbc00, 0x3c00};
+    pixels[width + 2] = bright;
+    ASSERT_EQ(compare(extend), video::change_e::full);
+    EXPECT_EQ(update.changed_pixels, 5u);
+    ASSERT_EQ(update.size, 65u);
+    EXPECT_EQ(body[8], 2u);
+    // The bottom middle pixel reveals the video. The negative sample clips to opaque black.
+    constexpr std::array expected {0xd015da51u, 0xd8c9ea0du, 0xe7739d4eu, 0xc0000000u, 0u, 0xf01c0701u};
+    for (unsigned i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(boost::endian::load_little_u32(body + 9 + 4 * i), expected[i]) << i;
+    }
+    std::fill(pixels.begin(), pixels.end(), black);
+    pixels[width] = white;
+    EXPECT_EQ(compare(extend), video::change_e::local);
+    EXPECT_EQ(update.size, update.adaptive_header);
+    EXPECT_EQ(header[19], update.hdr_flag);
+    EXPECT_EQ(compare(extend), video::change_e::unchanged);
+    EXPECT_EQ(update.size, 0u);
+  }
+
+  /** @brief Overlay comparisons use the actual ten-bit samples while the video damage tracks the original half floats. */
+  TEST_F(HdrLocalUpdates, FiltersOnlyEquivalentPqValuesAndStillRestoresTheBase) {
+    using enum update_t::mode_e;
+    constexpr pixel same {0x3c01, 0x3c01, 0x3c01, 0x3c00};
+    constexpr pixel next {0x3c0a, 0x3c00, 0x3c00, 0x3c00};  // Only red moves from PQ code 497 to 498.
+    std::fill(pixels.begin(), pixels.end(), white);
+    ASSERT_EQ(compare(off), video::change_e::full);
+    // Widely distributed FP16 noise would overflow the bitmap arena if compared before quantization.
+    for (std::size_t i = 0; i < pixels.size(); i += 3) {
+      pixels[i] = same;
+    }
+    ASSERT_EQ(compare(start), video::change_e::full);
+    EXPECT_EQ(update.changed_pixels, 0u);
+    EXPECT_EQ(update.size, update.adaptive_header);
+    pixels[0] = white;
+    pixels[width + 3] = next;
+    EXPECT_EQ(compare(start), video::change_e::local);
+    EXPECT_EQ(update.changed_pixels, 1u);
+    ASSERT_EQ(update.size, update.adaptive_header + 13u);
+    const auto *body = update.data.data() + update.adaptive_header;
+    EXPECT_EQ(boost::endian::load_big_u16(body), 3u);
+    EXPECT_EQ(boost::endian::load_big_u16(body + 2), 1u);
+    EXPECT_EQ(boost::endian::load_little_u32(body + 9), 0xdf17c5f2u);
+    pixels[width + 3] = same;
+    EXPECT_EQ(compare(extend), video::change_e::local);
+    EXPECT_EQ(update.size, update.adaptive_header);
+    EXPECT_EQ(update.changed_pixels, 0u);
+    EXPECT_EQ(detector.damage.count, 1u);
+    EXPECT_EQ(compare(extend), video::change_e::unchanged);
+  }
+
+  /** @brief FP16 never takes the old eight-bit drawing path, even when a stale heartbeat arrives. */
+  TEST_F(HdrLocalUpdates, ClipsP010WithoutSendingToAnIncompatibleRenderer) {
+    using enum update_t::mode_e;
+    update.color = update_t::color_e::legacy;
+    pixels.back() = bright;
+    EXPECT_EQ(compare(start), video::change_e::local);
+    EXPECT_EQ(update.size, 0u);
+    ASSERT_EQ(detector.damage.count, 1u);
+    EXPECT_EQ(detector.damage.regions[0].left, 510);
+    EXPECT_EQ(detector.damage.regions[0].top, 254);
+    EXPECT_EQ(detector.damage.regions[0].right, 514);
+    EXPECT_EQ(detector.damage.regions[0].bottom, 258);
+    EXPECT_EQ(compare(start), video::change_e::unchanged);
+    EXPECT_EQ(detector.damage.count, 0u);
+    update.color = update_t::color_e::sdr;
+    pixels[0] = white;
+    EXPECT_EQ(compare(start), video::change_e::local);
+    EXPECT_EQ(update.size, 0u);
+    update.color = update_t::color_e::hdr;
+    update.patterns = false;
+    pixels[0] = black;
+    EXPECT_EQ(compare(start), video::change_e::local);
+    EXPECT_EQ(update.size, 0u);
+    update.patterns = true;
+    pixels[0] = bright;
+    EXPECT_EQ(compare(start), video::change_e::local);
+    ASSERT_EQ(update.size, 45u);
+    EXPECT_EQ(update.data[19], update.hdr_flag);
+    EXPECT_EQ(compare(off), video::change_e::unchanged);
+  }
+
+  /** @brief Keep all V3 pattern optimizations, including a reference to a confirmed repeated bitmap. */
+  TEST_F(HdrLocalUpdates, RetainsPatternsAndCopiesTheConfirmedSource) {
+    using enum update_t::mode_e;
+    for (unsigned end : {320u, 336u}) {
+      for (unsigned y = 0; y < 192; ++y) {
+        for (unsigned x = 0; x < end; ++x) {
+          pixels[width * y + x] = (x + y) % 2 ? bright : white;
+        }
+      }
+      update.reference = update.serial;
+      compare(end == 320 ? start : extend);
+      ASSERT_EQ(update.pattern_count, 1u);
+      ASSERT_GT(update.size, update.adaptive_header);
+      EXPECT_EQ(update.data[3], 4u);
+      EXPECT_EQ(update.data[19] & update.hdr_flag, update.hdr_flag);
+      if (end == 336) {
+        EXPECT_EQ(boost::endian::load_big_u32(update.data.data() + 20), update.reference);
+        EXPECT_EQ(update.data[update.adaptive_header + 8], 6u);
+      }
+    }
+  }
+
+  /** @brief The V4 SDR command body is byte-for-byte V3, including three-byte fills. */
+  TEST(WindowsFrameChange, ColorAwareSdrRetainsTheLegacyWireBody) {
+    using encoder_t = dxgi::adaptive_update_encoder_t;
+    encoder_t encoder;
+    video::local_update_t update;
+    update.adaptive = update.patterns = true;
+    std::vector<std::uint32_t> grid(encoder_t::words(64, 32));
+    grid[0] = grid[1] = 8;
+    grid[3] = 2 * 64 * 32;
+    grid[4] = 0xff332211;
+    update.serial = 1;
+    ASSERT_TRUE(encoder.encode(update, 64, 32, grid));
+    const auto old = update;
+    update.serial = 2;
+    update.color = video::local_update_t::color_e::sdr;
+    ASSERT_TRUE(encoder.encode(update, 64, 32, grid));
+    EXPECT_EQ(update.size, 44u);
+    EXPECT_EQ(old.size, update.size);
+    EXPECT_EQ(old.data[3], 3);
+    EXPECT_EQ(update.data[3], 4);
+    EXPECT_EQ(std::memcmp(old.data.data() + 4, update.data.data() + 4, update.size - 4), 0);
+    update.mode = video::local_update_t::mode_e::extend;
+    update.reference = update.background = 2;
+    update.serial = 3;
+    update.color = video::local_update_t::color_e::hdr;
+    EXPECT_FALSE(encoder.encode(update, 64, 32, grid));
+    EXPECT_EQ(update.size, 0u);
+  }
+
   /** @brief Decode real GPU output, including a dropped update, a move, a clear and an incomplete edge tile. */
   TEST(WindowsFrameChange, LosslessSnapshotsFollowTheVideoBaseAcrossDroppedUpdates) {
     using enum video::change_e;

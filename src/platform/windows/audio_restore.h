@@ -25,7 +25,15 @@ namespace platf::audio {
     std::array<std::wstring, Roles> original {};  ///< Original ID for each owned role.
     std::wstring selected;  ///< Endpoint assigned by Sunshine.
 
-    /** @brief Snapshot every role before changing any role and roll back partial failures at teardown. */
+    /**
+     * @brief Snapshot every role before changing any role and roll back partial failures at teardown.
+     *
+     * @param id Target endpoint ID.
+     * @param read Reads the current default endpoint ID for a role.
+     * @param write Applies an endpoint ID to a role and reports success.
+     * @param require_all Reject the change if any original default is unknown.
+     * @return True if all required snapshots and assignments succeeded.
+     */
     bool assign(const std::wstring &id, auto read, auto write, bool require_all = false) {
       std::array<std::wstring, Roles> before;
       for (size_t role = 0; role < Roles; ++role) {
@@ -48,7 +56,13 @@ namespace platf::audio {
       return success;
     }
 
-    /** @brief Release owned roles, retaining failed restorations for a later retry. */
+    /**
+     * @brief Release owned roles, retaining failed restorations for a later retry.
+     *
+     * @param read Reads the current default endpoint ID for a role.
+     * @param write Applies an endpoint ID to a role and reports success.
+     * @return True when no role still needs restoration.
+     */
     bool restore(auto read, auto write) {
       bool complete = true;
       for (size_t role = 0; role < Roles; ++role) {
@@ -70,7 +84,14 @@ namespace platf::audio {
   template<size_t Roles>
   class microphone_routes_t {
   public:
-    /** @brief Apply the first stream's route only if every original default can be restored. */
+    /**
+     * @brief Apply the first stream's route only if every original default can be restored.
+     *
+     * @param id Target endpoint ID.
+     * @param read Reads the current default endpoint ID for a role.
+     * @param write Applies an endpoint ID to a role and reports success.
+     * @return True when this stream can share the recording route.
+     */
     bool connect(const std::wstring &id, auto read, auto write) {
       std::lock_guard lock(mutex);
       if (streams) {
@@ -88,7 +109,14 @@ namespace platf::audio {
       return true;
     }
 
-    /** @brief Restore on the last disconnect, retrying transient failures without overwriting manual switches. */
+    /**
+     * @brief Restore on the last disconnect, retrying transient failures without overwriting manual switches.
+     *
+     * @param read Reads the current default endpoint ID for a role.
+     * @param write Applies an endpoint ID to a role and reports success.
+     * @param retry Waits between restoration attempts.
+     * @return False if the final restoration still needs a retry.
+     */
     bool disconnect(auto read, auto write, auto retry) {
       std::lock_guard lock(mutex);
       if (!streams || --streams) {
@@ -111,9 +139,19 @@ namespace platf::audio {
     default_routes_t<Roles> routes;  ///< Recording defaults owned by Sunbeam.
   };
 
-  /** @brief Keep VB-CABLE selected for the lifetime of the established stream audio worker. */
+  /**
+   * @brief Keep VB-CABLE selected for the lifetime of the established stream audio worker.
+   *
+   * @return A guard that releases the shared route on destruction, or null if unavailable.
+   */
   std::unique_ptr<platf::deinit_t> route_microphone();
 
-  /** @brief Restore Windows routes and optionally mute the resulting default playback endpoint. */
+  /**
+   * @brief Restore Windows routes and optionally mute the resulting default playback endpoint.
+   *
+   * @param control Platform audio controller that owns the routes.
+   * @param mute Whether to mute the restored playback endpoint.
+   * @return True when no playback route still needs restoration.
+   */
   bool finish_capture(platf::audio_control_t &control, bool mute);
 }  // namespace platf::audio

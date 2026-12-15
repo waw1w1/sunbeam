@@ -28,6 +28,14 @@ namespace video {
       extend  ///< Keep comparing with the same video image until normal encoding resumes.
     };
 
+    /** @brief Pixel representation selected by a matching renderer heartbeat and video surface. */
+    enum class color_e {
+      legacy,  ///< Versions 1–3 use SDR RGBA8.
+      sdr,  ///< Version 4 carrying the unchanged SDR commands.
+      hdr  ///< Version 4 carrying BT.2020 PQ R10G10B10A2 pixels.
+    };
+
+    static constexpr unsigned hdr_flag = 4;  ///< Version 4 flag on every HDR fragment, including clears.
     static constexpr unsigned header = 20;  ///< Bytes before the zlib stream.
     static constexpr unsigned max_tiles = 96;  ///< Legacy v1 tile limit, independent of adaptive updates.
     static constexpr unsigned tile_words = 257;  ///< One coordinate pair and 256 RGBA pixels.
@@ -42,15 +50,18 @@ namespace video {
     std::array<unsigned char, adaptive_header + packed_capacity> data {};  ///< Logical snapshot in network order.
     unsigned size = 0;  ///< A header alone removes the overlay, restoring the video image.
     mode_e mode = mode_e::off;  ///< Encoder-thread request for the next comparison.
+    color_e color = color_e::legacy;  ///< Keep SDR references and HDR references separate.
     bool adaptive = false;  ///< Receiver has explicitly negotiated adaptive updates.
     bool patterns = false;  ///< Renderer can repeat an exact source bitmap over a larger region.
     bool interleaved = false;  ///< One small drawing during motion, followed immediately by video.
     unsigned pattern_count = 0;  ///< Repeated regions in this snapshot, excluding solid fills.
     bool refining = false;  ///< A new video base still needs detail passes before partial coverage.
-    std::uint32_t serial = 0, reference = 0;  ///< Next serial and most recent usable draw acknowledgment.
+    std::uint32_t serial = 0;  ///< Serial assigned to the next drawing.
+    std::uint32_t reference = 0;  ///< Most recent usable drawing acknowledgment.
     unsigned budget = packed_capacity;  ///< Estimated beneficial packed bytes for this capture.
     unsigned changed_tiles = 0;  ///< Full-grid change count relative to the current video picture.
-    unsigned changed_pixels = 0;  ///< Exact v3 source pixel difference from the selected base.
+    unsigned changed_pixels = 0;  ///< Changed drawing samples relative to the selected base.
+    unsigned bitmap_pixels = 0;  ///< Literal texels required after GPU pattern reuse, before the atlas capacity check.
     std::uint32_t background = 0;  ///< Confirmed, flat drawing underneath a foreground-only update.
   };
 
@@ -59,7 +70,11 @@ namespace video {
   public:
     using clock = std::chrono::steady_clock;  ///< Monotonic clock shared with video capture.
 
-    /** @brief Only a settled video reference may be frozen under a lossless overlay. */
+    /**
+     * @brief Only a settled video reference may be frozen under a lossless overlay.
+     *
+     * @return True if no refinement pass is pending.
+     */
     bool settled() const {
       return refine == 0;
     }

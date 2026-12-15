@@ -19,7 +19,12 @@ namespace stream {
   public:
     using clock = std::chrono::steady_clock;  ///< Sender clock.
 
-    /** @brief Record missing data before reconstruction, once per reported block. */
+    /**
+     * @brief Record missing data before reconstruction, once per reported block.
+     *
+     * @param missing Data shards absent before FEC recovery.
+     * @param insufficient Whether the block could not be reconstructed.
+     */
     void block(unsigned missing, bool insufficient) {
       gaps.fetch_add(missing, std::memory_order_relaxed);
       if (insufficient) {
@@ -27,19 +32,34 @@ namespace stream {
       }
     }
 
-    /** @brief Count first requests only, including those denied by the repair budget. */
+    /**
+     * @brief Count first requests only, including those denied by the repair budget.
+     *
+     * @param count Newly requested data shards.
+     */
     void request(unsigned count) {
       requests.fetch_add(count, std::memory_order_relaxed);
     }
 
-    /** @brief Accept fresh reports with real frame samples. Frame loss is a separate distress signal. */
+    /**
+     * @brief Accept fresh reports with real frame samples. Frame loss is a separate distress signal.
+     *
+     * @param hundredths Lost frames in hundredths of a percent.
+     * @param frames Number of frames sampled.
+     * @param age_ms Age of the last frame in milliseconds.
+     */
     void phone(unsigned hundredths, unsigned frames, unsigned age_ms) {
       if (hundredths <= 10000 && frames && frames != UINT32_MAX && age_ms <= 1500) {
         feedback.store(hundredths, std::memory_order_relaxed);
       }
     }
 
-    /** @brief Map estimated missing data fraction to ordinary parity points. */
+    /**
+     * @brief Map estimated missing data fraction to ordinary parity points.
+     *
+     * @param loss Estimated fraction of missing data shards.
+     * @return Requested parity percentage for an ordinary frame.
+     */
     static int target(double loss) {
       if (loss <= 0) {
         return 0;

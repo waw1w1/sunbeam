@@ -109,7 +109,7 @@ endif()
 if(WIN32 AND SUNSHINE_USE_STATIC_QT AND SUNSHINE_ENABLE_TRAY)
     # The Windows tray uses SVG/ICO. Web image decoding runs in the browser.
     set(_unused_tray_plugins
-            Qt6::QGifPlugin Qt6::QICNSPlugin Qt6::QTgaPlugin
+            Qt6::QGifPlugin Qt6::QICNSPlugin Qt6::QJpegPlugin Qt6::QTgaPlugin
             Qt6::QTiffPlugin Qt6::QWbmpPlugin Qt6::QWebpPlugin)
     qt6_import_plugins(sunshine EXCLUDE ${_unused_tray_plugins})
     if(TARGET test_sunshine)
@@ -147,7 +147,8 @@ if(WIN32 AND NOT CMAKE_CROSSCOMPILING AND CMAKE_BUILD_TYPE STREQUAL "Release")
         if(TARGET ${host_target})
             add_dependencies(${host_target} sunshine_shaders)
             set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"
-                    "${CMAKE_SOURCE_DIR}/tests/unit/platform/windows/test_hdr_tonemap.cpp" TARGET_DIRECTORY ${host_target}
+                    "${CMAKE_SOURCE_DIR}/tests/unit/platform/windows/test_hdr_tonemap.cpp"
+                    TARGET_DIRECTORY ${host_target}
                     PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/compiled-shaders"
                     COMPILE_DEFINITIONS SUNSHINE_SHADER_CACHE)
         endif()

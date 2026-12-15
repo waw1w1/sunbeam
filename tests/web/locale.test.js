@@ -23,7 +23,13 @@ describe('locale initialization', () => {
     expect(Object.keys(files).length).toBeGreaterThan(1)
     for (const [path, load] of Object.entries(files)) {
       const locale = path.split('/').pop().replace('.json', '')
-      const { messages } = await loadLocaleMessages(locale, async () => (await load()).default)
+      const loadCatalog = vi.fn(async () => (await load()).default)
+      const { messages } = await loadLocaleMessages(locale, loadCatalog)
+      if (locale === 'en') {
+        expect(loadCatalog).not.toHaveBeenCalled()
+      } else {
+        expect(loadCatalog).toHaveBeenCalledWith('./assets/locale/' + locale + '.json')
+      }
       for (const key of ['category_weak_network', 'auto_fec', 'auto_fec_desc', 'packet_pacing', 'packet_pacing_desc']) {
         expect(messages[locale].config[key], `${locale}.${key}`).toMatch(/\S/)
       }

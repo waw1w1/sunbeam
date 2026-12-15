@@ -33,8 +33,8 @@ else {
     }
 }
 
-const emitTrayIconsPlugin = {
-    name: 'emit-tray-icons',
+const staticAssetsPlugin = {
+    name: 'sunshine-static-assets',
     buildStart() {
         // Serve notices locally, including on hosts without Internet access.
         for (const name of ['LICENSE', 'NOTICE']) {
@@ -59,19 +59,24 @@ const emitTrayIconsPlugin = {
             });
         }
     },
+    // Vite copies public files verbatim. Compact only the shipped translation catalogs.
+    writeBundle({ dir }) {
+        const locales = resolve(dir, 'assets/locale');
+        for (const entry of fs.readdirSync(locales, { withFileTypes: true })) {
+            if (entry.isFile() && entry.name.endsWith('.json')) {
+                const file = resolve(locales, entry.name);
+                fs.writeFileSync(file, JSON.stringify(JSON.parse(fs.readFileSync(file, 'utf8'))));
+            }
+        }
+    },
 };
 
 // https://vitejs.dev/config/
 export default defineConfig({
-    resolve: {
-        alias: {
-            vue: 'vue/dist/vue.esm-bundler.js'
-        }
-    },
     base: '/',
     plugins: [
         vue(),
-        emitTrayIconsPlugin,
+        staticAssetsPlugin,
         // The Codecov vite plugin should be after all other plugins
         codecovVitePlugin({
             enableBundleAnalysis: true,

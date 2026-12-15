@@ -4,8 +4,11 @@
  */
 #pragma once
 
+#include "mtt_display.h"
+
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <windows.h>
@@ -28,6 +31,23 @@ namespace platf::super_screen {
     double refresh_rate {};  ///< Refresh rate in Hz, including fractional rates.
   };
 
+  /**
+   * @brief Set HDR on just one CCD target through libdisplaydevice.
+   *
+   * @param path Verified virtual display path.
+   * @param enable Whether to enable HDR on this target.
+   * @return True if Windows accepted the request.
+   */
+  bool set_target_hdr(const DISPLAYCONFIG_PATH_INFO &path, bool enable);
+
+  /**
+   * @brief Read a fresh DXGI output descriptor, returning no value if the source is unavailable.
+   *
+   * @param name GDI name of the capture source.
+   * @return Whether DXGI reports BT.2020 with PQ, or no value if unavailable.
+   */
+  std::optional<bool> output_is_pq(const std::string &name);
+
   /** @brief Windows CCD operations, replaceable for tests on simulated topologies. */
   struct display_api_t {
     decltype(&GetDisplayConfigBufferSizes) sizes = GetDisplayConfigBufferSizes;  ///< Size the query buffers.
@@ -37,6 +57,9 @@ namespace platf::super_screen {
     decltype(&EnumDisplaySettingsW) enum_mode = EnumDisplaySettingsW;  ///< Enumerate timings exposed by a GDI source.
     decltype(&ChangeDisplaySettingsExW) change_mode = ChangeDisplaySettingsExW;  ///< Select an advertised timing on an isolated source.
     decltype(&Sleep) wait = Sleep;  ///< Yield between bounded target-enumeration retries.
+    decltype(&set_target_hdr) set_hdr = set_target_hdr;  ///< Per-path HDR setter.
+    decltype(&output_is_pq) pq = output_is_pq;  ///< Independently verify the capture output.
+    decltype(&mtt_display_t::current_target) locate = mtt_display_t::current_target;  ///< Authenticate a replacement CCD endpoint through SetupAPI.
   };
 
   /** @brief Own one snapshot across virtual monitor creation and subsequent mode changes. Serialize calls. */
@@ -50,9 +73,17 @@ namespace platf::super_screen {
     explicit layout_t(display_api_t api = {}, bool preserve_originals = false);
     /** @brief Attempt to restore an outstanding snapshot. Prefer explicit restore for error handling. */
     ~layout_t();
-    /** @brief Set the dedicated recovery file before starting a session or recovering on startup. */
+    /**
+     * @brief Set the dedicated recovery file before starting a session or recovering on startup.
+     *
+     * @param path Dedicated desktop recovery file.
+     */
     void set_recovery_path(std::filesystem::path path);
-    /** @brief Report an in-memory snapshot or a recovery file requiring inspection. */
+    /**
+     * @brief Report an in-memory snapshot or a recovery file requiring inspection.
+     *
+     * @return True if recovery state exists in memory or on disk.
+     */
     bool has_saved_layout() const;
     /**
      * @brief Capture the complete active desktop before creating the virtual monitor.
@@ -74,6 +105,14 @@ namespace platf::super_screen {
      */
     bool activate(LUID adapter, UINT32 target, const mode_t &mode, std::string &capture_gdi_name, std::string &error, std::stop_token stop = {});
     /**
+     * @brief Synchronize the verified virtual target with the client's HDR preference.
+     * @param requested True to request HDR10, false to request SDR.
+     * @param capture Receives the current GDI name after any display re-enumeration.
+     * @param stop Cancellation from the owning display transition.
+     * @return Whether PQ capture is verified, or no value if the target or its timing was lost or canceled.
+     */
+    std::optional<bool> configure_hdr(bool requested, std::string &capture, std::stop_token stop = {});
+    /**
      * @brief Restore as much of the original desktop as Windows can verify.
      * @param error Receives a diagnostic when full restoration is pending.
      * @param adapter_released Allow a replacement output only after the dedicated adapter is disabled.
@@ -87,7 +126,12 @@ namespace platf::super_screen {
      * @return True if the original layout has been restored or no snapshot is pending.
      */
     bool restore(std::string &error, bool keep_for_driver_release = false);
-    /** @brief Remove the journal after verified layout restoration and driver teardown. */
+    /**
+     * @brief Remove the journal after verified layout restoration and driver teardown.
+     *
+     * @param error Receives a diagnostic on failure.
+     * @return True if no recovery file remains.
+     */
     bool finish_recovery(std::string &error);
 
   private:

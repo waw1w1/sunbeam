@@ -19,5 +19,16 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex)
     }
 
     GroupMemoryBarrierWithGroupSync();
-    if (index == 0 && dirty != 0) InterlockedAdd(changed_groups[0], 1);
+    if (index == 0 && dirty != 0) {
+        InterlockedAdd(changed_groups[0], 1);
+        // A matching HDR video surface can restrict its P010 conversion even
+        // when the receiver cannot display independent 10-bit drawings.
+        uint words;
+        changed_groups.GetDimensions(words);
+        if (words > 1) {
+            uint cell = (pixel.y >> 8) * ((width + 255) >> 8) + (pixel.x >> 8);
+            uint mask = (1u << ((pixel.x >> 4) & 15)) | (65536u << ((pixel.y >> 4) & 15));
+            InterlockedOr(changed_groups[1 + cell], mask);
+        }
+    }
 }

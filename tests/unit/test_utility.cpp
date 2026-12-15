@@ -141,6 +141,30 @@ TEST(UtilityHexVecTests, SingleByte) {
   EXPECT_EQ(result, "42");
 }
 
+/** @brief Both encoders agree on every byte, including embedded zeros and signed characters. */
+TEST(UtilityHexVecTests, RoundTripsEveryByteInBothOrders) {
+  std::array<std::byte, 256> bytes;
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<std::byte>(i);
+  }
+  const std::string binary {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+  for (const bool rev : {false, true}) {
+    const auto encoded = util::hex_vec(binary, rev);
+    EXPECT_EQ(util::hex(bytes, rev).to_string(), encoded);
+    EXPECT_EQ(util::from_hex<decltype(bytes)>(encoded, rev), bytes);
+    EXPECT_EQ(util::from_hex_vec(encoded, rev), binary);
+  }
+}
+
+/** @brief Fixed-width values pad a lone digit while byte strings keep only complete pairs. */
+TEST(UtilityFromHexVecTests, PreservesLegacyPaddingAndDigitRules) {
+  EXPECT_EQ(util::from_hex_vec(":a:B:c"), std::string(1, static_cast<char>(0xbc)));
+  EXPECT_EQ(util::from_hex_vec("Z"), "");
+  EXPECT_EQ(util::from_hex_vec("0:g"), std::string(1, '\x10'));
+  EXPECT_EQ(util::from_hex<std::uint8_t>("0:Z"), 35);
+  EXPECT_EQ(util::from_hex<std::uint8_t>(" : "), 0);
+}
+
 TEST(UtilityFromHexTests, ParseHexToUint32) {
   const auto result = util::from_hex<std::uint32_t>("DEADBEEF", true);
   EXPECT_EQ(result, util::endian::big(std::uint32_t {0xDEADBEEF}));

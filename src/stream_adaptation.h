@@ -31,7 +31,13 @@ namespace stream {
       size_t blocks;  ///< Required FEC blocks before the oversized-frame fallback.
       size_t width;  ///< Data datagrams in each non-final block.
 
-      /** @brief Compute exactly the packetizer's byte-first split, including its integer truncation. */
+      /**
+       * @brief Compute exactly the packetizer's byte-first split, including its integer truncation.
+       *
+       * @param bytes Frame size in bytes before padding.
+       * @param blocksize Data bytes per shard.
+       * @param pct Requested parity percentage.
+       */
       layout_t(size_t bytes, size_t blocksize, int pct) {
         const auto limit = max_data_shards(pct);
         data = (bytes + blocksize - 1) / blocksize;
@@ -39,7 +45,14 @@ namespace stream {
         width = (bytes / std::clamp<size_t>(blocks, 1, max_blocks) + blocksize - 1) / blocksize;
       }
 
-      /** @brief Count recovery shards after rounding and the client's minimum. */
+      /**
+       * @brief Count recovery shards after rounding and the client's minimum.
+       *
+       * @param n Data shards in this block.
+       * @param pct Requested parity percentage.
+       * @param minimum Minimum recovery shards per protected block.
+       * @return Number of parity shards, or zero when FEC is disabled.
+       */
       static size_t parity(size_t n, size_t pct, size_t minimum) {
         return pct ? std::max(minimum, (n * pct + 99) / 100) : 0;
       }
@@ -70,7 +83,22 @@ namespace stream {
     automatic_fec_t automatic;  ///< Session-local loss and repair observations.
     video_budget_t budget;  ///< Shared allowance for padded video, parity and selective repairs.
 
-    /** @brief Apply explicit user modes without mixing legacy live FEC expressions into the result. */
+    /**
+     * @brief Apply explicit user modes without mixing legacy live FEC expressions into the result.
+     *
+     * @param transport Live policy selected for this frame.
+     * @param now Current sender time.
+     * @param auto_fec Whether the sender manages protection automatically.
+     * @param manual Configured fixed FEC percentage.
+     * @param priority Whether this is an IDR or recovery picture.
+     * @param bytes Frame size in bytes before padding.
+     * @param blocksize Data bytes per shard.
+     * @param minimum Minimum recovery shards per protected block.
+     * @param kbps Negotiated video bitrate in kilobits per second.
+     * @param overhead Additional bytes charged per datagram.
+     * @param fps Negotiated video frame rate.
+     * @return Protection and pacing settings for this frame.
+     */
     protection_t protect(const live::modules_t &transport, clock::time_point now, bool auto_fec, int manual, bool priority, size_t bytes, size_t blocksize, int minimum, int kbps, size_t overhead, double fps) {
       // Keep a fixed 20% comparison baseline in automatic diagnostics, independent of the manual setting.
       auto result = decide(transport, auto_fec ? 20 : manual, priority, bytes, blocksize, minimum);
@@ -110,19 +138,33 @@ namespace stream {
       return result;
     }
 
-    /** @brief Publish one validated phone frame-loss sample in hundredths of a percent. */
+    /**
+     * @brief Publish one validated phone frame-loss sample in hundredths of a percent.
+     *
+     * @param hundredths Lost frames in hundredths of a percent.
+     */
     void phone(std::uint32_t hundredths) {
       if (hundredths <= 10000) {
         latest_loss.store(hundredths, std::memory_order_relaxed);
       }
     }
 
-    /** @brief Include resend traffic in the next sender load estimate. */
+    /**
+     * @brief Include resend traffic in the next sender load estimate.
+     *
+     * @param bytes Retransmitted bytes.
+     */
     void resent(size_t bytes) {
       retry_bytes.fetch_add(bytes, std::memory_order_relaxed);
     }
 
-    /** @brief Track 125 ms of actual compressed video and retransmission demand, excluding discretionary parity. */
+    /**
+     * @brief Track 125 ms of actual compressed video and retransmission demand, excluding discretionary parity.
+     *
+     * @param now Current sender time.
+     * @param bytes Compressed frame size in bytes.
+     * @param kbps Encoder target in kilobits per second.
+     */
     void demand(clock::time_point now, size_t bytes, int kbps) {
       using namespace std::chrono_literals;
       if (!load_start) {
@@ -150,19 +192,32 @@ namespace stream {
       }
     }
 
-    /** @brief Count one deduplicated block with missing video data on the control thread. */
+    /**
+     * @brief Count one deduplicated block with missing video data on the control thread.
+     *
+     * @param insufficient Whether the block could not be reconstructed.
+     */
     void report(bool insufficient) {
       (insufficient ? failures : repairs).fetch_add(1, std::memory_order_relaxed);
     }
 
-    /** @brief Publish a fresh control acknowledgement, ignoring uninitialized RTT. */
+    /**
+     * @brief Publish a fresh control acknowledgement, ignoring uninitialized RTT.
+     *
+     * @param ms Control channel round-trip time in milliseconds.
+     */
     void rtt(unsigned ms) {
       if (ms) {
         latest.store(ms, std::memory_order_relaxed);
       }
     }
 
-    /** @brief Update normalized evidence twice per second on the sender thread. */
+    /**
+     * @brief Update normalized evidence twice per second on the sender thread.
+     *
+     * @param now Current sender time.
+     * @param queued Whether another frame is already waiting to be sent.
+     */
     void observe(clock::time_point now, bool queued) {
       using namespace std::chrono_literals;
       if (!start) {
@@ -199,7 +254,15 @@ namespace stream {
       pending += queued;
     }
 
-    /** @brief Compute parity costs with the same aligned block split as the packetizer. */
+    /**
+     * @brief Compute parity costs with the same aligned block split as the packetizer.
+     *
+     * @param bytes Frame size in bytes before padding.
+     * @param blocksize Data bytes per shard.
+     * @param minimum Minimum recovery shards per protected block.
+     * @param pct Requested parity percentage.
+     * @return Total parity shards, or no value for an unsupported block layout.
+     */
     static std::optional<int> cost(size_t bytes, size_t blocksize, int minimum, int pct) {
       if (!bytes || !blocksize || !pct) {
         return 0;
@@ -220,7 +283,17 @@ namespace stream {
       return total;
     }
 
-    /** @brief Evaluate live policies, charging priority boosts against savings and extra FEC separately. */
+    /**
+     * @brief Evaluate live policies, charging priority boosts against savings and extra FEC separately.
+     *
+     * @param policy Active live policy bundle.
+     * @param base Baseline FEC percentage.
+     * @param priority Whether this is an IDR or recovery picture.
+     * @param bytes Frame size in bytes before padding.
+     * @param blocksize Data bytes per shard.
+     * @param minimum Minimum recovery shards per protected block.
+     * @return Per-frame policy decision before automatic budget adjustment.
+     */
     protection_t decide(const live::modules_t &policy, int base, bool priority, size_t bytes, size_t blocksize, int minimum) {
       protection_t result;
       result.priority = priority;

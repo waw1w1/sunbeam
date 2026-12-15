@@ -620,28 +620,53 @@ namespace video {
       return result;
     }
 
-    /** @brief Use the encoder's existing output metadata without requesting a reconstructed frame. */
+    /**
+     * @brief Use the encoder's existing output metadata without requesting a reconstructed frame.
+     *
+     * @param detail Refinement state to update from the last picture.
+     * @param cadence Interleaving state to update from the same picture.
+     * @param change Input change classification.
+     * @param recovery Whether the picture repairs a lost reference.
+     * @param settled Whether the video reference has finished refining.
+     */
     void observe_detail(av1_refinement_t &detail, av1_cadence_t &cadence, change_e change, bool recovery, bool settled) const {
       detail.observe(change, recovery, settled, last_qp, last_satd);
       cadence.observe(change, recovery ? 0 : device->local_update.changed_pixels, last_qp, last_satd, last_size);
     }
 
-    /** @brief Adjust only the hardware rate controller's estimate of video submissions. */
+    /**
+     * @brief Adjust only the hardware rate controller's estimate of video submissions.
+     *
+     * @param mixed Whether a local drawing replaces one video submission.
+     * @return True if the encoder accepts the requested cadence.
+     */
     bool set_mixed_cadence(bool mixed) {
       return device->nvenc->set_mixed_cadence(mixed);
     }
 
-    /** @brief Report the result of comparing this encoder's actual converted inputs. */
+    /**
+     * @brief Report the result of comparing this encoder's actual converted inputs.
+     *
+     * @return Classification of the latest converted input.
+     */
     change_e change() const {
       return device->change;
     }
 
-    /** @brief Access this encoder's bounded local update request and result on the capture thread. */
+    /**
+     * @brief Access this encoder's bounded local update request and result on the capture thread.
+     *
+     * @return The capture device's current update buffer.
+     */
     local_update_t &local_update() {
       return device->local_update;
     }
 
-    /** @brief Apply receiver-driven changes between submissions on the encoder thread. */
+    /**
+     * @brief Apply receiver-driven changes between submissions on the encoder thread.
+     *
+     * @param percent Requested percentage of the initial encoder bitrate.
+     */
     void set_rate_percent(unsigned percent) {
       device->nvenc->set_rate_percent(percent);
     }
@@ -830,64 +855,26 @@ namespace video {
       platf::pix_fmt_e::ayuv,
       platf::pix_fmt_e::yuv444p16
     ),
-    {
-      {},  // Common options
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_nvenc"s,
-      {},  // capabilities
-    },
-    {
-      {},  // Common options
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_nvenc"s,
-      {},  // capabilities
-    },
-    {
-      {},  // Common options
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_nvenc"s,
-      {},  // capabilities
-    },
+    {.name = "av1_nvenc"s},
+    {.name = "hevc_nvenc"s},
+    {.name = "h264_nvenc"s},
     PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT | ASYNC_TEARDOWN  // flags
   };
 #elif !defined(__APPLE__)
   encoder_t nvenc {
     "nvenc"sv,
     std::make_unique<encoder_platform_formats_avcodec>(
-  #ifdef _WIN32
-      AV_HWDEVICE_TYPE_D3D11VA,
-      AV_HWDEVICE_TYPE_NONE,
-      AV_PIX_FMT_D3D11,
-  #else
       AV_HWDEVICE_TYPE_CUDA,
       AV_HWDEVICE_TYPE_NONE,
       AV_PIX_FMT_CUDA,
-  #endif
       AV_PIX_FMT_NV12,
       AV_PIX_FMT_P010,
       AV_PIX_FMT_YUV444P,
       AV_PIX_FMT_YUV444P16,
-  #ifdef _WIN32
-      dxgi_init_avcodec_hardware_input_buffer
-  #else
       cuda_init_avcodec_hardware_input_buffer
-  #endif
     ),
     {
-      // Common options
-      {
+      .common_options = {
         {"delay"s, 0},
         {"forced-idr"s, 1},
         {"zerolatency"s, 1},
@@ -899,17 +886,10 @@ namespace video {
         {"multipass"s, &config::video.nv_legacy.multipass},
         {"spatial-aq"s, &config::video.nv_legacy.spatial_aq},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_nvenc"s,
-      {},  // capabilities
+      .name = "av1_nvenc"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"delay"s, 0},
         {"forced-idr"s, 1},
         {"zerolatency"s, 1},
@@ -921,24 +901,14 @@ namespace video {
         {"multipass"s, &config::video.nv_legacy.multipass},
         {"spatial-aq"s, &config::video.nv_legacy.spatial_aq},
       },
-      {
-        // SDR-specific options
-        {"profile"s, std::to_underlying(nv::profile_hevc_e::main)},
-      },
-      {
-        // HDR-specific options
-        {"profile"s, std::to_underlying(nv::profile_hevc_e::main_10)},
-      },
+      .sdr_options = {{"profile"s, std::to_underlying(nv::profile_hevc_e::main)}},
+      .hdr_options = {{"profile"s, std::to_underlying(nv::profile_hevc_e::main_10)}},
       // libavcodec will automatically use the rext profile for
       // YUV444 SDR and HDR content, so it doesn't need to be specified here
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_nvenc"s,
-      {},  // capabilities
+      .name = "hevc_nvenc"s,
     },
     {
-      {
+      .common_options = {
         {"delay"s, 0},
         {"forced-idr"s, 1},
         {"zerolatency"s, 1},
@@ -951,16 +921,8 @@ namespace video {
         {"multipass"s, &config::video.nv_legacy.multipass},
         {"spatial-aq"s, &config::video.nv_legacy.spatial_aq},
       },
-      {
-        // SDR-specific options
-        {"profile"s, std::to_underlying(nv::profile_h264_e::high)},
-      },
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_nvenc"s,
-      {},  // capabilities
+      .sdr_options = {{"profile"s, std::to_underlying(nv::profile_h264_e::high)}},
+      .name = "h264_nvenc"s,
     },
     PARALLEL_ENCODING | YUV444_SUPPORT
   };
@@ -983,37 +945,21 @@ namespace video {
       dxgi_init_avcodec_hardware_input_buffer
     ),
     {
-      // Common options
-      {
+      .common_options = {
         {"preset"s, &config::video.qsv.qsv_preset},
         {"forced_idr"s, 1},
         {"async_depth"s, 1},
         {"low_delay_brc"s, 1},
         {"low_power"s, 1},
       },
-      {
-        // SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_av1_e::main)},
-      },
-      {
-        // HDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_av1_e::main)},
-      },
-      {
-        // YUV444 SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_av1_e::high)},
-      },
-      {
-        // YUV444 HDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_av1_e::high)},
-      },
-      {},  // Fallback options
-      "av1_qsv"s,
-      {},  // capabilities
+      .sdr_options = {{"profile"s, std::to_underlying(qsv::profile_av1_e::main)}},
+      .hdr_options = {{"profile"s, std::to_underlying(qsv::profile_av1_e::main)}},
+      .sdr444_options = {{"profile"s, std::to_underlying(qsv::profile_av1_e::high)}},
+      .hdr444_options = {{"profile"s, std::to_underlying(qsv::profile_av1_e::high)}},
+      .name = "av1_qsv"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"preset"s, &config::video.qsv.qsv_preset},
         {"forced_idr"s, 1},
         {"async_depth"s, 1},
@@ -1022,34 +968,19 @@ namespace video {
         {"recovery_point_sei"s, 0},
         {"pic_timing_sei"s, 0},
       },
-      {
-        // SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_hevc_e::main)},
-      },
-      {
-        // HDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_hevc_e::main_10)},
-      },
-      {
-        // YUV444 SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_hevc_e::rext)},
-      },
-      {
-        // YUV444 HDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_hevc_e::rext)},
-      },
-      {
-        // Fallback options
+      .sdr_options = {{"profile"s, std::to_underlying(qsv::profile_hevc_e::main)}},
+      .hdr_options = {{"profile"s, std::to_underlying(qsv::profile_hevc_e::main_10)}},
+      .sdr444_options = {{"profile"s, std::to_underlying(qsv::profile_hevc_e::rext)}},
+      .hdr444_options = {{"profile"s, std::to_underlying(qsv::profile_hevc_e::rext)}},
+      .fallback_options = {
         {"low_power"s, []() {
            return config::video.qsv.qsv_slow_hevc ? 0 : 1;
          }},
       },
-      "hevc_qsv"s,
-      {},  // capabilities
+      .name = "hevc_qsv"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"preset"s, &config::video.qsv.qsv_preset},
         {"cavlc"s, &config::video.qsv.qsv_cavlc},
         {"forced_idr"s, 1},
@@ -1061,25 +992,20 @@ namespace video {
         {"pic_timing_sei"s, 0},
         {"max_dec_frame_buffering"s, 1},
       },
-      {
-        // SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_h264_e::high)},
-      },
-      {},  // HDR-specific options
-      {
-        // YUV444 SDR-specific options
-        {"profile"s, std::to_underlying(qsv::profile_h264_e::high_444p)},
-      },
-      {},  // YUV444 HDR-specific options
-      {
-        // Fallback options
+      .sdr_options = {{"profile"s, std::to_underlying(qsv::profile_h264_e::high)}},
+      .sdr444_options = {{"profile"s, std::to_underlying(qsv::profile_h264_e::high_444p)}},
+      .fallback_options = {
         {"low_power"s, 0},  // Some old/low-end Intel GPUs don't support low power encoding
       },
-      "h264_qsv"s,
-      {},  // capabilities
+      .name = "h264_qsv"s,
     },
     PARALLEL_ENCODING | CBR_WITH_VBR | RELAXED_COMPLIANCE | NO_RC_BUF_LIMIT | YUV444_SUPPORT
   };
+
+  /** @brief Resolve AMF debug logging at encoder startup using the current log level. */
+  static int amf_debug_logging() {
+    return config::sunshine.min_log_level < 2 ? 1 : 0;
+  }
 
   /**
    * @brief Amdvce.
@@ -1097,41 +1023,29 @@ namespace video {
       dxgi_init_avcodec_hardware_input_buffer
     ),
     {
-      // Common options
-      {
+      .common_options = {
         {"filler_data"s, false},
         {"forced_idr"s, 1},
         {"latency"s, "lowest_latency"s},
         {"async_depth"s, 1},
         {"skip_frame"s, 0},
-        {"log_to_dbg"s, []() {
-           return config::sunshine.min_log_level < 2 ? 1 : 0;
-         }},
+        {"log_to_dbg"s, amf_debug_logging},
         {"preencode"s, &config::video.amd.amd_preanalysis},
         {"quality"s, &config::video.amd.amd_quality_av1},
         {"rc"s, &config::video.amd.amd_rc_av1},
         {"usage"s, &config::video.amd.amd_usage_av1},
         {"enforce_hrd"s, &config::video.amd.amd_enforce_hrd},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_amf"s,
-      {},  // capabilities
+      .name = "av1_amf"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"filler_data"s, false},
         {"forced_idr"s, 1},
         {"latency"s, 1},
         {"async_depth"s, 1},
         {"skip_frame"s, 0},
-        {"log_to_dbg"s, []() {
-           return config::sunshine.min_log_level < 2 ? 1 : 0;
-         }},
+        {"log_to_dbg"s, amf_debug_logging},
         {"gops_per_idr"s, 1},
         {"header_insertion_mode"s, "idr"s},
         {"preencode"s, &config::video.amd.amd_preanalysis},
@@ -1153,25 +1067,16 @@ namespace video {
            return "auto"s;
          }},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_amf"s,
-      {},  // capabilities
+      .name = "hevc_amf"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"filler_data"s, false},
         {"forced_idr"s, 1},
         {"latency"s, 1},
         {"async_depth"s, 1},
         {"frame_skipping"s, 0},
-        {"log_to_dbg"s, []() {
-           return config::sunshine.min_log_level < 2 ? 1 : 0;
-         }},
+        {"log_to_dbg"s, amf_debug_logging},
         {"preencode"s, &config::video.amd.amd_preanalysis},
         {"quality"s, &config::video.amd.amd_quality_h264},
         {"rc"s, &config::video.amd.amd_rc_h264},
@@ -1181,23 +1086,31 @@ namespace video {
         {"enforce_hrd"s, &config::video.amd.amd_enforce_hrd},
         {"max_au_size"s, &config::video.amd.amd_max_au_size},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {
-        // Fallback options
+      .fallback_options = {
         {"usage"s, 2 /* AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY */},  // Workaround for https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/410
       },
-      "h264_amf"s,
-      {},  // capabilities
+      .name = "h264_amf"s,
     },
     PARALLEL_ENCODING
   };
 
   /**
-   * @brief Mediafoundation.
+   * @brief Configure one Media Foundation codec for low-latency desktop streaming.
+   * @param name FFmpeg codec name.
+   * @return Independent options and probe flags for this codec.
    */
+  static encoder_t::codec_t media_foundation_codec(std::string name) {
+    return {
+      .common_options = {
+        {"hw_encoding"s, 1},
+        {"rate_control"s, "cbr"s},
+        {"scenario"s, "display_remoting"s},
+      },
+      .name = std::move(name),
+    };
+  }
+
+  /** @brief Media Foundation encoder for Qualcomm devices. */
   encoder_t mediafoundation {
     "mediafoundation"sv,
     std::make_unique<encoder_platform_formats_avcodec>(
@@ -1210,51 +1123,9 @@ namespace video {
       AV_PIX_FMT_NONE,  // No YUV444 HDR
       dxgi_init_avcodec_hardware_input_buffer
     ),
-    {
-      // Common options for AV1 - Qualcomm MF encoder
-      {
-        {"hw_encoding"s, 1},
-        {"rate_control"s, "cbr"s},
-        {"scenario"s, "display_remoting"s},
-      },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_mf"s,
-      {},  // capabilities
-    },
-    {
-      // Common options for HEVC - Qualcomm MF encoder
-      {
-        {"hw_encoding"s, 1},
-        {"rate_control"s, "cbr"s},
-        {"scenario"s, "display_remoting"s},
-      },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_mf"s,
-      {},  // capabilities
-    },
-    {
-      // Common options for H.264 - Qualcomm MF encoder
-      {
-        {"hw_encoding"s, 1},
-        {"rate_control"s, "cbr"s},
-        {"scenario"s, "display_remoting"s},
-      },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_mf"s,
-      {},  // capabilities
-    },
+    media_foundation_codec("av1_mf"),
+    media_foundation_codec("hevc_mf"),
+    media_foundation_codec("h264_mf"),
     PARALLEL_ENCODING | FIXED_GOP_SIZE  // MF encoder doesn't support on-demand IDR frames
   };
 #endif
@@ -1279,58 +1150,35 @@ namespace video {
       // We set an infinite GOP length, use a low delay prediction structure,
       // force I frames to be key frames, and set max bitrate to default to work
       // around a FFmpeg bug with CBR mode.
-      {
+      .common_options = {
         {"svtav1-params"s, "keyint=-1:pred-struct=1:force-key-frames=1:mbr=0"s},
         {"preset"s, &config::video.sw.svtav1_preset},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
 
 #ifdef ENABLE_BROKEN_AV1_ENCODER
-           // Due to bugs preventing on-demand IDR frames from working and very poor
-           // real-time encoding performance, we do not enable libsvtav1 by default.
-           // It is only suitable for testing AV1 until the IDR frame issue is fixed.
-      "libsvtav1"s,
-#else
-      {},
+      // Disabled by default until on-demand IDR and real-time encoding work reliably.
+      .name = "libsvtav1"s,
 #endif
-      {},  // capabilities
     },
     {
       // x265's Info SEI is so long that it causes the IDR picture data to be
       // kicked to the 2nd packet in the frame, breaking Moonlight's parsing logic.
       // It also looks like gop_size isn't passed on to x265, so we have to set
       // 'keyint=-1' in the parameters ourselves.
-      {
+      .common_options = {
         {"forced-idr"s, 1},
         {"x265-params"s, "info=0:keyint=-1"s},
         {"preset"s, &config::video.sw.sw_preset},
         {"tune"s, &config::video.sw.sw_tune},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "libx265"s,
-      {},  // capabilities
+      .name = "libx265"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"preset"s, &config::video.sw.sw_preset},
         {"tune"s, &config::video.sw.sw_tune},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "libx264"s,
-      {},  // capabilities
+      .name = "libx264"s,
     },
     H264_ONLY | PARALLEL_ENCODING | ALWAYS_REPROBE | YUV444_SUPPORT
   };
@@ -1352,51 +1200,30 @@ namespace video {
       vaapi_init_avcodec_hardware_input_buffer
     ),
     {
-      // Common options
-      {
+      .common_options = {
         {"async_depth"s, 1},
         {"blbrc"s, &config::video.vaapi.blbrc},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_vaapi"s,
-      {},  // capabilities
+      .name = "av1_vaapi"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"async_depth"s, 1},
         {"blbrc"s, &config::video.vaapi.blbrc},
         {"sei"s, 0},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_vaapi"s,
-      {},  // capabilities
+      .name = "hevc_vaapi"s,
     },
     {
-      // Common options
-      {
+      .common_options = {
         {"async_depth"s, 1},
         {"blbrc"s, &config::video.vaapi.blbrc},
         {"sei"s, 0},
         {"idr_interval"s, std::numeric_limits<int>::max()},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_vaapi"s,
-      {},  // capabilities
+      .name = "h264_vaapi"s,
     },
     // RC buffer size will be set in platform code if supported
     LIMITED_GOP_SIZE | PARALLEL_ENCODING | NO_RC_BUF_LIMIT
@@ -1416,8 +1243,7 @@ namespace video {
       vulkan_init_avcodec_hardware_input_buffer
     ),
     {
-      // AV1
-      {
+      .common_options = {
         {"idr_interval"s, std::numeric_limits<int>::max()},
         {"tune"s, &config::video.vk.tune},
         {"rc_mode"s, &config::video.vk.rc_mode},
@@ -1426,17 +1252,10 @@ namespace video {
         {"content"s, "rendered"s},
         {"async_depth"s, 1},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_vulkan"s,
-      {},  // capabilities
+      .name = "av1_vulkan"s,
     },
     {
-      // HEVC
-      {
+      .common_options = {
         {"idr_interval"s, std::numeric_limits<int>::max()},
         {"tune"s, &config::video.vk.tune},
         {"rc_mode"s, &config::video.vk.rc_mode},
@@ -1445,17 +1264,10 @@ namespace video {
         {"content"s, "rendered"s},
         {"async_depth"s, 1},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_vulkan"s,
-      {},  // capabilities
+      .name = "hevc_vulkan"s,
     },
     {
-      // H.264
-      {
+      .common_options = {
         {"idr_interval"s, std::numeric_limits<int>::max()},
         {"tune"s, &config::video.vk.tune},
         {"rc_mode"s, &config::video.vk.rc_mode},
@@ -1464,13 +1276,7 @@ namespace video {
         {"content"s, "rendered"s},
         {"async_depth"s, 1},
       },
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_vulkan"s,
-      {},  // capabilities
+      .name = "h264_vulkan"s,
     },
     LIMITED_GOP_SIZE | PARALLEL_ENCODING
   };
@@ -1490,39 +1296,9 @@ namespace video {
       platf::pix_fmt_e::unknown,
       platf::pix_fmt_e::unknown
     ),
-    {
-      // Common options
-      {},
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "av1_vt"s,
-      {},  // capabilities
-    },
-    {
-      // Common options
-      {},
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "hevc_vt"s,
-      {},  // capabilities
-    },
-    {
-      // Common options
-      {},
-      {},  // SDR-specific options
-      {},  // HDR-specific options
-      {},  // YUV444 SDR-specific options
-      {},  // YUV444 HDR-specific options
-      {},  // Fallback options
-      "h264_vt"s,
-      {},  // capabilities
-    },
+    {.name = "av1_vt"s},
+    {.name = "hevc_vt"s},
+    {.name = "h264_vt"s},
     PARALLEL_ENCODING
   };
 #endif
@@ -1578,9 +1354,13 @@ namespace video {
     }
   }
 
-  /** @brief Resolve the actual capture target for probing during normal and exclusive sessions. */
+  /**
+   * @brief Resolve the actual capture target for probing during normal and exclusive sessions.
+   *
+   * @return The exclusive capture name or the mapped display setting.
+   */
   std::string capture_output_name() {
-    auto exclusive = super_screen::backend::capture_name();
+    auto exclusive = super_screen::backend::capture_name().value_or("");
     return exclusive.empty() ? display_device::map_output_name(config::video.output_name) : exclusive;
   }
 
@@ -1590,17 +1370,22 @@ namespace video {
    * @param dev_type The encoder device type used for display lookup.
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
+   * @return False if a vanished exclusive target would risk capturing an unrelated monitor.
    */
-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
-    const auto exclusive = super_screen::backend::capture_name();
-    if (!exclusive.empty()) {
-      display_names.assign(1, exclusive);
+    const auto exclusive = super_screen::backend::capture_name(true);
+    if (!exclusive) {
+      return false;
+    }
+    if (!exclusive->empty()) {
+      display_names.assign(1, *exclusive);
       current_display_index = 0;
-      return;
+      return true;
     }
     const auto output_name {display_device::map_output_name(config::video.output_name)};
     update_capture_targets(display_names, current_display_index, platf::display_names(dev_type), output_name);
+    return true;
   }
 
   void update_capture_targets(std::vector<std::string> &names, int &index, std::vector<std::string> available, const std::string &configured) {
@@ -1624,16 +1409,25 @@ namespace video {
   /**
    * @brief Refresh outputs after a topology change and consume any queued display selection.
    * @details A negative selection reselects the configured target after a super screen transition.
+   *
+   * @param type Encoder memory type used to enumerate outputs.
+   * @param names Receives the refreshed output list.
+   * @param index Selected output index, updated after enumeration.
+   * @param selection Mailbox carrying the pending display choice.
+   * @return True when a usable capture target was selected.
    */
-  void refresh_capture_target(platf::mem_type_e type, std::vector<std::string> &names, int &index, const safe::mail_raw_t::event_t<int> &selection) {
+  bool refresh_capture_target(platf::mem_type_e type, std::vector<std::string> &names, int &index, const safe::mail_raw_t::event_t<int> &selection) {
     auto requested = selection->try_pop();
     if (requested && *requested < 0) {
       index = -1;
     }
-    refresh_displays(type, names, index);
+    if (!refresh_displays(type, names, index)) {
+      return false;
+    }
     if (requested && *requested >= 0) {
       index = std::clamp(*requested, 0, static_cast<int>(names.size()) - 1);
     }
+    return true;
   }
 
   /**
@@ -1678,8 +1472,13 @@ namespace video {
     // get the most up-to-date list available monitors
     std::vector<std::string> display_names;
     int display_p = -1;
-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
+    if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p)) {
+      return;
+    }
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+    if (!disp && super_screen::backend::capture_hdr(display_names[display_p]).has_value() && refresh_displays(encoder.platform_formats->dev_type, display_names, display_p)) {
+      reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+    }
     if (!disp) {
       return;
     }
@@ -1790,7 +1589,9 @@ namespace video {
               // only support a single display session per device/application.
               disp.reset();
 
-              refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event);
+              if (!refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event)) {
+                return;
+              }
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
@@ -2552,6 +2353,7 @@ namespace video {
     const encoder_t &encoder,
     stream::session_t *channel_data
   ) {
+    const bool hdr_output = colorspace_is_hdr(encode_device->colorspace);
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device), config::video.max_bitrate);
     if (!session) {
       return;
@@ -2600,9 +2402,12 @@ namespace video {
     const bool trace_nvenc = native != nullptr;
     auto rate = mail->event<unsigned>(mail::video_rate);
     const bool save_static = native && config::video.nv.static_saver && config::video.minimum_fps_target == 0;
-    auto *overlays = save_static && disp->width == config.width && disp->height == config.height && !disp->is_hdr() ?
+    auto *overlays = save_static && disp->width == config.width && disp->height == config.height && hdr_output == disp->is_hdr() ?
                        stream::session::local_updates(channel_data) :
                        nullptr;
+    if (overlays) {
+      overlays->set_hdr(hdr_output);
+    }
     using overlay_decision = stream::local_update_channel_t::decision_e;
     auto retire_overlay = util::fail_guard([overlays] {
       if (overlays) {
@@ -2729,7 +2534,7 @@ namespace video {
                               << " rejected=" << counts.rejected - last_counts.rejected << " resets=" << counts.resets - last_counts.resets << " expired=" << counts.expired - last_counts.expired
                               << " patch_ms=" << (patches ? patch_ms / patches : 0.0)
                               << " queue_ms=" << (snapshots ? (counts.queued_us - last_counts.queued_us) * 0.001 / snapshots : 0.0)
-                              << " draw_ack_ms=" << (applied ? (counts.ack_us - last_counts.ack_us) * 0.001 / applied : 0.0) << " slow=" << counts.slow - last_counts.slow
+                              << " draw_ack_ms=" << (applied ? (counts.ack_us - last_counts.ack_us) * 0.001 / applied : 0.0) << " slow=" << counts.slow - last_counts.slow << " ack_jitter=" << counts.timely - last_counts.timely << " draw_pauses=" << counts.pauses - last_counts.pauses
                               << " retired=" << retired << " retired_ack_ms=" << (retired ? (counts.retired_us - last_counts.retired_us) * 0.001 / retired : 0.0)
                               << " encrypted_mbps=" << (counts.bytes - last_counts.bytes) * 8e-6 / seconds
                               << " snapshots=" << snapshots << " broad=" << counts.broad - last_counts.broad
@@ -2741,10 +2546,11 @@ namespace video {
                               << " mix_verified=" << counts.verified - last_counts.verified
                               << " patch_changed_pct=" << (snapshots ? (counts.patch_pixels - last_counts.patch_pixels) * percent / snapshots : 0.0)
                               << " compared_video=" << compared << " video_changed_pct=" << (compared ? (counts.video_pixels - last_counts.video_pixels) * percent / compared : 0.0)
+                              << " atlas_full=" << counts.atlas_full - last_counts.atlas_full << " refining=" << counts.refining - last_counts.refining << " no_fit=" << counts.no_fit - last_counts.no_fit
                               << " over96=" << counts.beyond_legacy - last_counts.beyond_legacy << " budget_denied=" << counts.credit_denied - last_counts.credit_denied
                               << " referenced=" << counts.referenced - last_counts.referenced << " video_cheaper=" << counts.costly - last_counts.costly
                               << " parity=" << counts.parity - last_counts.parity << " repaired=" << counts.repairs - last_counts.repairs
-                              << " padding_saved_mbps=" << (counts.padding_saved - last_counts.padding_saved) * 8e-6 / seconds;
+                              << " hdr=" << hdr_output << " padding_saved_mbps=" << (counts.padding_saved - last_counts.padding_saved) * 8e-6 / seconds;
             }
             last_counts = counts;
             patches = mix_checks = mix_deferred = 0;
@@ -2756,6 +2562,11 @@ namespace video {
         }
         const auto base_frame = static_cast<std::uint32_t>(frame_nr - 1);
         auto &update = native->local_update();
+        // P010 has already been refreshed from the real FP16 damage. An empty first
+        // drawing has no visible effect, but an empty replacement must still erase it.
+        if (overlays && hdr_output && update.mode == local_update_t::mode_e::start && update.size == local_update_t::adaptive_header) {
+          change = change_e::unchanged;
+        }
         if (overlays && update.interleaved && update.size && (update.size > local_update_t::adaptive_header + local_update_t::fragment || !native->set_mixed_cadence(true))) {
           update.size = 0;
         }
@@ -2872,12 +2683,28 @@ namespace video {
    * @param disp Display connection or display handle.
    * @param encoder Encoder configuration or encoder instance.
    * @param config Configuration values to apply.
+   * @param hdr Live control-channel update, or null for an encoder probe.
    * @return Constructed encode device object.
    */
-  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config) {
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config, hdr_info_raw_t *hdr = nullptr) {
     std::unique_ptr<platf::encode_device_t> result;
 
-    auto colorspace = colorspace_from_client_config(config, disp.is_hdr());
+    auto colorspace = colorspace_from_client_config(config, disp.super_screen_hdr.value_or(true) && disp.is_hdr());
+    if (hdr) {
+      hdr->enabled = colorspace_is_hdr(colorspace) && disp.get_hdr_metadata(hdr->metadata);
+      if (colorspace_is_hdr(colorspace) && !hdr->enabled) {
+        if (disp.super_screen_hdr) {
+          BOOST_LOG(warning) << "Super Screen HDR: capture metadata unavailable, using SDR";
+          colorspace = colorspace_from_client_config(config, false);
+        } else {
+          BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
+        }
+      }
+      if (disp.super_screen_hdr) {
+        BOOST_LOG(info) << "Super Screen live stream: " << disp.width << 'x' << disp.height << " codec=" << encoder.codec_from_config(config).name
+                        << " coding=" << colorspace_to_string(colorspace.colorspace) << " depth=" << colorspace.bit_depth << " HDR metadata=" << hdr->enabled;
+      }
+    }
 
     platf::pix_fmt_e pix_fmt;
     if (config.chromaSamplingType == 1) {
@@ -2935,7 +2762,8 @@ namespace video {
 
     encode_session.ctx = &ctx;
 
-    auto encode_device = make_encode_device(*disp, encoder, ctx.config);
+    auto hdr = std::make_unique<hdr_info_raw_t>(false);
+    auto encode_device = make_encode_device(*disp, encoder, ctx.config, hdr.get());
     if (!encode_device) {
       return std::nullopt;
     }
@@ -2946,16 +2774,7 @@ namespace video {
     stream::assist::display(ctx.channel_data, {disp->offset_x, disp->offset_y, disp->width, disp->height});
 #endif
 
-    // Update client with our current HDR display state
-    auto hdr_info = std::make_unique<hdr_info_raw_t>(false);
-    if (colorspace_is_hdr(encode_device->colorspace)) {
-      if (disp->get_hdr_metadata(hdr_info->metadata)) {
-        hdr_info->enabled = true;
-      } else {
-        BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
-      }
-    }
-    ctx.hdr_events->raise(std::move(hdr_info));
+    ctx.hdr_events->raise(std::move(hdr));
 
     auto session = make_encode_session(disp, encoder, ctx.config, img.width, img.height, std::move(encode_device), config::video.max_bitrate);
     if (!session) {
@@ -3004,7 +2823,9 @@ namespace video {
     }
 
     while (encode_session_ctx_queue.running()) {
-      refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event);
+      if (!refresh_capture_target(encoder.platform_formats->dev_type, display_names, display_p, switch_display_event)) {
+        return encode_e::capture_error;
+      }
 
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
@@ -3217,7 +3038,8 @@ namespace video {
 
       auto &encoder = *chosen_encoder;
 
-      auto encode_device = make_encode_device(*display, encoder, config);
+      auto hdr = std::make_unique<hdr_info_raw_t>(false);
+      auto encode_device = make_encode_device(*display, encoder, config, hdr.get());
       if (!encode_device) {
         return;
       }
@@ -3228,16 +3050,7 @@ namespace video {
       stream::assist::display(channel_data, {display->offset_x, display->offset_y, display->width, display->height});
 #endif
 
-      // Update client with our current HDR display state
-      auto hdr_info = std::make_unique<hdr_info_raw_t>(false);
-      if (colorspace_is_hdr(encode_device->colorspace)) {
-        if (display->get_hdr_metadata(hdr_info->metadata)) {
-          hdr_info->enabled = true;
-        } else {
-          BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
-        }
-      }
-      hdr_event->raise(std::move(hdr_info));
+      hdr_event->raise(std::move(hdr));
 
       encode_run(
         frame_nr,
@@ -3405,147 +3218,52 @@ namespace video {
       max_ref_frames_h264 = validate_config(disp, encoder, config_max_ref_frames);
     }
 
-    std::vector<std::pair<validate_flag_e, encoder_t::flag_e>> packet_deficiencies {
-      {VUI_PARAMS, encoder_t::VUI_PARAMETERS},
-    };
-
-    for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-      encoder.h264[encoder_flag] = (max_ref_frames_h264 & validate_flag && autoselect_h264 & validate_flag);
-    }
-
+    encoder.h264[encoder_t::VUI_PARAMETERS] = (max_ref_frames_h264 & VUI_PARAMS) && (autoselect_h264 & VUI_PARAMS);
     encoder.h264[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_h264 >= 0;
     encoder.h264[encoder_t::PASSED] = true;
 
-    if (test_hevc) {
-      config_max_ref_frames.videoFormat = 1;
-      config_autoselect.videoFormat = 1;
-
-      if (disp->is_codec_supported(encoder.hevc.name, config_autoselect)) {
-        auto max_ref_frames_hevc = validate_config(disp, encoder, config_max_ref_frames);
-
-        // If H.264 succeeded with max ref frames specified, assume that we can count on
-        // HEVC to also succeed with max ref frames specified if HEVC is supported.
-        auto autoselect_hevc = (max_ref_frames_hevc >= 0 || max_ref_frames_h264 >= 0) ?
-                                 max_ref_frames_hevc :
-                                 validate_config(disp, encoder, config_autoselect);
-
-        for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-          encoder.hevc[encoder_flag] = (max_ref_frames_hevc & validate_flag && autoselect_hevc & validate_flag);
+    auto test_codec = [&](encoder_t::codec_t &codec, int format, bool enabled) {
+      config_max_ref_frames.videoFormat = config_autoselect.videoFormat = format;
+      if (!enabled || !disp->is_codec_supported(codec.name, config_autoselect)) {
+        if (enabled) {
+          BOOST_LOG(info) << "Encoder ["sv << codec.name << "] is not supported on this GPU"sv;
         }
-
-        encoder.hevc[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_hevc >= 0;
-        encoder.hevc[encoder_t::PASSED] = max_ref_frames_hevc >= 0 || autoselect_hevc >= 0;
-      } else {
-        BOOST_LOG(info) << "Encoder ["sv << encoder.hevc.name << "] is not supported on this GPU"sv;
-        encoder.hevc.capabilities.reset();
+        codec.capabilities.reset();
+        return;
       }
-    } else {
-      // Clear all cap bits for HEVC if we didn't probe it
-      encoder.hevc.capabilities.reset();
-    }
 
-    if (test_av1) {
-      config_max_ref_frames.videoFormat = 2;
-      config_autoselect.videoFormat = 2;
+      const auto restricted = validate_config(disp, encoder, config_max_ref_frames);
+      // When H.264 accepts restricted references, its siblings must pass the same test.
+      const auto automatic = restricted >= 0 || max_ref_frames_h264 >= 0 ? restricted : validate_config(disp, encoder, config_autoselect);
+      codec[encoder_t::VUI_PARAMETERS] = (restricted & VUI_PARAMS) && (automatic & VUI_PARAMS);
+      codec[encoder_t::REF_FRAMES_RESTRICT] = restricted >= 0;
+      codec[encoder_t::PASSED] = restricted >= 0 || automatic >= 0;
+    };
+    test_codec(encoder.hevc, 1, test_hevc);
+    test_codec(encoder.av1, 2, test_av1);
 
-      if (disp->is_codec_supported(encoder.av1.name, config_autoselect)) {
-        auto max_ref_frames_av1 = validate_config(disp, encoder, config_max_ref_frames);
-
-        // If H.264 succeeded with max ref frames specified, assume that we can count on
-        // AV1 to also succeed with max ref frames specified if AV1 is supported.
-        auto autoselect_av1 = (max_ref_frames_av1 >= 0 || max_ref_frames_h264 >= 0) ?
-                                max_ref_frames_av1 :
-                                validate_config(disp, encoder, config_autoselect);
-
-        for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-          encoder.av1[encoder_flag] = (max_ref_frames_av1 & validate_flag && autoselect_av1 & validate_flag);
-        }
-
-        encoder.av1[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_av1 >= 0;
-        encoder.av1[encoder_t::PASSED] = max_ref_frames_av1 >= 0 || autoselect_av1 >= 0;
-      } else {
-        BOOST_LOG(info) << "Encoder ["sv << encoder.av1.name << "] is not supported on this GPU"sv;
-        encoder.av1.capabilities.reset();
+    // Preserve the probe order. Only a backend that can verify this same display may
+    // retain its capture object between dummy frames. Live capture always opens anew.
+    auto test_format = [&](encoder_t::codec_t &codec, int format, encoder_t::flag_e capability) {
+      const bool hdr = capability != encoder_t::YUV444;
+      const bool yuv444 = capability != encoder_t::DYNAMIC_RANGE;
+      const config_t probe {1920, 1080, 60, 6000, 1000, 1, 0, hdr ? 3 : 1, format, hdr, yuv444, 0};
+      if (!disp || !disp->can_reuse_for_probe()) {
+        reset_display(disp, encoder.platform_formats->dev_type, output_name, probe);
       }
-    } else {
-      // Clear all cap bits for AV1 if we didn't probe it
-      encoder.av1.capabilities.reset();
-    }
-
-    // Test HDR and YUV444 support
-    {
-      auto test_yuv444 = [&](auto &flag_map, auto video_format) {
-        const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1, 0};
-
-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
-        if (!disp) {
-          return;
-        }
-        if (!flag_map[encoder_t::PASSED]) {
-          return;
-        }
-
-        auto encoder_codec_name = encoder.codec_from_config(config).name;
-
-        if ((encoder.flags & YUV444_SUPPORT) && disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
-          flag_map[encoder_t::YUV444] = true;
-        } else {
-          flag_map[encoder_t::YUV444] = false;
-        }
-      };
-
-      auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
-        const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0, 0};
-
-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
-        if (!disp) {
-          return;
-        }
-        if (!flag_map[encoder_t::PASSED]) {
-          return;
-        }
-
-        auto encoder_codec_name = encoder.codec_from_config(config).name;
-
-        if (disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
-          flag_map[encoder_t::DYNAMIC_RANGE] = true;
-        } else {
-          flag_map[encoder_t::DYNAMIC_RANGE] = false;
-        }
-      };
-
-      auto test_yuv444_hdr = [&](auto &flag_map, auto video_format) {
-        const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 1, 0};
-
-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
-        if (!disp) {
-          return;
-        }
-        if (!flag_map[encoder_t::PASSED]) {
-          return;
-        }
-
-        auto encoder_codec_name = encoder.codec_from_config(config).name;
-
-        if ((encoder.flags & YUV444_SUPPORT) && disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
-          flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = true;
-        } else {
-          flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
-        }
-      };
-
-      test_yuv444(encoder.h264, 0);
-      // HDR is not supported with H.264. Don't bother even trying it.
-      encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
-      encoder.h264[encoder_t::DYNAMIC_RANGE_YUV444] = false;
-
-      test_yuv444(encoder.hevc, 1);
-      test_yuv420_hdr(encoder.hevc, 1);
-      test_yuv444_hdr(encoder.hevc, 1);
-      test_yuv444(encoder.av1, 2);
-      test_yuv420_hdr(encoder.av1, 2);
-      test_yuv444_hdr(encoder.av1, 2);
-    }
+      if (disp && codec[encoder_t::PASSED]) {
+        codec[capability] = (!yuv444 || (encoder.flags & YUV444_SUPPORT)) && disp->is_codec_supported(codec.name, probe) && validate_config(disp, encoder, probe) >= 0;
+      }
+    };
+    test_format(encoder.h264, 0, encoder_t::YUV444);
+    encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
+    encoder.h264[encoder_t::DYNAMIC_RANGE_YUV444] = false;
+    test_format(encoder.hevc, 1, encoder_t::YUV444);
+    test_format(encoder.hevc, 1, encoder_t::DYNAMIC_RANGE);
+    test_format(encoder.hevc, 1, encoder_t::DYNAMIC_RANGE_YUV444);
+    test_format(encoder.av1, 2, encoder_t::YUV444);
+    test_format(encoder.av1, 2, encoder_t::DYNAMIC_RANGE);
+    test_format(encoder.av1, 2, encoder_t::DYNAMIC_RANGE_YUV444);
 
     encoder.h264[encoder_t::VUI_PARAMETERS] = encoder.h264[encoder_t::VUI_PARAMETERS] && !config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
     encoder.hevc[encoder_t::VUI_PARAMETERS] = encoder.hevc[encoder_t::VUI_PARAMETERS] && !config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
@@ -3568,31 +3286,22 @@ namespace video {
     if (last_encoder_probe_supported_yuv444_for_codec[0]) {
       codec_mode_flags |= SCM_H264_HIGH8_444;
     }
-    if (active_hevc_mode >= 2) {
-      codec_mode_flags |= SCM_HEVC;
-      if (last_encoder_probe_supported_yuv444_for_codec[1]) {
-        codec_mode_flags |= SCM_HEVC_REXT8_444;
+    const auto add_codec = [&](std::size_t index, int mode, uint32_t base, uint32_t yuv444, uint32_t main10, uint32_t yuv444_10) {
+      if (mode >= 2) {
+        codec_mode_flags |= base;
+        if (last_encoder_probe_supported_yuv444_for_codec[index]) {
+          codec_mode_flags |= yuv444;
+        }
       }
-    }
-    if ((active_hevc_mode == 3 || active_hevc_mode == 5) && last_encoder_probe_supported_dynamic_range_for_codec[1]) {
-      codec_mode_flags |= SCM_HEVC_MAIN10;
-    }
-    if ((active_hevc_mode == 4 || active_hevc_mode == 5) && last_encoder_probe_supported_dynamic_range_yuv444_for_codec[1]) {
-      codec_mode_flags |= SCM_HEVC_REXT10_444;
-    }
-
-    if (active_av1_mode >= 2) {
-      codec_mode_flags |= SCM_AV1_MAIN8;
-      if (last_encoder_probe_supported_yuv444_for_codec[2]) {
-        codec_mode_flags |= SCM_AV1_HIGH8_444;
+      if ((mode == 3 || mode == 5) && last_encoder_probe_supported_dynamic_range_for_codec[index]) {
+        codec_mode_flags |= main10;
       }
-    }
-    if ((active_av1_mode == 3 || active_av1_mode == 5) && last_encoder_probe_supported_dynamic_range_for_codec[2]) {
-      codec_mode_flags |= SCM_AV1_MAIN10;
-    }
-    if ((active_av1_mode == 4 || active_av1_mode == 5) && last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2]) {
-      codec_mode_flags |= SCM_AV1_HIGH10_444;
-    }
+      if ((mode == 4 || mode == 5) && last_encoder_probe_supported_dynamic_range_yuv444_for_codec[index]) {
+        codec_mode_flags |= yuv444_10;
+      }
+    };
+    add_codec(1, active_hevc_mode, SCM_HEVC, SCM_HEVC_REXT8_444, SCM_HEVC_MAIN10, SCM_HEVC_REXT10_444);
+    add_codec(2, active_av1_mode, SCM_AV1_MAIN8, SCM_AV1_HIGH8_444, SCM_AV1_MAIN10, SCM_AV1_HIGH10_444);
     advertised_codec_modes.store(codec_mode_flags);
   }
 
@@ -3605,24 +3314,14 @@ namespace video {
 
   void record_encoder_probe_results(const encoder_t &encoder) {
     last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
-    last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
-                                                       encoder.h264[encoder_t::YUV444];
-    last_encoder_probe_supported_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
-                                                       encoder.hevc[encoder_t::YUV444];
-    last_encoder_probe_supported_yuv444_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
-                                                       encoder.av1[encoder_t::YUV444];
-    last_encoder_probe_supported_dynamic_range_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
-                                                              encoder.h264[encoder_t::DYNAMIC_RANGE];
-    last_encoder_probe_supported_dynamic_range_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
-                                                              encoder.hevc[encoder_t::DYNAMIC_RANGE];
-    last_encoder_probe_supported_dynamic_range_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
-                                                              encoder.av1[encoder_t::DYNAMIC_RANGE];
-    last_encoder_probe_supported_dynamic_range_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
-                                                                     encoder.h264[encoder_t::DYNAMIC_RANGE_YUV444];
-    last_encoder_probe_supported_dynamic_range_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
-                                                                     encoder.hevc[encoder_t::DYNAMIC_RANGE_YUV444];
-    last_encoder_probe_supported_dynamic_range_yuv444_for_codec[2] = encoder.av1[encoder_t::PASSED] &&
-                                                                     encoder.av1[encoder_t::DYNAMIC_RANGE_YUV444];
+    const std::array codecs {&encoder.h264, &encoder.hevc, &encoder.av1};
+    for (std::size_t i = 0; i < codecs.size(); ++i) {
+      const auto &codec = *codecs[i];
+      const bool passed = codec[encoder_t::PASSED];
+      last_encoder_probe_supported_yuv444_for_codec[i] = passed && codec[encoder_t::YUV444];
+      last_encoder_probe_supported_dynamic_range_for_codec[i] = passed && codec[encoder_t::DYNAMIC_RANGE];
+      last_encoder_probe_supported_dynamic_range_yuv444_for_codec[i] = passed && codec[encoder_t::DYNAMIC_RANGE_YUV444];
+    }
   }
 
   int probe_encoders() {
@@ -3645,38 +3344,17 @@ namespace video {
     active_av1_mode = config::video.av1_mode;
     reset_encoder_probe_results();
 
-    auto adjust_encoder_constraints_hevc = [&](encoder_t *encoder) {
-      // If we can't satisfy both the encoder and codec requirement, prefer the encoder over codec support
-      if (active_hevc_mode == 5 && !encoder->hevc[encoder_t::DYNAMIC_RANGE] && !encoder->hevc[encoder_t::DYNAMIC_RANGE_YUV444]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support HEVC Main10 Rext10_444 on this system"sv;
-        active_hevc_mode = 0;
-      } else if (active_hevc_mode == 4 && !encoder->hevc[encoder_t::DYNAMIC_RANGE_YUV444]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support HEVC Rext10_444 on this system"sv;
-        active_hevc_mode = 0;
-      } else if (active_hevc_mode == 3 && !encoder->hevc[encoder_t::DYNAMIC_RANGE]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support HEVC Main10 on this system"sv;
-        active_hevc_mode = 0;
-      } else if (active_hevc_mode == 2 && !encoder->hevc[encoder_t::PASSED]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support HEVC on this system"sv;
-        active_hevc_mode = 0;
-      }
-    };
-
-    auto adjust_encoder_constraints_av1 = [&](encoder_t *encoder) {
-      // If we can't satisfy both the encoder and codec requirement, prefer the encoder over codec support
-      if (active_av1_mode == 5 && !encoder->av1[encoder_t::DYNAMIC_RANGE] && !encoder->av1[encoder_t::DYNAMIC_RANGE_YUV444]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support AV1 Main10 Rext10_444 on this system"sv;
-        active_av1_mode = 0;
-      } else if (active_av1_mode == 4 && !encoder->av1[encoder_t::DYNAMIC_RANGE_YUV444]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support AV1 Rext10_444 on this system"sv;
-        active_av1_mode = 0;
-      } else if (active_av1_mode == 3 && !encoder->av1[encoder_t::DYNAMIC_RANGE]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support AV1 Main10 on this system"sv;
-        active_av1_mode = 0;
-      } else if (active_av1_mode == 2 && !encoder->av1[encoder_t::PASSED]) {
-        BOOST_LOG(warning) << "Encoder ["sv << encoder->name << "] does not support AV1 on this system"sv;
-        active_av1_mode = 0;
-      }
+    // An explicitly selected encoder or the last working fallback takes priority over the requested profiles.
+    const auto adjust_encoder_constraints = [](const encoder_t &encoder) {
+      const auto adjust = [&](const encoder_t::codec_t &codec, std::string_view name, int &mode) {
+        if (!codec.supports_mode(mode)) {
+          constexpr std::array profiles {""sv, ""sv, ""sv, " Main10"sv, " Rext10_444"sv, " Main10 Rext10_444"sv};
+          BOOST_LOG(warning) << "Encoder ["sv << encoder.name << "] does not support "sv << name << profiles[mode] << " on this system"sv;
+          mode = 0;
+        }
+      };
+      adjust(encoder.hevc, "HEVC"sv, active_hevc_mode);
+      adjust(encoder.av1, "AV1"sv, active_av1_mode);
     };
 
     if (!config::video.encoder.empty()) {
@@ -3692,8 +3370,7 @@ namespace video {
           }
 
           // We will return an encoder here even if it fails one of the codec requirements specified by the user
-          adjust_encoder_constraints_hevc(encoder);
-          adjust_encoder_constraints_av1(encoder);
+          adjust_encoder_constraints(*encoder);
 
           chosen_encoder = encoder;
           break;
@@ -3720,26 +3397,11 @@ namespace video {
           continue;
         }
 
-        // Skip it if it doesn't support the specified codec at all
-        if ((active_hevc_mode >= 2 && !encoder->hevc[encoder_t::PASSED]) || (active_av1_mode >= 2 && !encoder->av1[encoder_t::PASSED])) {
-          pos++;
-          continue;
-        }
-
-        // Skip it if it doesn't support HDR on the specified codec
-        if ((active_hevc_mode == 5 && !encoder->hevc[encoder_t::DYNAMIC_RANGE] && !encoder->hevc[encoder_t::DYNAMIC_RANGE_YUV444]) || (active_av1_mode == 5 && !encoder->av1[encoder_t::DYNAMIC_RANGE] && !encoder->av1[encoder_t::DYNAMIC_RANGE_YUV444])) {
-          pos++;
-          continue;
-        }
-
-        // Skip it if it doesn't support HDR on the specified codec
-        if ((active_hevc_mode == 4 && !encoder->hevc[encoder_t::DYNAMIC_RANGE_YUV444]) || (active_av1_mode == 4 && !encoder->av1[encoder_t::DYNAMIC_RANGE_YUV444])) {
-          pos++;
-          continue;
-        }
-
-        // Skip it if it doesn't support HDR on the specified codec
-        if ((active_hevc_mode == 3 && !encoder->hevc[encoder_t::DYNAMIC_RANGE]) || (active_av1_mode == 3 && !encoder->av1[encoder_t::DYNAMIC_RANGE])) {
+        // A preferred candidate must have passed the base codec and the required profile.
+        const auto matches = [](const encoder_t::codec_t &codec, int mode) {
+          return mode < 2 || (codec[encoder_t::PASSED] && codec.supports_mode(mode));
+        };
+        if (!matches(encoder->hevc, active_hevc_mode) || !matches(encoder->av1, active_av1_mode)) {
           pos++;
           continue;
         }
@@ -3768,8 +3430,7 @@ namespace video {
         }
 
         // We will return an encoder here even if it fails one of the codec requirements specified by the user
-        adjust_encoder_constraints_hevc(encoder);
-        adjust_encoder_constraints_av1(encoder);
+        adjust_encoder_constraints(*encoder);
 
         chosen_encoder = encoder;
         break;
@@ -3795,66 +3456,29 @@ namespace video {
 
     record_encoder_probe_results(encoder);
 
-    BOOST_LOG(debug) << "------  h264 ------"sv;
-    for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {
-      auto flag = static_cast<encoder_t::flag_e>(x);
-      BOOST_LOG(debug) << encoder_t::from_flag(flag) << (encoder.h264[flag] ? ": supported"sv : ": unsupported"sv);
-    }
-    BOOST_LOG(debug) << "-------------------"sv;
-    BOOST_LOG(info) << "Found H.264 encoder: "sv << encoder.h264.name << " ["sv << encoder.name << ']';
-
+    const auto log_codec = [&](const encoder_t::codec_t &codec, std::string_view header, std::string_view label) {
+      BOOST_LOG(debug) << header;
+      for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {
+        const auto flag = static_cast<encoder_t::flag_e>(x);
+        BOOST_LOG(debug) << encoder_t::from_flag(flag) << (codec[flag] ? ": supported"sv : ": unsupported"sv);
+      }
+      BOOST_LOG(debug) << "-------------------"sv;
+      BOOST_LOG(info) << "Found "sv << label << " encoder: "sv << codec.name << " ["sv << encoder.name << ']';
+    };
+    log_codec(encoder.h264, "------  h264 ------"sv, "H.264"sv);
     if (encoder.hevc[encoder_t::PASSED]) {
-      BOOST_LOG(debug) << "------  hevc ------"sv;
-      for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {
-        auto flag = static_cast<encoder_t::flag_e>(x);
-        BOOST_LOG(debug) << encoder_t::from_flag(flag) << (encoder.hevc[flag] ? ": supported"sv : ": unsupported"sv);
-      }
-      BOOST_LOG(debug) << "-------------------"sv;
-
-      BOOST_LOG(info) << "Found HEVC encoder: "sv << encoder.hevc.name << " ["sv << encoder.name << ']';
+      log_codec(encoder.hevc, "------  hevc ------"sv, "HEVC"sv);
     }
-
     if (encoder.av1[encoder_t::PASSED]) {
-      BOOST_LOG(debug) << "------  av1 ------"sv;
-      for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {
-        auto flag = static_cast<encoder_t::flag_e>(x);
-        BOOST_LOG(debug) << encoder_t::from_flag(flag) << (encoder.av1[flag] ? ": supported"sv : ": unsupported"sv);
-      }
-      BOOST_LOG(debug) << "-------------------"sv;
-
-      BOOST_LOG(info) << "Found AV1 encoder: "sv << encoder.av1.name << " ["sv << encoder.name << ']';
+      log_codec(encoder.av1, "------  av1 ------"sv, "AV1"sv);
     }
-
-    // 2 - passed
-    // 3 - HDR yuv420
-    // 4 - HDR yuv444
-    // 5 - HDR yuv420 & HDR yuv444
 
     if (active_hevc_mode == 0) {
-      active_hevc_mode = 1;
-      if (encoder.hevc[encoder_t::PASSED]) {
-        active_hevc_mode = 2;
-        if (encoder.hevc[encoder_t::DYNAMIC_RANGE]) {
-          active_hevc_mode += 1;
-        }
-        if (encoder.hevc[encoder_t::DYNAMIC_RANGE_YUV444]) {
-          active_hevc_mode += 2;
-        }
-      }
+      active_hevc_mode = encoder.hevc.automatic_mode();
       BOOST_LOG(debug) << "ENCODER STATUS ACTIVE_HEVC_MODE: "sv << active_hevc_mode;
     }
-
     if (active_av1_mode == 0) {
-      active_av1_mode = 1;
-      if (encoder.av1[encoder_t::PASSED]) {
-        active_av1_mode = 2;
-        if (encoder.av1[encoder_t::DYNAMIC_RANGE]) {
-          active_av1_mode += 1;
-        }
-        if (encoder.av1[encoder_t::DYNAMIC_RANGE_YUV444]) {
-          active_av1_mode += 2;
-        }
-      }
+      active_av1_mode = encoder.av1.automatic_mode();
       BOOST_LOG(debug) << "ENCODER STATUS ACTIVE_AV1_MODE: "sv << active_av1_mode;
     }
 

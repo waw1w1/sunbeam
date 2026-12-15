@@ -221,7 +221,12 @@ namespace stream::diagnostics {
     std::optional<clock::time_point> last_repair_time;  ///< Rate limit diagnostic logging.
     std::array<std::unique_ptr<window_t>, window_count> windows {};  ///< Allocate only populated five-second windows.
 
-    /** @brief Look up an existing window without materializing gaps or stale ring entries. */
+    /**
+     * @brief Look up an existing window without materializing gaps or stale ring entries.
+     *
+     * @param index Absolute session window index.
+     * @return A retained window, or null if the slot is empty or has been reused.
+     */
     const window_t *find(std::int64_t index) const {
       const auto &slot = windows[index % window_count];
       return slot && slot->index == index ? slot.get() : nullptr;

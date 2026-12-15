@@ -545,6 +545,7 @@ namespace rtsp_stream {
      * @note If the client does not begin streaming within the ping_timeout,
      *       the session will be discarded.
      * @param launch_session Streaming session information.
+     * @return True if the launch was queued for the RTSP handshake.
      */
     bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
       std::lock_guard lock(launch_mutex);
@@ -585,7 +586,11 @@ namespace rtsp_stream {
       }
     }
 
-    /** @brief Cancel an unclaimed launch on shutdown, cancel, or certificate revocation. */
+    /**
+     * @brief Cancel an unclaimed launch on shutdown, cancel, or certificate revocation.
+     *
+     * @param cert Restrict cancellation to the matching paired certificate when provided.
+     */
     void cancel_pending(std::optional<std::string_view> cert = {}) {
       if (auto pending = retire_launch({}, cert)) {
         super_screen::sessions().end(pending->id);
@@ -603,7 +608,11 @@ namespace rtsp_stream {
       }));
     }
 
-    /** @brief Report when a previous stream must finish display restoration before a launch. */
+    /**
+     * @brief Report when a previous stream must finish display restoration before a launch.
+     *
+     * @return Occupied session count, or no value while teardown is in progress.
+     */
     std::optional<int> session_count_for_launch() {
       auto lock = _session_slots.lock();
       if (_sessions_cleaning_up || std::ranges::any_of(*_session_slots, [](const auto &slot) {
@@ -648,7 +657,14 @@ namespace rtsp_stream {
       });
     }
 
-    /** @brief Start the stream only if its launch still exists, serializing admission with cancellation. */
+    /**
+     * @brief Start the stream only if its launch still exists, serializing admission with cancellation.
+     *
+     * @param id RTSP launch identifier.
+     * @param session Stream prepared by ANNOUNCE.
+     * @param address Client address used to start the stream.
+     * @return True after the stream starts and joins the active session list.
+     */
     bool start_session(uint32_t id, const std::shared_ptr<stream::session_t> &session, const std::string &address) {
       std::lock_guard cleanup_lock {cleanup_mutex};
       {

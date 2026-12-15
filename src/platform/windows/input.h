@@ -20,6 +20,20 @@
 
 namespace platf::vigem {
   /**
+   * @brief Translate Moonlight button flags to the wired Xbox 360 report.
+   * @param state Current buttons and axes.
+   * @return The XUSB button mask, with the miscellaneous button mapped to Guide.
+   */
+  std::uint16_t x360_buttons(const gamepad_state_t &state);
+
+  /**
+   * @brief Pack DualShock 4 face, shoulder, trigger and directional buttons.
+   * @param state Current buttons and axes.
+   * @return The complete main DS4 button word. Special buttons are separate.
+   */
+  std::uint16_t ds4_buttons(const gamepad_state_t &state);
+
+  /**
    * @brief Scale an 8-bit rumble amplitude to the established 16-bit range.
    *
    * @param strength Rumble amplitude reported by ViGEm.

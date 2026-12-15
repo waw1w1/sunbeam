@@ -2601,10 +2601,12 @@ long gaps in client telemetry during intentional idle intervals are expected.
 
 Set `nvenc_local_updates = enabled` with `nvenc_static_saver = enabled` and
 `minimum_fps_target = 0` to allow lossless desktop updates. The default is
-`disabled`. The Windows native NVENC path requires a one-to-one, unrotated, 8-bit
-RGB capture and SDR Rec. 709 output. Both 8-bit and 10-bit video can carry the base.
+`disabled`. The native Windows NVENC path requires unscaled, unrotated capture.
+For SDR, use 8-bit RGB capture and Rec. 709 output with either 8-bit or 10-bit video.
 Moonbeam Android 12.2.31 or later needs Android 10 or newer, a hardware accelerated
-overlay and reliable video presentation callbacks. Other clients retain normal video.
+overlay and reliable video presentation callbacks. For HDR10, use FP16 scRGB capture,
+a 10-bit BT.2020 PQ stream and a Moonbeam renderer that confirms a native PQ layer.
+If these requirements are unmet the regular video path remains available.
 
 Sunbeam advertises `SunshineLocalUpdateVersion=1`, `SunshineAdaptiveUpdateVersion=2`
 and `SunshinePatternUpdateVersion=3` separately so older receivers keep their format.
@@ -2640,7 +2642,7 @@ defer partial coverage beyond the usual 60 pictures, up to 144. Startup, recover
 missing statistics and other formats keep the standard refinement policy. These
 measurements estimate convergence without a second encode or an extra frame queue.
 
-For a version 3 renderer, an extra case handles a moving window with recurring
+For version 3 and 4 renderers, an extra case handles a moving window with recurring
 tiny edits. After warm-up the host must observe four pairs of sharp video
 pictures where the edit alone costs over 60% of the previous motion picture and
 over a third of the nominal picture budget. Only a single control packet affecting
@@ -2674,26 +2676,28 @@ these confirmations as `mix_rechecks`. A reset, missing confirmation, or slow
 video output prevents early recovery. A mixed draw report with a mean or 95th
 percentile above 45 ms triggers the full pause even for a small sample.
 
-On a matching SDR NV12 or P010 desktop, Sunbeam also updates the retained NVENC
+On a matching SDR NV12 or P010 desktop or HDR10 P010 desktop, Sunbeam also updates the retained NVENC
 input in place. The GPU collects changes relative to the preceding capture,
 including erased overlays. It converts up to eight separate rectangles with a
 small margin for color subsampling, while leaving the other texels untouched.
 The hardware encoder still receives the full-size texture and keeps its existing
 reference pictures. An unavailable comparison or a new surface uses a full draw.
+For FP16 HDR, this conversion optimization also works without a drawing-capable
+receiver. Only an acknowledged renderer can replace a video frame with a drawing.
 
-After a version 2 or 3 renderer handshake, an AV1 session can omit the zero padding
+After a version 2, 3 or 4 renderer handshake, an AV1 session can omit the zero padding
 on the last video data packet. The sender computes parity with the original
 zero-filled shard and encrypts only the transmitted bytes. The receiver restores
 zeros before FEC recovery. The repair cache retains the exact transmitted packet.
 Parity, timing and local update selection keep the original conservative budget.
 `padding_saved_mbps` reports omitted bytes from successful original video sends.
 
-Each v2 or v3 fragment starts with the following 32-byte header in network order.
+Each v2, v3 or v4 fragment starts with the following 32-byte header in network order.
 
 | Byte offset | Fields |
 |---|---|
-| 0 | Three 32-bit values for version (2 or 3), update serial and video base frame |
-| 12 | Four 16-bit values for width, height, command count and flags (bit 0 zlib, bit 1 v3 foreground) |
+| 0 | Three 32-bit values for version (2, 3 or 4), update serial and video base frame |
+| 12 | Four 16-bit values for width, height, command count and flags (bit 0 zlib, bit 1 foreground in v3/v4, bit 2 HDR in v4) |
 | 20 | 32-bit serial of a confirmed drawing, or zero without references |
 | 24 | Four 16-bit values for raw length minus one, packed length, fragment index and data fragment count |
 
@@ -2704,15 +2708,15 @@ optional XOR parity with zero padding. The receiver can recover one missing frag
 or request missing data with status 4 and a 16-bit mask in the width field, height
 zero. Only the newest outstanding snapshot is eligible for a selective retry.
 An empty snapshot uses one fragment with zero commands and lengths. With zero
-flags and reference it removes the entire drawing.
+reference and no foreground flag it removes the entire drawing, retaining the color flag.
 
 After reassembly and optional inflation, each of up to 256 non-overlapping commands
 starts with four 16-bit values for x, y, width and height, then an 8-bit operation.
-Operation 1 adds an RGB fill. Operation 2 adds row-major RGBA pixels. Operation 3
+In SDR, operation 1 adds a three-byte RGB fill. Operation 2 adds row-major RGBA pixels. Operation 3
 refers to a same-sized bitmap by its 16-bit zero-based command index, allowing
 translation. Operation 4 adds a bytewise difference modulo 256 to that bitmap.
 The referenced drawing must be confirmed on this video base and at most eight
-serials old. Alpha is 255 or the entire pixel is zero to reveal video. Solid fills
+serials old. SDR alpha is 255 or the entire pixel is zero to reveal video. Solid fills
 can span the entire desktop. Bitmap commands share a 16,384-pixel limit and the
 decoded command stream is at most 65,536 bytes. The receiver draws a complete
 snapshot atomically and discards stale references when video advances.
@@ -2753,8 +2757,26 @@ original video picture. If a large part of the background starts moving again,
 the host compares that same capture directly against the video picture before
 deciding how to send it. Advancing video retires both layers.
 
+Sunbeam 0.0.21 and later advertise `SunshineHdrUpdateVersion=1` alongside
+v3 pattern support. Moonbeam Android 12.2.46 and later can then select v4. It
+keeps all v3 commands, budgets, references, foreground, interleaving, timing,
+fragmentation and repair behavior. The SDR
+command body is unchanged. On every HDR fragment, including a clear, flag bit 2
+is set. Operation 1 then uses four bytes, as do all bitmap and pattern pixels.
+Each pixel is a little-endian R10G10B10A2 word. Red occupies bits 0–9, green
+10–19 and blue 20–29. Alpha is 3 for opaque pixels. Only the all-zero word is
+transparent. The host uses the same scRGB-to-BT.2020/PQ transform as the video
+and rounds each channel to the range 0–1023. Compression preserves those 10-bit
+values exactly. Operations 4 and 7 still use bytewise differences modulo 256.
+Only identical 10-bit RGB triples are omitted from the HDR drawing. A change
+of one code value on a single channel still counts. The separate P010 damage
+map continues to use the unquantized FP16 capture, including erased regions.
+
 The six 32-bit network-order fields in 0x5515 are version, status (1 ready, 2 drawn,
-3 reset, 4 missing fragments in v2 or v3), sequence, video frame, width and height.
+3 reset, 4 missing fragments in v2 or later), sequence, video frame, width and height.
+Only for v4 READY, the sequence field selects the prepared surface (0 SDR, 1 HDR).
+Both ends discard stale drawings when the surface changes. An old READY, a
+mismatched transfer function or a missing HDR layer cannot enable PQ drawing.
 The sender retries only the latest update. A missing draw confirmation, repeated
 slow draws, a surface reset, reference recovery or a change that cannot fit sends
 the latest image through the regular encoder. Video frame numbers advance only for
@@ -2762,11 +2784,11 @@ video. The host logs encrypted update bytes separately from video UDP payload.
 `patches` counts accepted drawings, `sent` counts packets queued to ENet, and
 `over96` counts adaptive updates beyond the legacy tile limit. `patterned`
 counts snapshots sent with a repeated bitmap, regardless of area. `foreground`
-counts updates reusing a confirmed background. For v3,
+counts updates reusing a confirmed background. For v3 and v4,
 `patch_changed_pct` and `video_changed_pct` measure source pixels differing from
 the selected video or drawing base. The latter includes the `compared_video` changed inputs
 sent to the encoder. Neither percentage is a share of the video bitstream.
-Version 3 prices the video alternative after subtracting omitted padding.
+Versions 3 and 4 price the video alternative after subtracting omitted padding.
 `referenced`
 counts drawings that use confirmed bitmaps. `parity` and `repaired` count packets.
 `draw_ack_ms` includes the return path from the phone. Neither figure measures
@@ -2776,6 +2798,23 @@ The sender tracks late confirmations separately when a newer picture has already
 replaced the overlay. They never advance the current base. Fresh draw confirmations
 keep the renderer active between heartbeats. The stall deadline remains in force
 during the first few draws, even while the compositor warms up.
+
+For v4, a new run allows up to 8 ms of ACK jitter for 1.2 seconds. After that,
+only recent client timing reports showing timely submissions without a growing
+queue renew the allowance. The extra margin applies only up to 45 ms total
+and never delays sending. The log counts these receipts as `ack_jitter`. Missing ACKs and
+explicit resets retain the original recovery path. When a drawing cannot be
+sent, `refining` counts video detail passes, `atlas_full` counts bitmap overflows
+and `no_fit` counts other unrepresentable commands, including compression limits.
+The sender has no fixed minimum video frame rate during continuous drawing.
+
+A v4 renderer that keeps committing at least three drawings per two draw budgets
+without a growing queue can have several presentations in flight. It may take up
+to 4 ms over the usual target on average and 8 ms at the 95th percentile. When
+the return trip then briefly exceeds the jitter allowance but stays within 45 ms,
+the sender allows two draw budgets of video to drain the queue. The log counts
+this as `draw_pauses`. Repeated stalls, missed confirmations or a reset retain the
+normal fallback. This does not relax loss protection or add transmission credit.
 
 With `SunshineLocalUpdateStatsVersion=1`, Moonbeam Android 12.2.32 and later can
 send a 0x5516 diagnostics sample. Its sixteen network-order 32-bit fields are
@@ -2787,7 +2826,7 @@ on the client in microseconds. A draw may complete in a later window than its
 arrival. Diagnostics alone cannot authorize a new update or stop a video refresh.
 
 Hosts accepting the second timing pair also advertise
-`SunshineLocalUpdateTimingVersion=1`. A version 3 renderer may then use
+`SunshineLocalUpdateTimingVersion=1`. A version 3 or 4 renderer may then use
 version 2 of the same 64-byte sample. Words 6 and 7 (zero-based) replace the
 two attempt counters with the mean and 95th percentile for the same commits,
 excluding only a verified wait for the matching video picture. Words 10 and

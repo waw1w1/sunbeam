@@ -11,40 +11,10 @@
         </button>
         <div class="collapse navbar-collapse" id="navbarSupportedContent">
           <ul class="navbar-nav me-auto mb-2 mb-lg-0">
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/">
-                <Home :size="18" class="icon"></Home>
-                {{ $t('navbar.home') }}
-              </RouterLink>
-            </li>
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/pin">
-                <Lock :size="18" class="icon"></Lock>
-                {{ $t('navbar.pin') }}
-              </RouterLink>
-            </li>
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/apps">
-                <Layers :size="18" class="icon"></Layers>
-                {{ $t('navbar.applications') }}
-              </RouterLink>
-            </li>
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/featured">
-                <Star :size="18" class="icon"></Star>
-                {{ $t('navbar.featured') }}
-              </RouterLink>
-            </li>
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/config">
-                <Settings :size="18" class="icon"></Settings>
-                {{ $t('navbar.configuration') }}
-              </RouterLink>
-            </li>
-            <li class="nav-item">
-              <RouterLink class="nav-link" to="/troubleshooting">
-                <Info :size="18" class="icon"></Info>
-                {{ $t('navbar.troubleshoot') }}
+            <li v-for="{ path, icon, label } in links" :key="path" class="nav-item">
+              <RouterLink class="nav-link" :to="path">
+                <component :is="icon" :size="18" class="icon" />
+                {{ $t(label) }}
               </RouterLink>
             </li>
           </ul>
@@ -81,43 +51,37 @@
   </div>
 </template>
 
-<script>
+<script setup>
 import { CircleUserRound, Home, Info, Layers, Lock, LogOut, Settings, Shield, Star } from '@lucide/vue'
 import ThemeToggle from './ThemeToggle.vue'
 import Notification from './Notification.vue'
 
-export default {
-  components: {
-    ThemeToggle,
-    Notification,
-    Home,
-    Lock,
-    Layers,
-    Star,
-    Settings,
-    Shield,
-    Info,
-    CircleUserRound,
-    LogOut
-  },
-  methods: {
-    logout() {
-      const cacheBuster = Date.now().toString()
-      const logoutPageUrl = new URL('/logout', globalThis.location.href)
-      const request = new XMLHttpRequest()
-      const finish = () => {
-        globalThis.location.replace(logoutPageUrl.toString())
-      }
+/** @brief Primary routes in navigation order. */
+const links = [
+  { path: '/', icon: Home, label: 'navbar.home' },
+  { path: '/pin', icon: Lock, label: 'navbar.pin' },
+  { path: '/apps', icon: Layers, label: 'navbar.applications' },
+  { path: '/featured', icon: Star, label: 'navbar.featured' },
+  { path: '/config', icon: Settings, label: 'navbar.configuration' },
+  { path: '/troubleshooting', icon: Info, label: 'navbar.troubleshoot' },
+]
 
-      request.open('GET', '/', true, 'sunshine-logout', cacheBuster)
-      request.setRequestHeader('Cache-Control', 'no-store')
-      request.onload = finish
-      request.onerror = finish
-      request.ontimeout = finish
-      request.timeout = 5000
-      request.send()
-    }
+/** @brief End the current browser login and return to the logout page. */
+function logout() {
+  const cacheBuster = Date.now().toString()
+  const logoutPageUrl = new URL('/logout', globalThis.location.href)
+  const request = new XMLHttpRequest()
+  const finish = () => {
+    globalThis.location.replace(logoutPageUrl.toString())
   }
+
+  request.open('GET', '/', true, 'sunshine-logout', cacheBuster)
+  request.setRequestHeader('Cache-Control', 'no-store')
+  request.onload = finish
+  request.onerror = finish
+  request.ontimeout = finish
+  request.timeout = 5000
+  request.send()
 }
 </script>
 

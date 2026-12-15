@@ -3,19 +3,13 @@ import { ref } from 'vue'
 import { $tp } from '../../../platform-i18n'
 import PlatformLayout from '../../../PlatformLayout.vue'
 
-const props = defineProps({
-  platform: String,
-  config: Object,
-})
-
+const props = defineProps({ platform: String, config: Object })
 const config = ref(props.config)
-let _outputNamePlaceholder = '0';
-if(props.platform === 'windows') {
-  _outputNamePlaceholder = '{de9bb7e2-186e-505b-9e93-f48793333810}';
-} else if(props.platform === 'linux' || props.platform === 'freebsd') {
-  _outputNamePlaceholder = 'DP-0';
-}
-const outputNamePlaceholder = _outputNamePlaceholder;  // NOSONAR(javascript:S1481,javascript:S1854): Constant used by vue.js binding for placeholder below
+const outputNamePlaceholder = {
+  windows: '{de9bb7e2-186e-505b-9e93-f48793333810}',
+  linux: 'DP-0',
+  freebsd: 'DP-0',
+}[props.platform] ?? '0'
 </script>
 
 <template>
@@ -36,16 +30,7 @@ const outputNamePlaceholder = _outputNamePlaceholder;  // NOSONAR(javascript:S14
             <b>&nbsp;&nbsp;}</b>
           </pre>
         </template>
-        <template #freebsd>
-          <pre style="white-space: pre-line;">
-            Info: Detecting displays
-            Info: Detected display: HDMI-A-1 connected: true
-            Info: Detected display: DP-1 connected: true
-            Info: Detected display: DP-2 connected: false
-            Info: Detected display: DVI-D-3 connected: false
-          </pre>
-        </template>
-        <template #linux>
+        <template #linuxFreebsd>
           <pre style="white-space: pre-line;">
             Info: Detecting displays
             Info: Detected display: HDMI-A-1 connected: true

@@ -115,27 +115,29 @@ namespace {
   class ConfigPersistenceTest: public testing::Test {
   protected:
     /**
-     * @brief Preserve the active config path and prepare an empty temporary path.
+     * @brief Isolate configuration writes and provide an empty applications file.
      */
     void SetUp() override {
       original_config_file_ = config::sunshine.config_file;
       original_gamepad_driver_ = config::input.gamepad_driver;
       original_gamepad_ = config::input.gamepad;
-      original_apps_file_ = config::stream.file_apps;
       config_file_ = std::filesystem::temp_directory_path() / "sunshine_test_config_persistence.conf";  // NOSONAR(cpp:S5443): safe for tests
       std::filesystem::remove(config_file_);
       config::sunshine.config_file = config_file_.string();
       config::input.gamepad_driver.clear();
+      config::stream.file_apps = (config_file_.parent_path() / "sunshine_test_config_apps.json").string();
+      ASSERT_EQ(file_handler::write_file(config::stream.file_apps.c_str(), "{}"), 0);
     }
 
     /**
-     * @brief Remove the temporary file and restore the active config path.
+     * @brief Remove temporary files and restore settings modified during parsing.
      */
     void TearDown() override {
       config::sunshine.config_file = std::move(original_config_file_);
       config::input.gamepad_driver = std::move(original_gamepad_driver_);
       config::input.gamepad = std::move(original_gamepad_);
-      config::stream.file_apps = std::move(original_apps_file_);
+      config::video = std::move(original_video_);
+      config::stream = std::move(original_stream_);
       std::filesystem::remove(config_file_.parent_path() / "sunshine_test_config_apps.json");
       std::filesystem::remove(config_file_);
     }
@@ -154,7 +156,8 @@ namespace {
     std::string original_config_file_;  ///< Active configuration path restored after each test.
     std::string original_gamepad_driver_;  ///< Gamepad driver preference restored after each test.
     std::string original_gamepad_;  ///< Gamepad profile restored after each test.
-    std::string original_apps_file_;  ///< Applications file path restored after each test.
+    config::video_t original_video_ = config::video;  ///< Video settings before the test.
+    config::stream_t original_stream_ = config::stream;  ///< Stream settings and original application path.
   };
 
 }  // namespace
@@ -205,9 +208,6 @@ TEST_F(ConfigPersistenceTest, IgnoresRetiredPreReleaseNotificationOption) {
     config::sunshine = original_sunshine;
     config::modified_config_settings = original_modified_settings;
   });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
   config::sunshine.system_tray = true;
 
   config::apply_config_for_test("notify_pre_releases = enabled\nsystem_tray = disabled\n");
@@ -217,10 +217,6 @@ TEST_F(ConfigPersistenceTest, IgnoresRetiredPreReleaseNotificationOption) {
 }
 
 TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurationChanges) {
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   constexpr std::array profiles {"generic"sv, "x360"sv, "xone"sv, "xseries"sv, "ds4"sv, "ds5"sv, "switch"sv};
   for (const auto profile : profiles) {
     config::input.gamepad = "auto";
@@ -230,10 +226,6 @@ TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurati
 }
 
 TEST_F(ConfigPersistenceTest, ParsesFp16SdrGammaEncodedOption) {
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   config::apply_config_for_test("fp16_sdr_gamma_encoded = enabled\n");
   EXPECT_TRUE(config::video.fp16_sdr_gamma_encoded);
 
@@ -243,9 +235,6 @@ TEST_F(ConfigPersistenceTest, ParsesFp16SdrGammaEncodedOption) {
 
 /** @brief Automatic FEC and pacing are independent and preserve the manual value. */
 TEST_F(ConfigPersistenceTest, ParsesIndependentNetworkControls) {
-  const auto apps = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps.string();
   config::apply_config_for_test("auto_fec = enabled\npacket_pacing = disabled\nfec_percentage = 0\n");
   EXPECT_TRUE(config::stream.auto_fec);
   EXPECT_FALSE(config::stream.packet_pacing);
@@ -260,10 +249,6 @@ TEST_F(ConfigPersistenceTest, ParsesIndependentNetworkControls) {
  * @brief Verify the DSCP tagging option parses enabled and disabled values.
  */
 TEST_F(ConfigPersistenceTest, ParsesDscpTaggingOption) {
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   config::apply_config_for_test("dscp_tagging = disabled\n");
   EXPECT_FALSE(config::stream.dscp_tagging);
 
@@ -275,14 +260,6 @@ TEST_F(ConfigPersistenceTest, ParsesDscpTaggingOption) {
  * @brief Verify mixed-case boolean values update configuration correctly.
  */
 TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {
-  const auto original_video = config::video;
-  const auto restore_video = util::fail_guard([original_video]() {
-    config::video = original_video;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   constexpr std::array cases {
     std::pair {"Enabled"sv, true},
     std::pair {"TRUE"sv, true},
@@ -300,27 +277,11 @@ TEST_F(ConfigPersistenceTest, ParsesBooleanOptionsCaseInsensitively) {
 }
 
 TEST_F(ConfigPersistenceTest, ParsesHexIntegersWiderThanAnInt) {
-  const auto original_video = config::video;
-  const auto restore_video = util::fail_guard([original_video]() {
-    config::video = original_video;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   config::apply_config_for_test("min_threads = 0x1234567890\n");
   EXPECT_EQ(config::video.min_threads, 0x34567890);
 }
 
 TEST_F(ConfigPersistenceTest, ParsesFecPercentagesAndRejectsOutOfRangeValues) {
-  const auto original_stream = config::stream;
-  const auto restore_stream = util::fail_guard([original_stream]() {
-    config::stream = original_stream;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   constexpr std::array cases {
     std::pair {0, 0},
     std::pair {1, 1},
@@ -341,13 +302,6 @@ TEST_F(ConfigPersistenceTest, ParsesFecPercentagesAndRejectsOutOfRangeValues) {
 /** @brief Keep explicit strip count independent from the user's encoder quality settings. */
 TEST_F(ConfigPersistenceTest, ParsesNvencSplitModesWithoutChangingRateControl) {
   using enum nvenc::nvenc_split_frame_encoding;
-  const auto original_video = config::video;
-  const auto restore_video = util::fail_guard([original_video]() {
-    config::video = original_video;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
   constexpr std::array cases {
     std::pair {"disabled"sv, disabled},
     std::pair {"driver_decides"sv, driver_decides},
@@ -365,13 +319,6 @@ TEST_F(ConfigPersistenceTest, ParsesNvencSplitModesWithoutChangingRateControl) {
 
 /** @brief Static savings are opt-in and must not change the configured quality or minimum FPS. */
 TEST_F(ConfigPersistenceTest, StaticSaverIsIndependentOfQuality) {
-  const auto original = config::video;
-  const auto restore = util::fail_guard([original]() {
-    config::video = original;
-  });
-  const auto apps = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps.string();
   EXPECT_FALSE(nvenc::nvenc_config {}.static_saver);
   EXPECT_FALSE(nvenc::nvenc_config {}.local_updates);
   config::apply_config_for_test("nvenc_local_updates = enabled\n");
@@ -389,14 +336,6 @@ TEST_F(ConfigPersistenceTest, StaticSaverIsIndependentOfQuality) {
 
 TEST_F(ConfigPersistenceTest, ParsesNvencTwoPassModesAndDefaultsUnknownValues) {
   using enum nvenc::nvenc_two_pass;
-  const auto original_video = config::video;
-  const auto restore_video = util::fail_guard([original_video]() {
-    config::video = original_video;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   constexpr std::array cases {
     std::pair {"disabled"sv, disabled},
     std::pair {"quarter_res"sv, quarter_resolution},
@@ -414,14 +353,6 @@ TEST_F(ConfigPersistenceTest, ParsesNvencTwoPassModesAndDefaultsUnknownValues) {
  * @brief Verify resolution-cap parsing rejects malformed values without changing the configured dimensions.
  */
 TEST_F(ConfigPersistenceTest, ParsesMaxStreamResolutionAndRejectsMalformedValues) {
-  const auto original_video = config::video;
-  const auto restore_video = util::fail_guard([original_video]() {
-    config::video = original_video;
-  });
-  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
-  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
-  config::stream.file_apps = apps_file.string();
-
   config::video.max_stream_width = 0;
   config::video.max_stream_height = 0;
   config::apply_config_for_test("max_stream_resolution = 2560x1440\n");
@@ -448,6 +379,57 @@ TEST_F(ConfigPersistenceTest, ParsesMaxStreamResolutionAndRejectsMalformedValues
     EXPECT_EQ(config::video.max_stream_width, 1) << setting;
     EXPECT_EQ(config::video.max_stream_height, 1) << setting;
   }
+}
+
+/** @brief Codec-specific numeric values and invalid-name fallbacks stay independent. */
+TEST_F(ConfigPersistenceTest, PreservesCodecSpecificNamesAndFallbacks) {
+  const auto &video = config::video;
+  config::apply_config_for_test(
+    "amd_quality = speed\namd_rc = cbr\namd_usage = lowlatency\namd_coder = ac\n"
+    "qsv_preset = veryfast\nqsv_coder = vlc\nvaapi_quality = quality\nvaapi_rc = icq\n"
+    "vk_quality = speed\nsw_preset = slow\nvt_realtime = off\nvt_coder = cavlc\n"
+  );
+  EXPECT_EQ(video.qsv.qsv_preset, 7);
+  EXPECT_EQ(video.qsv.qsv_cavlc, 1);
+  EXPECT_EQ(video.sw.svtav1_preset, 4);
+  EXPECT_EQ(video.vt.vt_realtime, 0);
+  EXPECT_EQ(video.vt.vt_coder, 2);
+  EXPECT_EQ(video.amd.amd_coder, 1);
+
+  config::apply_config_for_test(
+    "amd_quality = unknown\namd_rc = unknown\namd_usage = unknown\nqsv_preset = FAST\n"
+    "vaapi_quality = unknown\nvaapi_rc = unknown\nvk_quality = unknown\nsw_preset = unknown\n"
+  );
+  EXPECT_FALSE(video.qsv.qsv_preset);
+  EXPECT_EQ(video.sw.svtav1_preset, 11);
+  EXPECT_EQ(video.amd.amd_quality_h264, 1);
+  EXPECT_EQ(video.amd.amd_quality_hevc, 10);
+  EXPECT_EQ(video.amd.amd_quality_av1, 100);
+  EXPECT_EQ(video.amd.amd_rc_h264, 1);
+  EXPECT_EQ(video.amd.amd_rc_hevc, 3);
+  EXPECT_EQ(video.amd.amd_rc_av1, 3);
+  EXPECT_EQ(video.amd.amd_usage_h264, 2);
+  EXPECT_EQ(video.amd.amd_usage_hevc, 2);
+  EXPECT_EQ(video.amd.amd_usage_av1, 1);
+  EXPECT_EQ(video.vaapi.vaapi_quality, 3);
+  EXPECT_EQ(video.vaapi.vaapi_rc, 0x40);
+  EXPECT_EQ(video.vk.quality, 1);
+}
+
+/** @brief Resolution and refresh support manual mode, but HDR accepts only automatic mode. */
+TEST_F(ConfigPersistenceTest, KeepsDisplayModeFallbacksDistinct) {
+  using dd = config::video_t::dd_t;
+  const auto &display = config::video.dd;
+  config::apply_config_for_test("dd_configuration_option = ensure_only_display\ndd_resolution_option = manual\ndd_refresh_rate_option = auto\ndd_hdr_option = auto\n");
+  EXPECT_EQ(display.configuration_option, dd::config_option_e::ensure_only_display);
+  EXPECT_EQ(display.resolution_option, dd::resolution_option_e::manual);
+  EXPECT_EQ(display.refresh_rate_option, dd::refresh_rate_option_e::automatic);
+  EXPECT_EQ(display.hdr_option, dd::hdr_option_e::automatic);
+  config::apply_config_for_test("dd_configuration_option = invalid\ndd_resolution_option = invalid\ndd_refresh_rate_option = manual\ndd_hdr_option = manual\n");
+  EXPECT_EQ(display.configuration_option, dd::config_option_e::disabled);
+  EXPECT_EQ(display.resolution_option, dd::resolution_option_e::disabled);
+  EXPECT_EQ(display.refresh_rate_option, dd::refresh_rate_option_e::manual);
+  EXPECT_EQ(display.hdr_option, dd::hdr_option_e::disabled);
 }
 
 /**

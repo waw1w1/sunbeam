@@ -92,6 +92,23 @@ namespace {
     EXPECT_EQ(input::testing::queued_input_packet_count(stream_input), 0);
   }
 
+  /** @brief Encode one floating-point field using the input protocol byte order. */
+  void write_float(netfloat &target, float value) {
+    const auto bits = util::endian::little(std::bit_cast<std::uint32_t>(value));
+    std::memcpy(target, &bits, sizeof(bits));
+  }
+
+  /** @brief Submit a complete test packet and dispatch it synchronously to the fake runtime. */
+  template<class Packet>
+  void send_packet(std::shared_ptr<input::input_t> &stream_input, Packet &packet, std::uint32_t magic) {
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(magic);
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(stream_input, std::move(bytes));
+    input::testing::process_queued_messages(stream_input);
+  }
+
   /**
    * @brief Fixture that installs a fake global virtual input backend.
    */
@@ -470,6 +487,57 @@ TEST_F(InputGamepadSessionTest, BatchesContinuousPacketsWithoutCrossingStateChan
   expect_packet_dispatches(motion, changed_motion, SS_CONTROLLER_MOTION_MAGIC, 2);
 }
 
+TEST_F(InputGamepadSessionTest, RoutesOnlyAllocatedControllerEventsWhileInputIsEnabled) {
+  config::input.gamepad = "ds5";
+  auto session = input::alloc(std::make_shared<safe::mail_raw_t>(), "controller-events");
+  input::testing::set_input_task_sink([](std::shared_ptr<input::input_t>) {
+  });
+  const auto caps = static_cast<std::uint16_t>(LI_CCAP_TOUCHPAD | LI_CCAP_ACCEL | LI_CCAP_BATTERY_STATE);
+  const auto id = input::testing::alloc_gamepad(session, 3, {LI_CTYPE_PS, caps, 0});
+  ASSERT_GE(id, 0);
+  auto *pad = platf::virtualhid::gamepad_adapter_for_testing(context(), id);
+  ASSERT_NE(pad, nullptr);
+  const auto reports = pad->gamepad()->submit_count();
+  SS_CONTROLLER_BATTERY_PACKET battery {};
+  battery.batteryState = LI_BATTERY_STATE_DISCHARGING;
+  battery.batteryPercentage = 67;
+  for (std::uint8_t slot : {0, 255}) {
+    battery.controllerNumber = slot;
+    send_packet(session, battery, SS_CONTROLLER_BATTERY_MAGIC);
+  }
+  battery.controllerNumber = 3;
+  config::input.controller = false;
+  send_packet(session, battery, SS_CONTROLLER_BATTERY_MAGIC);
+  config::input.controller = true;
+  config::input.gamepad_driver = config::GAMEPAD_DRIVER_NONE;
+  send_packet(session, battery, SS_CONTROLLER_BATTERY_MAGIC);
+  EXPECT_EQ(pad->gamepad()->submit_count(), reports);
+  EXPECT_EQ(input::testing::gamepad_id(session, 0), -1);
+
+  config::input.gamepad_driver = config::GAMEPAD_DRIVER_ALL;
+  send_packet(session, battery, SS_CONTROLLER_BATTERY_MAGIC);
+  ASSERT_TRUE(pad->state().battery);
+  EXPECT_EQ(pad->state().battery->percentage, 67);
+  SS_CONTROLLER_TOUCH_PACKET touch {};
+  touch.controllerNumber = 3;
+  touch.eventType = LI_TOUCH_EVENT_DOWN;
+  write_float(touch.pressure, 1.0F);
+  write_float(touch.x, 0.25F);
+  write_float(touch.y, 1.75F);
+  send_packet(session, touch, SS_CONTROLLER_TOUCH_MAGIC);
+  const auto &contact = pad->state().touchpad_contacts[0];
+  EXPECT_TRUE(contact.active);
+  EXPECT_FLOAT_EQ(contact.x, 0.25F);
+  EXPECT_FLOAT_EQ(contact.y, 1.0F);
+  SS_CONTROLLER_MOTION_PACKET motion {};
+  motion.controllerNumber = 3;
+  motion.motionType = LI_MOTION_TYPE_ACCEL;
+  write_float(motion.x, -1.5F);
+  send_packet(session, motion, SS_CONTROLLER_MOTION_MAGIC);
+  ASSERT_TRUE(pad->state().acceleration);
+  EXPECT_FLOAT_EQ(pad->state().acceleration->x, -1.5F);
+}
+
 TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermination) {
   const std::string session_id = "paired-client-certificate";
   auto first_mail = std::make_shared<safe::mail_raw_t>();
@@ -732,18 +800,6 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
     3840,
     2160,
   };
-  const auto write_float = [](netfloat &target, float value) {
-    const auto bits = util::endian::little(std::bit_cast<std::uint32_t>(value));
-    std::memcpy(target, &bits, sizeof(bits));
-  };
-  const auto send_packet = [&]<typename Packet>(Packet &packet, std::uint32_t magic) {
-    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
-    packet.header.magic = util::endian::little(magic);
-    std::vector<std::uint8_t> bytes(sizeof(packet));
-    std::memcpy(bytes.data(), &packet, sizeof(packet));
-    input::passthrough(stream_input, std::move(bytes));
-    static_cast<void>(input::testing::process_queued_messages(stream_input));
-  };
   SS_TOUCH_PACKET touch {};
   touch.eventType = LI_TOUCH_EVENT_DOWN;
   touch.pointerId = util::endian::little<std::uint32_t>(42);
@@ -759,7 +815,7 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   for (const auto *name : {"DP-1", "HDMI-A-1"}) {
     viewport.output_name = name;
     session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-    send_packet(touch, SS_TOUCH_MAGIC);
+    send_packet(stream_input, touch, SS_TOUCH_MAGIC);
     const auto contact = client.touch->last_submitted_contact();
     EXPECT_EQ(contact.viewport.output_name, name);
     EXPECT_EQ(contact.viewport.offset_x, viewport.offset_x);
@@ -768,7 +824,7 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
     EXPECT_EQ(contact.viewport.height, 1080);
     EXPECT_FLOAT_EQ(contact.x, 0.5F);
     EXPECT_FLOAT_EQ(contact.y, 0.25F);
-    send_packet(pen, SS_PEN_MAGIC);
+    send_packet(stream_input, pen, SS_PEN_MAGIC);
     const auto tool = client.pen->last_submitted_tool();
     EXPECT_EQ(tool.viewport.output_name, name);
     EXPECT_EQ(tool.viewport.offset_x, viewport.offset_x);
@@ -785,8 +841,8 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   viewport.env_logical_width = 0;
   viewport.env_logical_height = 0;
   session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
+  send_packet(stream_input, touch, SS_TOUCH_MAGIC);
+  send_packet(stream_input, pen, SS_PEN_MAGIC);
   EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().x, 0.5F);
   EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().y, 0.25F);
   EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().x, 0.5F);
@@ -795,15 +851,15 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   viewport.logical_width = 0;
   viewport.logical_height = 0;
   session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
+  send_packet(stream_input, touch, SS_TOUCH_MAGIC);
+  send_packet(stream_input, pen, SS_PEN_MAGIC);
   EXPECT_EQ(client.touch->last_submitted_contact().viewport.width, 1920);
   EXPECT_EQ(client.pen->last_submitted_tool().viewport.width, 1920);
   EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().x, 0.5F);
   EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().x, 0.5F);
   viewport.logical_width = 1920;
   session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
+  send_packet(stream_input, touch, SS_TOUCH_MAGIC);
   EXPECT_EQ(client.touch->last_submitted_contact().viewport.width, 1920);
 
   const auto touch_count = client.touch->submit_count();
@@ -811,15 +867,15 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   viewport.logical_width = 0;
   viewport.client_offsetX = viewport.width / 2.0F;
   session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
+  send_packet(stream_input, touch, SS_TOUCH_MAGIC);
+  send_packet(stream_input, pen, SS_PEN_MAGIC);
   EXPECT_EQ(client.touch->submit_count(), touch_count);
   EXPECT_EQ(client.pen->submit_count(), pen_count);
   viewport.client_offsetX = 0;
   viewport.client_offsetY = viewport.height / 2.0F;
   session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
+  send_packet(stream_input, touch, SS_TOUCH_MAGIC);
+  send_packet(stream_input, pen, SS_PEN_MAGIC);
   EXPECT_EQ(client.touch->submit_count(), touch_count);
   EXPECT_EQ(client.pen->submit_count(), pen_count);
 }

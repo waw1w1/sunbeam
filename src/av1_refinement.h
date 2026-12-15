@@ -17,12 +17,21 @@ namespace video {
   /** @brief Learn whether small edits recur between sharp motion pictures at a sustainable cost. */
   class av1_cadence_t {
   public:
-    /** @brief Use the actual image size and per-picture share of the capped encoder target. */
+    /**
+     * @brief Use the actual image size and per-picture share of the capped encoder target.
+     *
+     * @param pixels Number of pixels per picture.
+     * @param bytes Target compressed bytes per picture.
+     */
     av1_cadence_t(std::uint32_t pixels, std::uint32_t bytes):
         pixels(pixels),
         bytes(bytes) {}
 
-    /** @brief Require real full-rate pairs first. No estimates from an isolated change or a fresh IDR. */
+    /**
+     * @brief Require real full-rate pairs first. No estimates from an isolated change or a fresh IDR.
+     *
+     * @return True if recent motion and detail samples justify an interleaved drawing.
+     */
     bool ready() const {
       return warm >= 60 && pairs >= 4 && motion && !following;
     }
@@ -33,17 +42,34 @@ namespace video {
       following = true;
     }
 
-    /** @brief Only the next ordinary picture may use the unused part of a drawing's slot. */
+    /**
+     * @brief Only the next ordinary picture may use the unused part of a drawing's slot.
+     *
+     * @return True until a video picture follows the drawing.
+     */
     bool after_drawing() const {
       return following;
     }
 
-    /** @brief Use actual pixels, independent of how scattered the dirty tiles are. */
+    /**
+     * @brief Use actual pixels, independent of how scattered the dirty tiles are.
+     *
+     * @param changed Number of changed source pixels.
+     * @return True for motion within the range used to learn cadence.
+     */
     bool moving(std::uint32_t changed) const {
       return changed && changed >= pixels / 100 && changed <= pixels / 4;
     }
 
-    /** @brief Learn from actual non-key video outputs and stop on excess cost or unfinished detail. */
+    /**
+     * @brief Learn from actual non-key video outputs and stop on excess cost or unfinished detail.
+     *
+     * @param change Classification of the current input.
+     * @param changed Number of changed pixels.
+     * @param qp Average picture quantizer.
+     * @param satd Encoder estimate of residual complexity.
+     * @param size Compressed picture size in bytes.
+     */
     void observe(change_e change, std::uint32_t changed, std::uint32_t qp, std::uint32_t satd, std::size_t size) {
       const bool spaced = following;
       following = false;

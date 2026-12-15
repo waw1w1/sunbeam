@@ -13,10 +13,12 @@
 #include <map>
 #include <semaphore>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 
 // local includes
+#include <src/super_screen.h>
 #include <src/super_screen_retry.h>
 #include <src/super_screen_session.h>
 
@@ -24,6 +26,21 @@ namespace {
   using args_t = std::multimap<std::string, std::string>;
   using restore_result_t = super_screen::restore_result_t;
   using namespace std::chrono_literals;
+
+  /** @brief An already cancelled HDR launch cannot replace the physical capture or downgrade an unrelated stream. */
+  TEST(SuperScreenBackend, CancelledHdrLaunchKeepsNormalCaptureIndependent) {
+    namespace backend = super_screen::backend;
+    ASSERT_EQ(backend::capture_name(), std::string {});
+    std::stop_source cancel;
+    cancel.request_stop();
+    EXPECT_FALSE(backend::apply({super_screen::mode_t::client, 3392, 2400, 120, true}, cancel.get_token()));
+    EXPECT_EQ(backend::capture_name(true), std::string {});
+    EXPECT_FALSE(backend::capture_hdr("physical").has_value());
+    EXPECT_FALSE(backend::fallback_to_sdr("physical"));
+    EXPECT_FALSE(backend::fallback_to_sdr());
+    EXPECT_FALSE(backend::capture_hdr({}).has_value());
+    EXPECT_EQ(backend::retry_restore(), restore_result_t::complete);
+  }
 
   /** @brief Stop interrupts the scheduled delay and prevents new recovery jobs. */
   TEST(SuperScreenRecoveryWorker, ShutdownCancelsTheDelayedAttempt) {
@@ -163,6 +180,7 @@ namespace {
     static inline bool apply_ok;  ///< Simulated mode application result.
     static inline bool apply_throws;  ///< Simulate an exception after touching the display.
     static inline bool restore_throws;  ///< Simulate an exception during restoration.
+    static inline bool observed_hdr;  ///< HDR intent delivered to the simulated display.
     static inline bool observed_stop;  ///< Whether the backend saw cancellation before returning.
     static inline int applies;  ///< Number of mode application attempts.
     static inline int restores;  ///< Number of restoration attempts.
@@ -173,7 +191,8 @@ namespace {
     super_screen::sessions_t sessions {[] {
                                          return available;
                                        },
-                                       [](const super_screen::request_t &, std::stop_token stop) {
+                                       [](const super_screen::request_t &request, std::stop_token stop) {
+                                         observed_hdr = request.hdr;
                                          ++applies;
                                          if (auto *gate = std::exchange(apply_gate, nullptr)) {
                                            gate->wait();
@@ -202,12 +221,50 @@ namespace {
     void SetUp() override {
       BaseTest::SetUp();
       available = apply_ok = true;
-      apply_throws = restore_throws = observed_stop = false;
+      apply_throws = restore_throws = observed_stop = observed_hdr = false;
       applies = restores = 0;
       restore_result = restore_result_t::complete;
       apply_gate = restore_gate = nullptr;
     }
   };
+
+  /** @brief Live requests carry no HDR field and must inherit only their authenticated launch generation. */
+  TEST_F(SuperScreenSessions, HdrSurvivesRotationRefreshAndReenableButNotAnSdrResume) {
+    ASSERT_EQ(sessions.begin(1, "A", display, true).code, 200);
+    EXPECT_TRUE(observed_hdr);
+    ASSERT_TRUE(sessions.claim(1));
+    sessions.connect(1);
+    display = {super_screen::mode_t::client, 2400, 3392, 120};
+    ASSERT_EQ(sessions.update("A", display).code, 200);
+    EXPECT_TRUE(observed_hdr);
+    display = {super_screen::mode_t::custom, 3392, 2400, 60};
+    ASSERT_EQ(sessions.update("A", display).code, 200);
+    EXPECT_TRUE(observed_hdr);
+    ASSERT_EQ(sessions.update("A", {}).code, 200);
+    ASSERT_EQ(sessions.update("A", display).code, 200);
+    EXPECT_TRUE(observed_hdr);
+    ASSERT_TRUE(sessions.end(1));
+
+    display.hdr = true;
+    ASSERT_EQ(sessions.begin(2, "A", display, false).code, 200);
+    EXPECT_FALSE(observed_hdr);
+    ASSERT_TRUE(sessions.end(2));
+  }
+
+  /** @brief An ordinary stream can enter Super Screen later without taking HDR intent from a departing peer. */
+  TEST_F(SuperScreenSessions, LateEnableUsesTheRemainingClientsHdrSetting) {
+    ASSERT_EQ(sessions.begin(1, "A", {}).code, 200);
+    ASSERT_TRUE(sessions.claim(1));
+    sessions.connect(1);
+    ASSERT_EQ(sessions.begin(2, "B", {}, true).code, 200);
+    ASSERT_TRUE(sessions.claim(2));
+    sessions.connect(2);
+    EXPECT_EQ(applies, 0);
+    ASSERT_TRUE(sessions.end(1));
+    ASSERT_EQ(sessions.update("B", display).code, 200);
+    EXPECT_TRUE(observed_hdr);
+    EXPECT_TRUE(sessions.end(2));
+  }
 
   /** @brief Only the connected owner may change the display, and old cleanup cannot undo a reconnect. */
   TEST_F(SuperScreenSessions, OwnershipFollowsAuthenticatedStreamGeneration) {

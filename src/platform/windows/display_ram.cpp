@@ -18,11 +18,11 @@ namespace platf::dxgi {
   /**
    * @brief Captured frame buffer shared between capture and encode stages.
    */
-  struct img_t: public ::platf::img_t {
+  struct ram_img_t: public ::platf::img_t {
     /**
      * @brief Destroy the RAM-backed DXGI image.
      */
-    ~img_t() override {
+    ~ram_img_t() override {
       delete[] data;
       data = nullptr;
     }
@@ -241,6 +241,64 @@ namespace platf::dxgi {
     }
   }
 
+  capture_e display_ram_t::stage_frame(ID3D11Texture2D *src, int expected_width, int expected_height, bool first_frame) {
+    D3D11_TEXTURE2D_DESC desc;
+    src->GetDesc(&desc);
+
+    if (first_frame) {
+      capture_format = desc.Format;
+      BOOST_LOG(info) << "Capture format ["sv << dxgi_format_to_string(capture_format) << ']';
+
+      D3D11_TEXTURE2D_DESC t {};
+      t.Width = expected_width;
+      t.Height = expected_height;
+      t.MipLevels = 1;
+      t.ArraySize = 1;
+      t.SampleDesc.Count = 1;
+      t.Usage = D3D11_USAGE_STAGING;
+      t.Format = capture_format;
+      t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      auto texture_status = device->CreateTexture2D(&t, nullptr, &texture);
+
+      if (FAILED(texture_status)) {
+        BOOST_LOG(error) << "Failed to create staging texture [0x"sv << util::hex(texture_status).to_string_view() << ']';
+        return capture_e::capture_error;
+      }
+    }
+
+    // A mode switch can race display enumeration and invalidate the current pool.
+    if (desc.Width != expected_width || desc.Height != expected_height) {
+      BOOST_LOG(info) << "Capture size changed ["sv << expected_width << 'x' << expected_height << " -> "sv << desc.Width << 'x' << desc.Height << ']';
+      return capture_e::reinit;
+    }
+
+    if (capture_format != desc.Format) {
+      BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(desc.Format) << ']';
+      return capture_e::reinit;
+    }
+
+    device_ctx->CopyResource(texture.get(), src);
+    return capture_e::ok;
+  }
+
+  capture_e display_ram_t::read_frame(img_t &img, DXGI_MODE_ROTATION rotation) {
+    const auto status = device_ctx->Map(texture.get(), 0, D3D11_MAP_READ, 0, &img_info);
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "Failed to map texture [0x"sv << util::hex(status).to_string_view() << ']';
+      return capture_e::capture_error;
+    }
+    auto unmap = util::fail_guard([this]() {
+      device_ctx->Unmap(texture.get(), 0);
+      img_info.pData = nullptr;
+    });
+    if (complete_img(&img, false)) {
+      return capture_e::capture_error;
+    }
+    copy_mapped_image(img_info, img, rotation);
+    return capture_e::ok;
+  }
+
   capture_e display_ddup_ram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     HRESULT status;
     DXGI_OUTDUPL_FRAME_INFO frame_info;
@@ -287,64 +345,22 @@ namespace platf::dxgi {
     }
 
     if (frame_update_flag) {
-      {
-        texture2d_t src {};
-        status = res->QueryInterface(IID_ID3D11Texture2D, (void **) &src);
-
-        if (FAILED(status)) {
-          BOOST_LOG(error) << "Couldn't query interface [0x"sv << util::hex(status).to_string_view() << ']';
-          return capture_e::capture_error;
-        }
-
-        D3D11_TEXTURE2D_DESC desc;
-        src->GetDesc(&desc);
-
-        // If we don't know the capture format yet, grab it from this texture and create the staging texture
-        if (capture_format == DXGI_FORMAT_UNKNOWN) {
-          capture_format = desc.Format;
-          BOOST_LOG(info) << "Capture format ["sv << dxgi_format_to_string(capture_format) << ']';
-
-          D3D11_TEXTURE2D_DESC t {};
-          t.Width = width_before_rotation;
-          t.Height = height_before_rotation;
-          t.MipLevels = 1;
-          t.ArraySize = 1;
-          t.SampleDesc.Count = 1;
-          t.Usage = D3D11_USAGE_STAGING;
-          t.Format = capture_format;
-          t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-          auto texture_status = device->CreateTexture2D(&t, nullptr, &texture);
-
-          if (FAILED(texture_status)) {
-            BOOST_LOG(error) << "Failed to create staging texture [0x"sv << util::hex(texture_status).to_string_view() << ']';
-            return capture_e::capture_error;
-          }
-        }
-
-        // It's possible for our display enumeration to race with mode changes and result in
-        // mismatched image pool and desktop texture sizes. If this happens, just reinit again.
-        if (desc.Width != width_before_rotation || desc.Height != height_before_rotation) {
-          BOOST_LOG(info) << "Capture size changed ["sv << width_before_rotation << 'x' << height_before_rotation << " -> "sv << desc.Width << 'x' << desc.Height << ']';
-          return capture_e::reinit;
-        }
-
-        // It's also possible for the capture format to change on the fly. If that happens,
-        // reinitialize capture to try format detection again and create new images.
-        if (capture_format != desc.Format) {
-          BOOST_LOG(info) << "Capture format changed ["sv << dxgi_format_to_string(capture_format) << " -> "sv << dxgi_format_to_string(desc.Format) << ']';
-          return capture_e::reinit;
-        }
-
-        // Copy from GPU to CPU
-        device_ctx->CopyResource(texture.get(), src.get());
+      texture2d_t src;
+      status = res->QueryInterface(IID_ID3D11Texture2D, (void **) &src);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Couldn't query interface [0x"sv << util::hex(status).to_string_view() << ']';
+        return capture_e::capture_error;
+      }
+      capture_status = stage_frame(src.get(), width_before_rotation, height_before_rotation, capture_format == DXGI_FORMAT_UNKNOWN);
+      if (capture_status != capture_e::ok) {
+        return capture_status;
       }
     }
 
     if (!pull_free_image_cb(img_out)) {
       return capture_e::interrupted;
     }
-    auto img = (img_t *) img_out.get();
+    auto img = img_out.get();
 
     // If we don't know the final capture format yet, encode a dummy image
     if (capture_format == DXGI_FORMAT_UNKNOWN) {
@@ -353,28 +369,8 @@ namespace platf::dxgi {
       if (dummy_img(img)) {
         return capture_e::capture_error;
       }
-    } else {
-      // Map the staging texture for CPU access (making it inaccessible for the GPU)
-      status = device_ctx->Map(texture.get(), 0, D3D11_MAP_READ, 0, &img_info);
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Failed to map texture [0x"sv << util::hex(status).to_string_view() << ']';
-
-        return capture_e::capture_error;
-      }
-
-      // Now that we know the capture format, we can finish creating the image
-      if (complete_img(img, false)) {
-        device_ctx->Unmap(texture.get(), 0);
-        img_info.pData = nullptr;
-        return capture_e::capture_error;
-      }
-
-      // Rotate before cursor composition so both pixels and pointer use desktop coordinates.
-      copy_mapped_image(img_info, *img, display_rotation);
-
-      // Unmap the staging texture to allow GPU access again
-      device_ctx->Unmap(texture.get(), 0);
-      img_info.pData = nullptr;
+    } else if (read_frame(*img, display_rotation) != capture_e::ok) {
+      return capture_e::capture_error;
     }
 
     if (cursor_visible && cursor.visible) {
@@ -393,7 +389,7 @@ namespace platf::dxgi {
   }
 
   std::shared_ptr<platf::img_t> display_ram_t::alloc_img() {
-    auto img = std::make_shared<img_t>();
+    auto img = std::make_shared<ram_img_t>();
 
     // Initialize fields that are format-independent
     img->width = width;

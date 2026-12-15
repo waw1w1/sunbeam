@@ -31,7 +31,11 @@ namespace super_screen {
       stop();
     }
 
-    /** @brief Queue one recovery after the configured delay and report whether it was newly queued. */
+    /**
+     * @brief Queue one recovery after the configured delay and report whether it was newly queued.
+     *
+     * @return True if a new recovery deadline was set.
+     */
     bool schedule() {
       std::lock_guard lock {mutex_};
       if (stopped_ || deadline_) {

@@ -28,7 +28,14 @@ namespace super_screen {
     const char *message = "";  ///< Error message suitable for display to the client.
   };
 
-  /** @brief Decode an optional display request, rejecting duplicate and malformed parameters. */
+  /**
+   * @brief Decode an optional display request, rejecting duplicate and malformed parameters.
+   *
+   * @param args Parsed GameStream query parameters.
+   * @param required Whether an explicit enable or disable value is mandatory.
+   * @param request Receives the selected virtual mode, or no value for physical capture.
+   * @return Success or a parameter validation error.
+   */
   template<class Args>
   result_t parse(const Args &args, bool required, std::optional<request_t> &request) {
     request.reset();
@@ -93,7 +100,14 @@ namespace super_screen {
       std::weak_ptr<transition_t> transition;  ///< Identity of the admitted intent.
     };
 
-    /** @brief Bind this registry to a display backend. */
+    /**
+     * @brief Bind this registry to a display backend.
+     *
+     * @param available Checks driver availability.
+     * @param apply Activates a requested mode with cancellation support.
+     * @param restore Restores the original desktop.
+     * @param initial_recovery Recovery stage inherited at startup.
+     */
     sessions_t(
       bool (*available)(),
       bool (*apply)(const request_t &, std::stop_token),
@@ -105,12 +119,20 @@ namespace super_screen {
         apply_(apply),
         restore_(restore) {}
 
-    /** @brief Reserve an RTSP launch slot before display probing or app startup. */
-    result_t begin(std::uint32_t id, const std::string &cert, const std::optional<request_t> &request) {
+    /**
+     * @brief Reserve an RTSP launch slot before display probing or app startup.
+     *
+     * @param id RTSP launch identifier.
+     * @param cert Authenticated client certificate.
+     * @param request Virtual mode, or no value for physical capture.
+     * @param hdr Client HDR preference retained across runtime mode changes.
+     * @return Launch admission and display preparation status.
+     */
+    result_t begin(std::uint32_t id, const std::string &cert, const std::optional<request_t> &request, bool hdr = false) {
       if (cert.empty()) {
         return {403, "A paired client certificate is required"};
       }
-      auto entry = std::make_shared<entry_t>(cert);
+      auto entry = std::make_shared<entry_t>(cert, hdr);
       std::shared_ptr<transition_t> transition;
       {
         std::lock_guard lock(mutex_);
@@ -163,7 +185,12 @@ namespace super_screen {
       return result;
     }
 
-    /** @brief Admit a single ANNOUNCE for the current pending stream. */
+    /**
+     * @brief Admit a single ANNOUNCE for the current pending stream.
+     *
+     * @param id RTSP launch identifier.
+     * @return True if this call claimed the pending launch.
+     */
     bool claim(std::uint32_t id) {
       std::lock_guard lock(mutex_);
       auto it = entries_.find(id);
@@ -174,7 +201,11 @@ namespace super_screen {
       return true;
     }
 
-    /** @brief Mark the matching stream's control connection established. */
+    /**
+     * @brief Mark the matching stream's control connection established.
+     *
+     * @param id RTSP launch identifier.
+     */
     void connect(std::uint32_t id) {
       std::lock_guard lock(mutex_);
       auto it = entries_.find(id);
@@ -183,7 +214,11 @@ namespace super_screen {
       }
     }
 
-    /** @brief Reject runtime changes once stream shutdown has begun. */
+    /**
+     * @brief Reject runtime changes once stream shutdown has begun.
+     *
+     * @param id RTSP launch identifier.
+     */
     void disconnect(std::uint32_t id) {
       std::shared_ptr<transition_t> transition;
       {
@@ -200,7 +235,12 @@ namespace super_screen {
       }
     }
 
-    /** @brief Prevent an unclaimed launch from accepting ANNOUNCE before slow teardown starts. */
+    /**
+     * @brief Prevent an unclaimed launch from accepting ANNOUNCE before slow teardown starts.
+     *
+     * @param id RTSP launch identifier.
+     * @return True if the pending launch was marked as stopping.
+     */
     bool retire_pending(std::uint32_t id) {
       std::lock_guard lock(mutex_);
       const auto it = entries_.find(id);
@@ -240,7 +280,11 @@ namespace super_screen {
       return {};
     }
 
-    /** @brief Abandon an admitted operation when it cannot be queued or executed. */
+    /**
+     * @brief Abandon an admitted operation when it cannot be queued or executed.
+     *
+     * @param ticket Previously admitted display operation.
+     */
     void cancel_update(const update_ticket_t &ticket) {
       const auto transition = ticket.transition.lock();
       if (!transition) {
@@ -257,7 +301,12 @@ namespace super_screen {
       transition->stop.request_stop();
     }
 
-    /** @brief Execute an admitted change if its stream and intent are still current. */
+    /**
+     * @brief Execute an admitted change if its stream and intent are still current.
+     *
+     * @param ticket Previously admitted display operation.
+     * @return Display change result or the reason the ticket was rejected.
+     */
     result_t execute_update(const update_ticket_t &ticket) {
       const auto transition = ticket.transition.lock();
       if (!transition) {
@@ -284,14 +333,26 @@ namespace super_screen {
       return result;
     }
 
-    /** @brief Apply a runtime change synchronously after authenticating the sole active stream. */
+    /**
+     * @brief Apply a runtime change synchronously after authenticating the sole active stream.
+     *
+     * @param cert Certificate presented by the caller.
+     * @param request Desired mode, or no value to leave Super Screen.
+     * @return Admission or display change result.
+     */
     result_t update(std::string_view cert, const std::optional<request_t> &request) {
       update_ticket_t ticket;
       const auto result = prepare_update(cert, request, ticket);
       return result.code == 200 ? execute_update(ticket) : result;
     }
 
-    /** @brief Release a stream and report whether physical capture is safe. */
+    /**
+     * @brief Release a stream and report whether physical capture is safe.
+     *
+     * @param id RTSP launch identifier.
+     * @param only_pending Leave an already claimed stream untouched.
+     * @return True if no teardown was needed or physical capture is ready.
+     */
     bool end(std::uint32_t id, bool only_pending = false) {
       std::shared_ptr<entry_t> entry;
       std::shared_ptr<transition_t> transition;
@@ -326,7 +387,12 @@ namespace super_screen {
       return physical_ready(recovery_);
     }
 
-    /** @brief Retry pending layout recovery with no stream or with its sole original owner. */
+    /**
+     * @brief Retry pending layout recovery with no stream or with its sole original owner.
+     *
+     * @param retry Callback that attempts to restore the saved desktop.
+     * @return True when this attempt completes recovery.
+     */
     bool try_background_restore(restore_result_t (*retry)()) {
       std::unique_lock device_lock(device_mutex_, std::try_to_lock);
       if (!device_lock) {
@@ -365,10 +431,12 @@ namespace super_screen {
     /** @brief Authenticated stream generation and its display lease. */
     struct entry_t {
       /** @brief Reserve a stream with the paired request identity. */
-      explicit entry_t(const std::string &cert):
-          cert(cert) {}
+      entry_t(const std::string &cert, bool hdr):
+          cert(cert),
+          hdr(hdr) {}
 
       std::string cert;  ///< Authenticated HTTPS peer certificate.
+      const bool hdr;  ///< Per-connection HDR choice retained even when Super Screen starts later.
       phase_e phase = admitting;  ///< RTSP/control handshake progress.
       bool owns_display = false;  ///< This stream owns the display snapshot or awaits physical restoration.
       bool may_retry_layout = false;  ///< The stream reached physical capture and may retry its pending original layout.
@@ -492,7 +560,9 @@ namespace super_screen {
       bool applied = false;
       bool threw = false;
       try {
-        applied = apply_(*request, transition->stop.get_token());
+        auto settings = *request;
+        settings.hdr = entry.hdr;
+        applied = apply_(settings, transition->stop.get_token());
       } catch (...) {
         threw = true;
       }
@@ -525,7 +595,11 @@ namespace super_screen {
     restore_result_t (*restore_)();  ///< Snapshot restoration operation.
   };
 
-  /** @brief Return the shared GameStream display ownership registry. */
+  /**
+   * @brief Return the shared GameStream display ownership registry.
+   *
+   * @return The process-wide display session registry.
+   */
   inline sessions_t &sessions() {
     static sessions_t registry(backend::available, backend::apply, backend::restore_state, restore_result_t::failed);
     return registry;

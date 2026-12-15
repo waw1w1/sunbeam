@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -18,7 +19,6 @@
 // lib includes
 #include <display_device/types.h>
 
-// ffmpeg includes
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
@@ -27,6 +27,7 @@ extern "C" {
 // local includes
 #include <src/capture_pool.h>
 #include <src/config.h>
+#include <src/utility.h>
 #include <src/video.h>
 
 using namespace std::literals;
@@ -353,6 +354,25 @@ struct EncoderProbeResultsTest: testing::Test {
   }
 };
 
+TEST_F(EncoderProbeResultsTest, AutomaticAndRequestedProfilesKeepTheTwoTenBitLayoutsIndependent) {
+  using encoder = video::encoder_t;
+  encoder::codec_t codec;
+  for (unsigned bits = 0; bits < 8; ++bits) {
+    const bool passed = bits & 1;
+    const bool main10 = bits & 2;
+    const bool high10 = bits & 4;
+    codec[encoder::PASSED] = passed;
+    codec[encoder::DYNAMIC_RANGE] = main10;
+    codec[encoder::DYNAMIC_RANGE_YUV444] = high10;
+    const std::array expected {true, true, passed, main10, high10, main10 || high10};
+    for (int mode = 0; mode <= 5; ++mode) {
+      EXPECT_EQ(codec.supports_mode(mode), expected[mode]) << bits << " / " << mode;
+    }
+    constexpr std::array automatic {1, 2, 1, 3, 1, 4, 1, 5};
+    EXPECT_EQ(codec.automatic_mode(), automatic[bits]);
+  }
+}
+
 TEST_F(EncoderProbeResultsTest, FailedCodecProbeDoesNotPublishCapabilities) {
   video::encoder_t encoder {"test"sv, {}, {}, {}, {}, 0};
   for (auto *codec : {&encoder.h264, &encoder.hevc, &encoder.av1}) {
@@ -402,6 +422,44 @@ TEST_F(EncoderProbeResultsTest, SubsequentProbeReplacesPriorResults) {
 }
 
 #ifdef _WIN32
+/** @brief Each Media Foundation codec has independent settings and no format overrides. */
+TEST(VideoFormatMappingTest, KeepsMediaFoundationDefaultsForEveryCodec) {
+  const auto &mf = video::mediafoundation;
+  EXPECT_EQ(mf.av1.name, "av1_mf");
+  EXPECT_EQ(mf.hevc.name, "hevc_mf");
+  EXPECT_EQ(mf.h264.name, "h264_mf");
+  for (const auto *codec : {&mf.av1, &mf.hevc, &mf.h264}) {
+    const auto &options = codec->common_options;
+    ASSERT_EQ(options.size(), 3U);
+    EXPECT_EQ(options[0].name, "hw_encoding");
+    EXPECT_EQ(std::get<int>(options[0].value), 1);
+    EXPECT_EQ(options[1].name, "rate_control");
+    EXPECT_EQ(std::get<std::string>(options[1].value), "cbr");
+    EXPECT_EQ(options[2].name, "scenario");
+    EXPECT_EQ(std::get<std::string>(options[2].value), "display_remoting");
+    EXPECT_TRUE(codec->sdr_options.empty() && codec->hdr_options.empty());
+    EXPECT_TRUE(codec->sdr444_options.empty() && codec->hdr444_options.empty());
+    EXPECT_TRUE(codec->fallback_options.empty());
+  }
+}
+
+/** @brief The shared AMF setting reads the log level when options are applied. */
+TEST(VideoFormatMappingTest, ResolvesAmfDebugLoggingAtRuntime) {
+  const int level = config::sunshine.min_log_level;
+  const auto restore = util::fail_guard([level]() {
+    config::sunshine.min_log_level = level;
+  });
+  for (const auto *codec : {&video::amdvce.av1, &video::amdvce.hevc, &video::amdvce.h264}) {
+    const auto option = std::ranges::find(codec->common_options, "log_to_dbg"sv, &video::encoder_t::option_t::name);
+    ASSERT_NE(option, codec->common_options.end());
+    const auto &resolve = std::get<std::function<int()>>(option->value);
+    config::sunshine.min_log_level = 1;
+    EXPECT_EQ(resolve(), 1);
+    config::sunshine.min_log_level = 2;
+    EXPECT_EQ(resolve(), 0);
+  }
+}
+
 TEST(AmfH264OptionsTest, CoderUsesConfiguredValue) {
   const auto coder_option = std::ranges::find(video::amdvce.h264.common_options, "coder"sv, &video::encoder_t::option_t::name);
 

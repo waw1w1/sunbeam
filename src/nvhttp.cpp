@@ -50,12 +50,22 @@
 using namespace std::literals;
 
 /**
+ * @namespace SimpleWeb
+ * @brief HTTP server types specialized for the GameStream interface.
+ */
+
+/**
  * @brief HTTPS specialization with access to the exact connection that owns a request.
  */
 template<>
 class SimpleWeb::Server<nvhttp::SunshineHTTPS>: public SimpleWeb::ServerBase<nvhttp::SunshineHTTPS> {
 public:
-  /** @brief Take a reference to the peer certificate on this request's TLS connection. */
+  /**
+   * @brief Take a reference to the peer certificate on this request's TLS connection.
+   *
+   * @param request HTTPS request whose connection supplies the certificate.
+   * @return An owned certificate reference, or a null handle if unavailable.
+   */
   static crypto::x509_t peer_certificate(const Request &request) {
     const auto connection = request.connection.lock();
     if (!connection) {
@@ -106,10 +116,19 @@ namespace nvhttp {
     /** @brief Stop deferred work while the base server and its response executor still exist. */
     ~SunshineHTTPSServer() override;
 
-    /** @brief Install the runtime display endpoint for the given stream registry. */
+    /**
+     * @brief Install the runtime display endpoint for the given stream registry.
+     *
+     * @param sessions Registry controlling exclusive display ownership.
+     * @param resolve_identity Resolves a request to an enabled client certificate.
+     */
     void install_screen_route(super_screen::sessions_t &sessions, std::function<std::string(const std::shared_ptr<Request> &)> resolve_identity);
 
-    /** @brief Access the deferred streaming requests owned by this HTTPS server. */
+    /**
+     * @brief Access the deferred streaming requests owned by this HTTPS server.
+     *
+     * @return The worker handling display changes and cancellation.
+     */
     stream_requests_t &stream_requests() {
       return *stream_requests_;
     }
@@ -510,6 +529,9 @@ namespace nvhttp {
 
   /**
    * @brief Resolve the enabled paired identity of this request, including HTTP keep-alive requests.
+   *
+   * @param request HTTPS request to identify.
+   * @return Client certificate in PEM form and paired name, both empty on failure.
    */
   std::pair<std::string, std::string> request_identity(const req_https_t &request) {
     auto certificate = SimpleWeb::Server<SunshineHTTPS>::peer_certificate(*request);
@@ -520,7 +542,13 @@ namespace nvhttp {
     return {};
   }
 
-  /** @brief Reserve the stream generation and prepare any requested exclusive display. */
+  /**
+   * @brief Reserve the stream generation and prepare any requested exclusive display.
+   *
+   * @param args Launch or resume query parameters.
+   * @param session Pending stream and its negotiated HDR preference.
+   * @return Admission status or a display parameter error.
+   */
   super_screen::result_t prepare_screen(const args_t &args, rtsp_stream::launch_session_t &session) {
     std::optional<super_screen::request_t> settings;
     const auto parsed = super_screen::parse(args, false, settings);
@@ -528,10 +556,16 @@ namespace nvhttp {
       return parsed;
     }
     session.super_screen_launch = settings.has_value();
-    return super_screen::sessions().begin(session.id, session.client_cert, settings);
+    return super_screen::sessions().begin(session.id, session.client_cert, settings, session.enable_hdr);
   }
 
-  /** @brief Complete a GameStream XML response on the HTTPS event thread. */
+  /**
+   * @brief Complete a GameStream XML response on the HTTPS event thread.
+   *
+   * @param response Pending HTTPS response.
+   * @param element XML path for the success flag.
+   * @param result Operation status and optional diagnostic.
+   */
   void write_stream_result(const resp_https_t &response, const char *element, const super_screen::result_t &result) {
     pt::ptree tree;
     tree.put("root.<xmlattr>.status_code", result.code);
@@ -551,7 +585,13 @@ namespace nvhttp {
   /** @brief Run display changes and stream teardown separately from the HTTPS event loop. */
   class stream_requests_t {
   public:
-    /** @brief Start a worker for the latest admitted display request. */
+    /**
+     * @brief Start a worker for the latest admitted display request.
+     *
+     * @param sessions Registry shared with RTSP admission.
+     * @param executor HTTPS event loop for completed requests.
+     * @param handler_scope Lifetime guard for posted callbacks.
+     */
     stream_requests_t(super_screen::sessions_t &sessions, const std::shared_ptr<SimpleWeb::io_context> &executor, std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope):
         sessions_(sessions),
         executor_(executor),
@@ -573,7 +613,13 @@ namespace nvhttp {
       }
     }
 
-    /** @brief Admit a display request on HTTPS and replace any superseded job waiting for the worker. */
+    /**
+     * @brief Admit a display request on HTTPS and replace any superseded job waiting for the worker.
+     *
+     * @param response Pending HTTPS response.
+     * @param request Runtime display change request.
+     * @param resolve_identity Resolves the paired certificate for the request.
+     */
     void update(resp_https_t response, const req_https_t &request, const std::function<std::string(const req_https_t &)> &resolve_identity) {
       if (cancelling()) {
         write_stream_result(response, "root.superscreen", {409, "A cancellation is in progress"});
@@ -603,7 +649,13 @@ namespace nvhttp {
       }
     }
 
-    /** @brief Stop streams on a separate worker so cancellation can interrupt a display change. */
+    /**
+     * @brief Stop streams on a separate worker so cancellation can interrupt a display change.
+     *
+     * @param response Pending cancellation response.
+     * @param stop_streams Worker callback that terminates active streams.
+     * @param finish HTTPS callback for application cleanup after termination.
+     */
     void cancel(resp_https_t response, std::function<void()> stop_streams = rtsp_stream::terminate_sessions, std::function<void()> finish = finish_cancel) {
       if (cancel_response_) {
         write_stream_result(response, "root.cancel", {409, "A cancellation is already in progress"});
@@ -636,7 +688,11 @@ namespace nvhttp {
       cancel_response_ = std::move(response);
     }
 
-    /** @brief Check whether a cancellation is still draining sessions before app cleanup. */
+    /**
+     * @brief Check whether a cancellation is still draining sessions before app cleanup.
+     *
+     * @return True while a cancellation response is outstanding.
+     */
     bool cancelling() const {
       return static_cast<bool>(cancel_response_);
     }
@@ -1495,6 +1551,7 @@ namespace nvhttp {
       tree.put("root.SunshineLocalUpdateTimingVersion", 1);
       tree.put("root.SunshineAdaptiveUpdateVersion", 2);
       tree.put("root.SunshinePatternUpdateVersion", 3);
+      tree.put("root.SunshineHdrUpdateVersion", 1);
     }
     if (config::audio.stream && !config::audio.external_audio) {
       tree.put("root.SunshineAudioExitVersion", 1);
@@ -1674,7 +1731,11 @@ namespace nvhttp {
         revert_display_configuration = !resume;
         display_device::configure_display(config::video, *launch_session);
       }
-      if (video::probe_encoders()) {
+      auto probe = video::probe_encoders();
+      if (probe && launch_session->super_screen_launch && super_screen::backend::fallback_to_sdr()) {
+        probe = video::probe_encoders();
+      }
+      if (probe) {
         return fail(element, 503, "Failed to initialize video capture/encoding. Is a display connected and turned on?");
       }
     }

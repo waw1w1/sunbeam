@@ -1,6 +1,36 @@
 // One record per 16x16 group, regardless of how many groups changed. The first
 // 256 tile indices are also listed to avoid scanning the grid on sparse edits.
 // Only mixed regions use the bounded RGBA arena. Coordinates are inclusive.
+#ifdef HDR_UPDATES
+#include "include/common.hlsl"
+#endif
+
+// Use the same primary conversion, 80-nit scRGB scale and PQ curve as the video.
+uint opaque_pixel(float3 rgb)
+{
+#ifdef HDR_UPDATES
+    uint3 c = uint3(round(scRGBTo2100PQ(rgb) * 1023.0));
+    return c.r | (c.g << 10) | (c.b << 20) | 0xc0000000u;
+#else
+    uint3 c = uint3(round(saturate(rgb) * 255.0));
+    return c.r | (c.g << 8) | (c.b << 16) | 0xff000000;
+#endif
+}
+
+// The overlay carries output samples. Keep FP16 conversion damage separate so
+// that a video fallback always sees the exact current scRGB surface.
+uint changed_pixel(float3 rgb, float3 base)
+{
+    if (!any(rgb != base))
+        return 0;
+    uint value = opaque_pixel(rgb);
+#ifdef HDR_UPDATES
+    if (value == opaque_pixel(base))
+        return 0;
+#endif
+    return value;
+}
+
 Texture2D<float4> current_image : register(t0);
 Texture2D<float4> previous_image : register(t1);
 Texture2D<float4> video_image : register(t2);
@@ -23,9 +53,7 @@ groupshared uint different;
 // Compare the drawing, including its transparent holes, not just the visible colors.
 uint overlay_pixel(uint2 p)
 {
-    float3 rgb = current_image[p].rgb;
-    uint3 c = uint3(round(saturate(rgb) * 255.0));
-    return any(rgb != video_image[p].rgb) ? c.r | (c.g << 8) | (c.b << 16) | 0xff000000 : 0;
+    return changed_pixel(current_image[p].rgb, video_image[p].rgb);
 }
 #endif
 
@@ -56,9 +84,8 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
         if (flags != 0)
             InterlockedOr(dirty, flags);
 
-        if (any(rgb != video_image[pixel.xy].rgb)) {
-            uint3 color = uint3(round(saturate(rgb) * 255.0));
-            rgba = color.r | (color.g << 8) | (color.b << 16) | 0xff000000;
+        rgba = changed_pixel(rgb, video_image[pixel.xy].rgb);
+        if (rgba != 0) {
             InterlockedOr(bounds, (1u << x) | (65536u << y));
             InterlockedAdd(changed, 1);
             InterlockedMin(smallest, rgba);
@@ -109,8 +136,7 @@ void main_cs(uint3 pixel : SV_DispatchThreadID, uint index : SV_GroupIndex, uint
             InterlockedAdd(results[3], changed << 1);
 #endif
         if (pixel.x == 0 && pixel.y == 0) {
-            uint3 origin = uint3(round(saturate(current_image[uint2(0, 0)].rgb) * 255.0));
-            results[4] = origin.r | (origin.g << 8) | (origin.b << 16) | 0xff000000;
+            results[4] = opaque_pixel(current_image[uint2(0, 0)].rgb);
         }
         if (changed != 0) {
             uint tile = group.y * columns + group.x;

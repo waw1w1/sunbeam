@@ -111,24 +111,43 @@ namespace platf::dxgi {
     /** @brief Cached decoded values, never a chain of encoded dependencies. */
     struct snapshot_t {
       word serial = 0;  ///< Only valid when selected by an actual receiver acknowledgment.
+      update_t::color_e color = update_t::color_e::legacy;  ///< References never cross a transfer-function change.
       word background = 0;  ///< Original drawing serial, never a chain of intermediate states.
       std::vector<rect_t> rects;  ///< In stable wire order, including fills.
       std::vector<word> pixels;  ///< Only non-solid regions consume this budget.
     };
 
   public:
-    /** @brief Check whether an acknowledged drawing retains the same flat background. */
+    /**
+     * @brief Check whether an acknowledged drawing retains the same flat background.
+     *
+     * @param serial Acknowledged drawing identifier.
+     * @param background Candidate background identifier.
+     * @return True if the cached drawing is or directly uses this background.
+     */
     bool shares_background(word serial, word background) const {
       const auto &image = cache[serial % cache.size()];
       return serial && image.serial == serial && (serial == background ? image.background == 0 : image.background == background);
     }
 
-    /** @brief One word of changed rows and columns per 256 by 256 pixels of encoder input. */
+    /**
+     * @brief One word of changed rows and columns per 256 by 256 pixels of encoder input.
+     *
+     * @param width Input width in pixels.
+     * @param height Input height in pixels.
+     * @return Number of 32-bit damage masks.
+     */
     static unsigned damage_words(unsigned width, unsigned height) {
       return ((width + 255) / 256) * ((height + 255) / 256);
     }
 
-    /** @brief Size the typed GPU result for every visible group plus a bounded bitmap arena. */
+    /**
+     * @brief Size the typed GPU result for every visible group plus a bounded bitmap arena.
+     *
+     * @param width Input width in pixels.
+     * @param height Input height in pixels.
+     * @return Number of 32-bit words required for the complete readback.
+     */
     static unsigned words(unsigned width, unsigned height) {
       return grid_start + 2 * ((width + 15) / 16) * ((height + 15) / 16) + update_t::max_pixels + damage_words(width, height);
     }
@@ -150,9 +169,11 @@ namespace platf::dxgi {
       }
       auto &current = cache[update.serial % cache.size()];
       current.serial = 0;
+      current.color = update.color;
       current.rects.clear();
       current.pixels.clear();
       const bool solid = !(gpu[3] & 1);
+      update.bitmap_pixels = solid ? 0 : gpu[2];
       update.changed_pixels = update.patterns ? gpu[3] >> 1 : 0;
       const bool opaque = update.changed_pixels == width * height;
       // Only a completely opaque drawing can cover an unfinished video base
@@ -165,12 +186,12 @@ namespace platf::dxgi {
         if (solid) {
           // The new screen is a single color, even if the old one contained matching islands.
           current.rects.push_back({0, 0, width, height, gpu[4]});
-        } else if (gpu[2] > update_t::max_pixels || !collect(current, width, height, gpu, update.patterns)) {
+        } else if (update.bitmap_pixels > update_t::max_pixels || !collect(current, width, height, gpu, update.patterns)) {
           return false;
         }
       }
       const auto &source = cache[update.reference % cache.size()];
-      const bool usable = update.mode == update_t::mode_e::extend && update.reference && source.serial == update.reference &&
+      const bool usable = update.mode == update_t::mode_e::extend && update.reference && source.serial == update.reference && source.color == update.color &&
                           update.serial - update.reference <= update_t::history;
       if (update.background && (!update.patterns || !usable || !shares_background(update.reference, update.background))) {
         return false;
@@ -199,11 +220,13 @@ namespace platf::dxgi {
         packed = length;
         std::copy(raw.begin(), raw.end(), body);
       }
-      boost::endian::store_big_u32(header, update.patterns ? 3 : 2);
+      const bool hdr = update.color == update_t::color_e::hdr;
+      const auto legacy_version = update.patterns ? 3 : 2;
+      boost::endian::store_big_u32(header, update.color == update_t::color_e::legacy ? legacy_version : 4);
       boost::endian::store_big_u16(header + 12, width);
       boost::endian::store_big_u16(header + 14, height);
       boost::endian::store_big_u16(header + 16, static_cast<std::uint16_t>(current.rects.size()));
-      boost::endian::store_big_u16(header + 18, (update.background ? 2 : 0) | unsigned(compressed));
+      boost::endian::store_big_u16(header + 18, (hdr ? update_t::hdr_flag : 0) | (update.background ? 2 : 0) | unsigned(compressed));
       boost::endian::store_big_u32(header + 20, referenced ? update.reference : 0);
       boost::endian::store_big_u16(header + 24, length ? length - 1 : 0);
       boost::endian::store_big_u16(header + 26, static_cast<std::uint16_t>(packed));
@@ -465,6 +488,9 @@ namespace platf::dxgi {
         raw.push_back(static_cast<unsigned char>(r.color));
         raw.push_back(static_cast<unsigned char>(r.color >> 8));
         raw.push_back(static_cast<unsigned char>(r.color >> 16));
+        if (image.color == update_t::color_e::hdr) {
+          raw.push_back(static_cast<unsigned char>(r.color >> 24));
+        }
         return false;
       }
       const auto *bytes = reinterpret_cast<const unsigned char *>(image.pixels.data() + r.offset);

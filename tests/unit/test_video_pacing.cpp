@@ -645,7 +645,7 @@ namespace {
     EXPECT_FALSE(channel.accept("", start));
     EXPECT_FALSE(channel.accept(overlay_status(1) + "x", start));
     auto wrong = overlay_status(1);
-    wrong[3] = 4;
+    wrong[3] = 5;
     EXPECT_FALSE(channel.accept(wrong, start));
     EXPECT_FALSE(channel.accept(overlay_status(4), start));
     EXPECT_FALSE(channel.accept(overlay_status(1, 5), start));
@@ -866,6 +866,314 @@ namespace {
   /** @brief Generate the v2 renderer's READY, APPLIED, RESET and selective repair bodies. */
   std::string adaptive_status(unsigned status, unsigned seq = 0, unsigned frame = 101, unsigned w = 65, unsigned h = 33) {
     return feedback_packet({2, status, seq, frame, w, h}).substr(0, 24);
+  }
+
+  /** @brief READY must describe the active color surface, even for delayed heartbeats across reinitialization. */
+  TEST(LocalUpdates, HdrRequiresAnExplicitMatchingRendererAndDropsOldWorkOnModeChanges) {
+    using color_t = video::local_update_t::color_e;
+    const auto now = overlay_t::clock::time_point {12s};
+    overlay_t channel(3392, 2400, 900, 80000, 120);
+    const auto ready = [](unsigned version, unsigned surface) {
+      return feedback_packet({version, 1, surface, 101, 3392, 2400}).substr(0, 24);
+    };
+    video::local_update_t patch;
+    channel.set_hdr(true);
+    for (unsigned legacy : {1U, 2U, 3U}) {
+      EXPECT_FALSE(channel.accept(ready(legacy, 0), now));
+      EXPECT_FALSE(channel.accept(ready(legacy, 1), now));
+    }
+    EXPECT_FALSE(channel.accept(ready(4, 0), now));
+    EXPECT_FALSE(channel.accept(ready(4, 2), now));
+    EXPECT_EQ(channel.prepare(now, &patch), mode_e::off);
+    ASSERT_TRUE(channel.accept(ready(4, 1), now));
+    channel.set_hdr(true);
+    patch.mode = channel.prepare(now, &patch);
+    EXPECT_EQ(patch.mode, mode_e::start);
+    ASSERT_TRUE(patch.adaptive && patch.patterns);
+    ASSERT_EQ(patch.color, color_t::hdr);
+    patch.size = patch.adaptive_header;
+    patch.data[3] = 4;
+    EXPECT_EQ(channel.submit(now, 101, video::change_e::local, patch, false), decision_e::video);
+    patch.data[19] = patch.hdr_flag;
+    patch.data[3] = 3;
+    EXPECT_EQ(channel.submit(now, 101, video::change_e::local, patch, false), decision_e::video);
+    patch.data[3] = 4;
+    ASSERT_EQ(channel.submit(now, 101, video::change_e::local, patch, false), decision_e::patch);
+    channel.set_hdr(false);
+    EXPECT_FALSE(channel.service(now, 7, [](auto) {
+      ADD_FAILURE() << "A pending PQ update survived the SDR switch";
+      return false;
+    }));
+    EXPECT_EQ(channel.prepare(now), mode_e::off);
+    EXPECT_FALSE(channel.accept(ready(3, 0), now));
+    EXPECT_FALSE(channel.accept(ready(4, 1), now));
+    ASSERT_TRUE(channel.accept(ready(4, 0), now));
+    EXPECT_EQ(channel.submit(now, 101, video::change_e::local, patch, false), decision_e::video);
+    patch.mode = channel.prepare(now, &patch);
+    ASSERT_EQ(patch.color, color_t::sdr);
+    EXPECT_EQ(patch.reference, 0u);
+    EXPECT_EQ(patch.serial, 2u);
+    patch.data[19] = 0;
+    ASSERT_EQ(channel.submit(now, 101, video::change_e::local, patch, false), decision_e::patch);
+    EXPECT_TRUE(channel.service(now, 7, [](std::string_view packet) {
+      EXPECT_EQ(packet[3], 4);
+      EXPECT_EQ(packet[19], 0);
+      return true;
+    }));
+    channel.retire();
+    channel.set_hdr(true);
+    EXPECT_EQ(channel.prepare(now), mode_e::off);
+    EXPECT_TRUE(channel.accept(ready(4, 1), now));
+    EXPECT_EQ(channel.prepare(now, &patch), mode_e::start);
+    EXPECT_EQ(patch.color, color_t::hdr);
+    EXPECT_EQ(patch.serial, 3u);
+    EXPECT_EQ(patch.reference, 0u);
+  }
+
+  /** @brief A responsive compositor must not spend three seconds in video for a few milliseconds of ACK jitter. */
+  TEST(LocalUpdates, TimesContinuousDrawsOnTheReceiverWithoutExtendingRealStalls) {
+    using namespace std::chrono_literals;
+    const auto start = overlay_t::clock::time_point {100s};
+    const auto feedback = [](unsigned kind, unsigned serial) {
+      return feedback_packet({4, kind, serial, 117, 3392, 2400}).substr(0, 24);
+    };
+    const auto run = [&](bool hdr, stream::renderer_sample_t sample, std::chrono::milliseconds lag, unsigned steps, bool renew) {
+      overlay_t channel(3392, 2400, 900, 80000, 120);
+      channel.set_hdr(hdr);
+      EXPECT_TRUE(channel.accept(feedback(1, hdr), start, 844));
+      video::local_update_t patch;
+      patch.size = patch.adaptive_header;
+      patch.data[3] = 4;
+      patch.data[19] = hdr ? patch.hdr_flag : 0;
+      for (unsigned i = 0; i < steps; ++i) {
+        const auto now = start + i * 50ms;
+        if (i == 20 || (renew && i && i % 20 == 0)) {
+          ++sample.sequence;
+          channel.observe_renderer(sample, now);
+        }
+        patch.mode = channel.prepare(now, &patch);
+        if (patch.mode == mode_e::off) {
+          EXPECT_EQ(channel.submit(now, 117, video::change_e::unchanged, {}, false), decision_e::restore);
+          break;
+        }
+        EXPECT_EQ(channel.submit(now, 117, video::change_e::local, patch, false), decision_e::patch);
+        EXPECT_TRUE(channel.service(now, 12, [](auto) {
+          return true;
+        }));
+        EXPECT_TRUE(channel.accept(feedback(2, patch.serial), now + lag));
+      }
+      return channel.counters();
+    };
+    stream::renderer_sample_t phone {};
+    phone.timed = true;
+    phone.window_ms = 1000;
+    phone.throttle = 32;
+    phone.received = phone.drawn = phone.committed = 20;
+    phone.patch_mean_us = phone.work_mean_us = 16258;
+    phone.patch_p95_us = phone.work_p95_us = 17574;
+    for (const bool hdr : {false, true}) {
+      const auto ok = run(hdr, phone, 32ms, 100, true);
+      EXPECT_EQ(ok.applied, 100u);
+      EXPECT_EQ(ok.timely, 96u);
+      EXPECT_EQ(ok.restored, 0u);
+      EXPECT_EQ(ok.slow, 0u);
+      EXPECT_EQ(run(hdr, phone, 39ms, 12, true).slow, 1u);
+      EXPECT_EQ(run(hdr, phone, 32ms, 60, false).slow, 1u);
+    }
+    const auto check = [&](stream::renderer_sample_t bad) {
+      const auto stats = run(true, bad, 32ms, 30, true);
+      EXPECT_EQ(stats.slow, 1u);
+      EXPECT_EQ(stats.restored, 1u);
+      EXPECT_EQ(stats.applied, 24u);
+    };
+    auto bad = phone;
+    bad.committed = 16;
+    check(bad);
+    bad = phone;
+    bad.resets = 1;
+    check(bad);
+    bad = phone;
+    bad.timed = false;
+    check(bad);
+    bad = phone;
+    bad.patch_p95_us = 24000;
+    check(bad);
+    bad = phone;
+    bad.patch_mean_us = bad.patch_p95_us = 19000;
+    check(bad);
+    bad = phone;
+    bad.superseded = 3;
+    check(bad);
+  }
+
+  /** @brief A 120 Hz sequence with four overlapping submissions stays local until real progress stops. */
+  TEST(LocalUpdates, SustainsHdrWithoutInjectingPeriodicVideoFrames) {
+    const auto start = overlay_t::clock::time_point {70s};
+    const auto status = [](unsigned kind, unsigned serial) {
+      return feedback_packet({4, kind, serial, 117, 3392, 2400}).substr(0, 24);
+    };
+    overlay_t channel(3392, 2400, 900, 80000, 120);
+    channel.set_hdr(true);
+    video::local_update_t patch;
+    patch.size = patch.adaptive_header + 13;
+    patch.data[3] = 4;
+    patch.data[19] = patch.hdr_flag;
+    stream::renderer_sample_t phone {};
+    phone.timed = true;
+    phone.throttle = 32;
+    phone.window_ms = 1000;
+    phone.received = 120;
+    phone.drawn = phone.committed = 118;
+    phone.superseded = 1;
+    phone.patch_mean_us = phone.work_mean_us = 20954;
+    phone.patch_p95_us = phone.work_p95_us = 23575;
+    for (unsigned i = 0; i < 720; ++i) {
+      const auto now = start + std::chrono::microseconds(i * 1000000ull / 120);
+      if (i % 120 == 0) {
+        ASSERT_TRUE(channel.accept(status(1, 1), now, 844));
+        if (i) {
+          ++phone.sequence;
+          channel.observe_renderer(phone, now);
+        }
+      }
+      if (i >= 4) {
+        ASSERT_TRUE(channel.accept(status(2, i - 3), now));
+      }
+      patch.mode = channel.prepare(now, &patch);
+      ASSERT_EQ(patch.mode, i ? mode_e::extend : mode_e::start);
+      ASSERT_EQ(patch.budget, 65536u);
+      ASSERT_EQ(channel.submit(now, 117, video::change_e::local, patch, false), decision_e::patch);
+      ASSERT_TRUE(channel.service(now, 12, [](auto) {
+        return true;
+      }));
+    }
+    const auto counts = channel.counters();
+    EXPECT_EQ(counts.snapshots, 720u);
+    EXPECT_EQ(counts.applied, 716u);
+    EXPECT_EQ(counts.timely, 712u);
+    EXPECT_EQ(counts.slow, 0u);
+    EXPECT_EQ(channel.submit(start + 6050ms, 117, video::change_e::unchanged, {}, false), decision_e::restore);
+    EXPECT_EQ(channel.counters().expired, 1u);
+  }
+
+  /** @brief Only one transient hiccup can use a short video break before normal backoff is mandatory. */
+  TEST(LocalUpdates, RelievesTransientPressureOnceAndHonorsPersistentStalls) {
+    const auto start = overlay_t::clock::time_point {70s};
+    overlay_t channel(3392, 2400, 900, 80000, 120);
+    const auto status = [](unsigned kind, unsigned serial, unsigned frame) {
+      return feedback_packet({4, kind, serial, frame, 3392, 2400}).substr(0, 24);
+    };
+    ASSERT_TRUE(channel.accept(status(1, 0, 117), start, 844));
+    stream::renderer_sample_t phone {};
+    phone.timed = true;
+    phone.window_ms = 1000;
+    phone.received = phone.drawn = phone.committed = 120;
+    phone.patch_mean_us = 17000;
+    phone.patch_p95_us = 21000;
+    channel.observe_renderer(phone, start);
+    video::local_update_t patch;
+    patch.size = patch.adaptive_header;
+    patch.data[3] = 4;
+    const auto draw = [&](unsigned first, unsigned last, unsigned frame) {
+      for (unsigned i = first; i <= last; ++i) {
+        const auto now = start + i * 50ms;
+        patch.mode = channel.prepare(now, &patch);
+        ASSERT_EQ(channel.submit(now, frame, video::change_e::local, patch, false), decision_e::patch);
+        ASSERT_TRUE(channel.service(now, 12, [](auto) {
+          return true;
+        }));
+        ASSERT_TRUE(channel.accept(status(2, patch.serial, frame), now + 40ms));
+      }
+    };
+    draw(1, 8, 117);
+    EXPECT_EQ(channel.counters().pauses, 1u);
+    EXPECT_EQ(channel.counters().slow, 0u);
+    patch.mode = channel.prepare(start + 450ms, &patch);
+    EXPECT_EQ(patch.mode, mode_e::off);
+    EXPECT_EQ(channel.submit(start + 450ms, 117, video::change_e::local, patch, false), decision_e::video);
+    EXPECT_EQ(channel.prepare(start + 476ms), mode_e::start);
+    draw(10, 13, 118);
+    EXPECT_EQ(channel.counters().pauses, 1u);
+    EXPECT_EQ(channel.counters().slow, 1u);
+    EXPECT_EQ(channel.submit(start + 700ms, 118, video::change_e::unchanged, {}, false), decision_e::restore);
+    EXPECT_FALSE(channel.accept(status(1, 0, 119), start + 2s));
+    EXPECT_TRUE(channel.accept(status(1, 0, 119), start + 4s));
+  }
+
+  /** @brief Separate a crowded bitmap from ongoing detail work and a command stream that did not fit. */
+  TEST(LocalUpdates, DistinguishesVideoFallbackReasonsWithoutCountingRecovery) {
+    const auto now = overlay_t::clock::time_point {40s};
+    overlay_t channel(3392, 2400, 900, 80000, 120);
+    channel.set_hdr(true);
+    ASSERT_TRUE(channel.accept(feedback_packet({4, 1, 1, 105, 3392, 2400}).substr(0, 24), now, 844));
+    video::local_update_t update;
+    for (unsigned i = 0; i < 4; ++i) {
+      update.mode = channel.prepare(now, &update);
+      ASSERT_EQ(update.bitmap_pixels, 0u);
+      update.changed_pixels = 100;
+      update.bitmap_pixels = i < 2 ? update.max_pixels + 1 : 100;
+      update.refining = i == 1;
+      EXPECT_EQ(channel.submit(now, 105, video::change_e::local, update, i == 3), decision_e::video);
+    }
+    const auto stats = channel.counters();
+    EXPECT_EQ(stats.compared_video, 3u);
+    EXPECT_EQ(stats.atlas_full, 1u);
+    EXPECT_EQ(stats.refining, 1u);
+    EXPECT_EQ(stats.no_fit, 1u);
+  }
+
+  /** @brief HDR keeps selective repair, pattern references, the shared budget and the single-frame mixing limit. */
+  TEST(LocalUpdates, HdrPatternUpdatesCarryTheSameRepairAndTimingContracts) {
+    using enum video::change_e;
+    const auto now = overlay_t::clock::time_point {40s};
+    overlay_t channel(3392, 2400, 900, 80000, 120);
+    channel.set_hdr(true);
+    const auto status = [](unsigned kind, unsigned serial, unsigned w = 3392, unsigned h = 2400) {
+      return feedback_packet({4, kind, serial, 105, w, h}).substr(0, 24);
+    };
+    ASSERT_TRUE(channel.accept(status(1, 1), now, 844));
+    channel.observe_video(3500, false, false, now, 300);
+    video::local_update_t update;
+    update.mode = channel.prepare(now, &update);
+    ASSERT_EQ(update.budget, 3200u);
+    update.data[3] = 4;
+    update.data[19] = update.hdr_flag | 1;
+    update.size = 1024;
+    update.changed_pixels = 4096;
+    update.pattern_count = 1;
+    ASSERT_EQ(channel.submit(now, 105, full, update, false), decision_e::patch);
+    unsigned packets = 0;
+    const auto check = [&](std::string_view packet) {
+      EXPECT_EQ(packet[3], 4);
+      EXPECT_EQ(packet[19], 5);
+      EXPECT_EQ(packet[31], 2);
+      EXPECT_LE(packet.size(), 832u);
+      ++packets;
+      return true;
+    };
+    ASSERT_TRUE(channel.service(now, 10, check));
+    ASSERT_TRUE(channel.accept(status(4, 1, 1, 0), now + 4ms));
+    ASSERT_TRUE(channel.service(now + 5ms, 10, check));
+    EXPECT_EQ(packets, 3u);
+    ASSERT_TRUE(channel.accept(status(2, 1), now + 9ms));
+    EXPECT_EQ(channel.counters().patterned, 1u);
+    EXPECT_EQ(channel.counters().repairs, 1u);
+    EXPECT_EQ(channel.prepare(now + 10ms, &update), mode_e::extend);
+    EXPECT_EQ(update.reference, 1u);
+    EXPECT_EQ(channel.submit(now + 10ms, 105, full, update, true), decision_e::video);
+    stream::renderer_sample_t phone {};
+    phone.throttle = 32;
+    phone.video_count = 120;
+    phone.video_p95_us = 10000;
+    channel.observe_renderer(phone, now + 12ms);
+    update.mode = channel.prepare(now + 15ms, &update);
+    EXPECT_TRUE(update.interleaved);
+    // The 900-byte video datagram leaves only 800 bytes after the common wire allowance.
+    update.size = 901 - overlay_t::overhead;
+    EXPECT_EQ(channel.submit(now + 15ms, 106, local, update, false), decision_e::video);
+    update.size = 900 - overlay_t::overhead;
+    ASSERT_EQ(channel.submit(now + 16ms, 106, local, update, false), decision_e::patch);
+    EXPECT_EQ(channel.submit(now + 24ms, 106, unchanged, update, false), decision_e::restore);
   }
 
   /** @brief Protocol 3 retains authenticated slices, selective repair and an immutable renderer version. */

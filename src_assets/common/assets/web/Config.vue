@@ -40,21 +40,12 @@
       <div class="config-layout">
         <!-- Sidebar navigation -->
         <nav class="config-nav">
-          <ul class="nav config-nav-list">
-            <li class="nav-item" v-for="tab in generalTabs" :key="tab.id">
-              <button type="button" class="nav-link" :class="{'active': tab.id === currentTab}"
-                @click="currentTab = tab.id">
-                <component :is="getTabIcon(tab.id)" :size="18" class="icon"></component>
-                {{ $t(tab.nameKey) }}
-              </button>
-            </li>
-          </ul>
-          <template v-if="encoderTabs.length">
-            <div class="config-nav-heading">{{ $t('config.encoders') }}</div>
-            <ul class="nav config-nav-list">
-              <li class="nav-item" v-for="tab in encoderTabs" :key="tab.id">
+          <template v-for="(group, index) in [generalTabs, encoderTabs]" :key="index">
+            <div v-if="index && group.length" class="config-nav-heading">{{ $t('config.encoders') }}</div>
+            <ul v-if="!index || group.length" class="nav config-nav-list">
+              <li class="nav-item" v-for="tab in group" :key="tab.id">
                 <button type="button" class="nav-link" :class="{'active': tab.id === currentTab}"
-                  @click="currentTab = tab.id">
+                        @click="currentTab = tab.id">
                   <component :is="getTabIcon(tab.id)" :size="18" class="icon"></component>
                   {{ $t(tab.nameKey) }}
                 </button>
@@ -83,59 +74,12 @@
             <b>{{ $t('_common.success') }}</b> {{ $t('config.restart_note') }}
           </div>
 
-      <!-- General Tab -->
-      <general
-        v-if="currentTab === 'general'"
-        :config="config"
-        :platform="platform">
-      </general>
-
-      <!-- Input Tab -->
-      <inputs
-        v-if="currentTab === 'input'"
-        :config="config"
-        :platform="platform">
-      </inputs>
-
-      <!-- Audio/Video Tab -->
-      <audio-video
-        v-if="currentTab === 'av'"
-        :config="config"
-        :platform="platform"
-      >
-      </audio-video>
-
-      <!-- Network Tab -->
-      <network
-        v-if="currentTab === 'network'"
-        :config="config"
-        :platform="platform">
-      </network>
-
-      <!-- Files Tab -->
-      <files
-        v-if="currentTab === 'files'"
-        :config="config"
-        :platform="platform">
-      </files>
-
-      <!-- Advanced Tab -->
-      <advanced
-        v-if="currentTab === 'advanced'"
-        :config="config"
-        :platform="platform">
-      </advanced>
-
-      <weak-network v-if="currentTab === 'weak_network'" :config="config" />
-      <keep-alive>
-        <Ddns v-if="currentTab === 'ddns' && platform === 'windows'" />
-      </keep-alive>
-
-      <container-encoders
-        :current-tab="currentTab"
-        :config="config"
-        :platform="platform">
-      </container-encoders>
+          <component v-if="currentPage" :is="currentPage" :config="config" :platform="platform" />
+          <WeakNetwork v-if="currentTab === 'weak_network'" :config="config" />
+          <keep-alive>
+            <Ddns v-if="currentTab === 'ddns' && platform === 'windows'" />
+          </keep-alive>
+          <ContainerEncoders :current-tab="currentTab" :config="config" :platform="platform" />
         </div>
       </div>
     </div>
@@ -156,7 +100,7 @@
   import WeakNetwork from './configs/tabs/WeakNetwork.vue'
   import Ddns from './configs/tabs/Ddns.vue'
   import AudioVideo from './configs/tabs/AudioVideo.vue'
-  import ContainerEncoders from './configs/tabs/ContainerEncoders.vue'
+  import ContainerEncoders, { encoders } from './configs/tabs/ContainerEncoders.vue'
   import {
     Check,
     Cpu,
@@ -171,7 +115,7 @@
     Volume2,
   } from '@lucide/vue'
 
-  const ENCODER_TAB_IDS = new Set(["nv", "amd", "qsv", "vaapi", "vt", "vulkan", "sw"]);
+  const pages = { general: General, input: Inputs, av: AudioVideo, network: Network, files: Files, advanced: Advanced }
 
   /**
    * Compare configuration values without coercing their types.
@@ -201,15 +145,8 @@
   export default {
     components: {
       Navbar,
-      General,
-      Inputs,
-      Network,
-      Files,
-      Advanced,
       WeakNetwork,
       Ddns,
-      // They will be accessible via audio-video, container-encoders only.
-      AudioVideo,
       ContainerEncoders,
       // icons
       Cpu,
@@ -244,11 +181,14 @@
        }
     },
     computed: {
+      currentPage() {
+        return pages[this.currentTab]
+      },
       generalTabs() {
-        return this.tabs.filter(tab => !ENCODER_TAB_IDS.has(tab.id));
+        return this.tabs.filter(tab => !Object.hasOwn(encoders, tab.id));
       },
       encoderTabs() {
-        return this.tabs.filter(tab => ENCODER_TAB_IDS.has(tab.id));
+        return this.tabs.filter(tab => Object.hasOwn(encoders, tab.id));
       },
       allConfigOptions() {
         const options = [];
@@ -282,26 +222,16 @@
         .then((r) => {
           this.config = r;
           this.platform = this.config.platform;
-          if (this.platform !== 'windows') {
-            this.tabs = this.tabs.filter(tab => tab.id !== 'ddns');
-            if (this.currentTab === 'ddns') this.currentTab = 'general';
+          const hidden = {
+            windows: ['vt', 'vaapi', 'vulkan'],
+            freebsd: ['amd', 'qsv', 'vt'],
+            linux: ['amd', 'qsv', 'vt'],
+            macos: ['amd', 'nv', 'qsv', 'vaapi', 'vulkan'],
           }
-
-          if (this.platform === "windows") {
-            this.tabs = this.tabs.filter((el) => {
-              return el.id !== "vt" && el.id !== "vaapi" && el.id !== "vulkan";
-            });
-          }
-          if (this.platform === "freebsd" || this.platform === "linux") {
-            this.tabs = this.tabs.filter((el) => {
-              return el.id !== "amd" && el.id !== "qsv" && el.id !== "vt";
-            });
-          }
-          if (this.platform === "macos") {
-            this.tabs = this.tabs.filter((el) => {
-              return el.id !== "amd" && el.id !== "nv" && el.id !== "qsv" && el.id !== "vaapi" && el.id !== "vulkan";
-            });
-          }
+          this.tabs = this.tabs.filter(({ id }) =>
+            (id !== 'ddns' || this.platform === 'windows') && !hidden[this.platform]?.includes(id)
+          )
+          if (this.currentTab === 'ddns' && this.platform !== 'windows') this.currentTab = 'general'
 
           // remove values we don't want in the config file
           delete this.config.platform;
@@ -338,18 +268,9 @@
           'advanced': 'Sliders',
           'weak_network': 'NetworkIcon',
           'ddns': 'NetworkIcon',
-          'nv': 'Gpu',
-          'amd': 'Gpu',
-          'qsv': 'Gpu',
-          'vaapi': 'Gpu',
-          'vt': 'Gpu',
-          'vulkan': 'Gpu',
           'sw': 'Cpu',
         };
-        return iconMap[tabId] || 'Settings';
-      },
-      forceUpdate() {
-        this.$forceUpdate()
+        return iconMap[tabId] || (Object.hasOwn(encoders, tabId) ? 'Gpu' : 'Settings');
       },
       serialize() {
         return structuredClone(toRaw(this.config));
@@ -426,7 +347,7 @@
         }
 
         // Switch to the tab of the first result
-        if (results.length > 0 && results[0].tabId !== this.currentTab) {
+        if (results[0].tabId !== this.currentTab) {
           this.currentTab = results[0].tabId;
         }
 
@@ -478,10 +399,8 @@
           this.tabs.forEach(tab => {
             if (tab.id === stripped_hash) this.currentTab = tab.id;
             Object.keys(tab.options).forEach(key => {
-              if (tab.id === stripped_hash || key === stripped_hash) {
-                this.currentTab = tab.id;
-              }
               if (key === stripped_hash) {
+                this.currentTab = tab.id;
                 // sleep for 2 seconds to allow the page to load
                 setTimeout(() => {
                   let element = document.getElementById(stripped_hash);
@@ -489,11 +408,6 @@
                     window.location.hash = hash;
                   }
                 }, 2000);
-              }
-
-              if (this.currentTab === tab.id) {
-                // stop looping
-                return true;
               }
             });
           });

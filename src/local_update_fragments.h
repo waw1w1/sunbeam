@@ -24,10 +24,19 @@ namespace stream {
     static constexpr unsigned header = update_t::adaptive_header;  ///< Per-packet metadata.
     static constexpr unsigned overhead = 100;  ///< IPv6, UDP, ENet and authenticated control allowance.
     static constexpr unsigned envelope = 28;  ///< Control header, encrypted prefix and GCM tag.
-    unsigned count = 0, stride = 0, length = 0;  ///< Zero count means no legal layout.
+    unsigned count = 0;  ///< Data fragments, or zero for an invalid layout.
+    unsigned stride = 0;  ///< Payload bytes per full fragment.
+    unsigned length = 0;  ///< Total unpadded data bytes.
     bool parity = false;  ///< Optional XOR over zero-padded data fragments.
 
-    /** @brief Partition evenly to avoid a near-empty tail and exceeding the actual ENet MTU. */
+    /**
+     * @brief Partition evenly to avoid a near-empty tail and exceeding the actual ENet MTU.
+     *
+     * @param size Encoded update size including its header.
+     * @param limit Allowed bytes per message including the header.
+     * @param protect Whether to add XOR parity for fragmented data.
+     * @return The fragment layout, with zero count if the update cannot fit.
+     */
     static local_update_fragments_t plan(unsigned size, unsigned limit, bool protect) {
       if (size < header || size > header + update_t::packed_capacity || limit < header) {
         return {};
@@ -45,17 +54,31 @@ namespace stream {
       return {count, stride, length, protect && count > 1};
     }
 
-    /** @brief Valid data bits for a selective request. */
+    /**
+     * @brief Valid data bits for a selective request.
+     *
+     * @return A bit set for every data fragment, excluding parity.
+     */
     unsigned mask() const {
       return (1u << count) - 1;
     }
 
-    /** @brief Unpadded data length, or full stride for the optional parity fragment. */
+    /**
+     * @brief Unpadded data length, or full stride for the optional parity fragment.
+     *
+     * @param index Zero-based data or parity fragment index.
+     * @return Number of payload bytes in this fragment.
+     */
     unsigned bytes(unsigned index) const {
       return index == count - 1 ? length - stride * index : stride;
     }
 
-    /** @brief Charge a complete first send or only the requested retransmissions. */
+    /**
+     * @brief Charge a complete first send or only the requested retransmissions.
+     *
+     * @param missing Requested data fragment mask, or zero for the initial send.
+     * @return Total bytes charged including transport overhead.
+     */
     unsigned wire(unsigned missing = 0) const {
       if (!missing) {
         return length + count * (header + overhead) + (parity ? header + overhead + stride : 0);

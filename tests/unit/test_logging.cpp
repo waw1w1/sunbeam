@@ -108,6 +108,14 @@ TEST_F(LogRotationTest, RotatesCurrentLogAndRetainsFivePreviousLogs) {
   EXPECT_EQ(read_log_file(rotated_log_path(5)), "4");
 }
 
+/** @brief Append a decimal suffix without replacing an existing extension or changing Unicode paths. */
+TEST_F(LogRotationTest, AppendsGenerationToTheFullLogName) {
+  const auto path = test_directory / u8"日光.主机.log";
+  write_log_file(path, "current");
+  ASSERT_FALSE(logging::rotate_log_file(path));
+  EXPECT_EQ(read_log_file(test_directory / u8"日光.主机.log.1"), "current");
+}
+
 TEST_F(LogRotationTest, SupportsMissingLogGenerations) {
   write_log_file(rotated_log_path(2), "second");
 

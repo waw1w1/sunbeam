@@ -1,4 +1,5 @@
 <script setup>
+import ConfigSelect from '../ConfigSelect.vue'
 import { computed, ref } from 'vue'
 import PlatformLayout from '../../PlatformLayout.vue'
 import Checkbox from '../../Checkbox.vue'
@@ -38,28 +39,10 @@ const automatic = computed(() => /^(1|true|yes|on|enable|enabled)$/i.test(String
     </div>
 
     <!-- HEVC Support -->
-    <div class="mb-3">
-      <label for="hevc_mode" class="form-label">{{ $t('config.hevc_mode') }}</label>
-      <select id="hevc_mode" class="form-select" v-model="config.hevc_mode">
-        <option value="0">{{ $t('config.hevc_mode_0') }}</option>
-        <option value="1">{{ $t('config.hevc_mode_1') }}</option>
-        <option value="2">{{ $t('config.hevc_mode_2') }}</option>
-        <option value="3">{{ $t('config.hevc_mode_3') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.hevc_mode_desc') }}</div>
-    </div>
+    <ConfigSelect id="hevc_mode" v-model="config.hevc_mode" :values="['0', '1', '2', '3']" />
 
     <!-- AV1 Support -->
-    <div class="mb-3">
-      <label for="av1_mode" class="form-label">{{ $t('config.av1_mode') }}</label>
-      <select id="av1_mode" class="form-select" v-model="config.av1_mode">
-        <option value="0">{{ $t('config.av1_mode_0') }}</option>
-        <option value="1">{{ $t('config.av1_mode_1') }}</option>
-        <option value="2">{{ $t('config.av1_mode_2') }}</option>
-        <option value="3">{{ $t('config.av1_mode_3') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.av1_mode_desc') }}</div>
-    </div>
+    <ConfigSelect id="av1_mode" v-model="config.av1_mode" :values="['0', '1', '2', '3']" />
 
     <!-- Capture -->
     <div class="mb-3" v-if="platform !== 'macos'">
@@ -90,13 +73,8 @@ const automatic = computed(() => /^(1|true|yes|on|enable|enabled)$/i.test(String
     </div>
 
     <!-- FP16 SDR Gamma Encoded -->
-    <Checkbox v-if="platform === 'windows'"
-              class="mb-3"
-              id="fp16_sdr_gamma_encoded"
-              locale-prefix="config"
-              v-model="config.fp16_sdr_gamma_encoded"
-              default="false"
-    ></Checkbox>
+    <Checkbox v-if="platform === 'windows'" class="mb-3" id="fp16_sdr_gamma_encoded" locale-prefix="config"
+              v-model="config.fp16_sdr_gamma_encoded" default="false" />
 
     <!-- Encoder -->
     <div class="mb-3">

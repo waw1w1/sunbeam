@@ -1,18 +1,29 @@
-# Keep the Windows catalog and the files it signs byte-for-byte identical to the upstream release.
 set(CPACK_PACKAGE_VENDOR "${SUNSHINE_PUBLISHER_NAME}")
-set(MTT_DRIVER_ARCHIVE "${CMAKE_BINARY_DIR}/_deps/VirtualDisplayDriver-x86.Driver.Only.zip"
-        CACHE FILEPATH "Location of the pinned Virtual Display Driver 25.7.23 release archive.")
-set(_mtt_sha256 "e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a")
-if(NOT EXISTS "${MTT_DRIVER_ARCHIVE}")
-    set(_mtt_release "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23")
-    file(DOWNLOAD
-            "${_mtt_release}/VirtualDisplayDriver-x86.Driver.Only.zip"
-            "${MTT_DRIVER_ARCHIVE}" EXPECTED_HASH "SHA256=${_mtt_sha256}" TLS_VERIFY ON)
-endif()
-file(SHA256 "${MTT_DRIVER_ARCHIVE}" _mtt_actual)
-if(NOT _mtt_actual STREQUAL _mtt_sha256)
-    message(FATAL_ERROR "The Virtual Display Driver archive does not match the signed release.")
-endif()
+
+# Never replace a user-supplied file with a download. The release builder verifies
+# the original archives and embeds the driver files for offline installation.
+function(sunbeam_driver_archive variable filename url sha256)
+    set(cache_path "${CMAKE_BINARY_DIR}/_deps/${filename}")
+    set(${variable} "${cache_path}" CACHE FILEPATH "Original ${filename} release")
+    set(path "${${variable}}")
+    if(NOT EXISTS "${path}")
+        if(NOT path STREQUAL cache_path)
+            message(FATAL_ERROR "Missing ${variable} archive: ${path}")
+        endif()
+        # A cancelled download must not look like a complete archive on the next configure.
+        file(DOWNLOAD "${url}/${filename}" "${path}.part" EXPECTED_HASH "SHA256=${sha256}" TLS_VERIFY ON)
+        file(RENAME "${path}.part" "${path}")
+    endif()
+    file(SHA256 "${path}" actual)
+    if(NOT actual STREQUAL sha256)
+        message(FATAL_ERROR "Unexpected ${filename}. Set ${variable} to the original release archive.")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+endfunction()
+
+sunbeam_driver_archive(MTT_DRIVER_ARCHIVE VirtualDisplayDriver-x86.Driver.Only.zip
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23"
+        e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a)
 set(_mtt_payload "${CMAKE_BINARY_DIR}/_deps/mtt-25.7.23")
 file(ARCHIVE_EXTRACT  # cmake-lint: disable=E1126
         INPUT "${MTT_DRIVER_ARCHIVE}" DESTINATION "${_mtt_payload}")
@@ -24,13 +35,32 @@ install(FILES "${MTT_PAYLOAD_DIR}/MttVDD.inf" "${MTT_PAYLOAD_DIR}/MttVDD.dll"
 install(FILES "${MTT_LICENSE}" DESTINATION "drivers/MttVDD" RENAME LICENSE.txt COMPONENT application)
 install(TARGETS sunshine-mtt-setup RUNTIME DESTINATION "tools" COMPONENT application)
 
-# The signed VHF driver is supplied by the release builder, never fetched at install time.
+# Keep existing offline payload directories usable. A clean release build can
+# extract the four signed files directly from the original installer without running it.
+option(SUNBEAM_PACKAGE_VHF "Include the shared Vibeshine keyboard and mouse driver" OFF)
 set(SUNSHINE_VHF_PAYLOAD_DIR "" CACHE PATH "Directory containing the signed Vibeshine 2.18.9 VHF payload")
+set(_extract_vhf OFF)
+if(SUNBEAM_PACKAGE_VHF AND NOT SUNSHINE_VHF_PAYLOAD_DIR)
+    sunbeam_driver_archive(SUNBEAM_VHF_ARCHIVE VibeshineSetup-v2.18.9.exe
+            "https://github.com/Nonary/vibeshine/releases/download/2.18.9"
+            42311feeabc52a0db072bf333e56cf7070eadfdc49f9783c8e33519acb32362a)
+    find_program(SUNBEAM_BSDTAR NAMES bsdtar REQUIRED)
+    set(_extract_vhf ON)
+    set(SUNSHINE_VHF_PAYLOAD_DIR "${CMAKE_BINARY_DIR}/_deps/vhf-2.18.9")
+    file(MAKE_DIRECTORY "${SUNSHINE_VHF_PAYLOAD_DIR}")
+endif()
+
 set(SUNSHINE_WIX_VHF "")
 if(SUNSHINE_VHF_PAYLOAD_DIR)
     # Verify each signed driver component against the pinned offline release.
     function(check_vhf_payload suffix expected)
-        set(path "${SUNSHINE_VHF_PAYLOAD_DIR}/VibeshineVhfGamepad${suffix}")
+        set(name "VibeshineVhfGamepad${suffix}")
+        set(path "${SUNSHINE_VHF_PAYLOAD_DIR}/${name}")
+        if(_extract_vhf)
+            # Stop after the pinned member. The installer contains other streams after these files.
+            execute_process(COMMAND "${SUNBEAM_BSDTAR}" -qxOf "${SUNBEAM_VHF_ARCHIVE}" "CM_FH_*_${name}"
+                    OUTPUT_FILE "${path}" COMMAND_ERROR_IS_FATAL ANY)
+        endif()
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
         file(SHA256 "${path}" actual)
         if(NOT actual STREQUAL expected)
@@ -55,17 +85,8 @@ set(SUNBEAM_WIX_MIC "")
 set(VBCABLE_PAYLOADS "")
 if(SUNBEAM_PACKAGE_VBCABLE)
     set(_vb_file "VBCABLE_Driver_Pack46.zip")
-    set(SUNBEAM_VBCABLE_ARCHIVE "${CMAKE_BINARY_DIR}/_deps/${_vb_file}" CACHE FILEPATH "Original VB-CABLE Pack 46")
-    set(_vb_hash "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90")
-    if(NOT EXISTS "${SUNBEAM_VBCABLE_ARCHIVE}")
-        file(DOWNLOAD "https://download.vb-audio.com/Download_CABLE/${_vb_file}" "${SUNBEAM_VBCABLE_ARCHIVE}"
-                EXPECTED_HASH "SHA256=${_vb_hash}" TLS_VERIFY ON)
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SUNBEAM_VBCABLE_ARCHIVE}")
-    file(SHA256 "${SUNBEAM_VBCABLE_ARCHIVE}" _vb_actual)
-    if(NOT _vb_actual STREQUAL _vb_hash)
-        message(FATAL_ERROR "Unexpected VB-CABLE archive. Use the original standard Pack 46.")
-    endif()
+    sunbeam_driver_archive(SUNBEAM_VBCABLE_ARCHIVE "${_vb_file}" "https://download.vb-audio.com/Download_CABLE"
+            bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90)
     set(VBCABLE_DIR "${CMAKE_BINARY_DIR}/_deps/vbcable-46")
     file(ARCHIVE_EXTRACT  # cmake-lint: disable=E1126
             INPUT "${SUNBEAM_VBCABLE_ARCHIVE}" DESTINATION "${VBCABLE_DIR}")
@@ -78,7 +99,8 @@ if(SUNBEAM_PACKAGE_VBCABLE)
             string(APPEND VBCABLE_PAYLOADS "        <Payload SourceFile=\"${VBCABLE_DIR}/${member}\" />\n")
         endif()
     endforeach()
-    install(FILES "${SUNBEAM_VBCABLE_ARCHIVE}" DESTINATION "drivers/VB-CABLE" RENAME "${_vb_file}" COMPONENT application)
+    install(FILES "${SUNBEAM_VBCABLE_ARCHIVE}" DESTINATION "drivers/VB-CABLE"
+            RENAME "${_vb_file}" COMPONENT application)
     install(FILES "${CMAKE_CURRENT_LIST_DIR}/VB-CABLE.txt" "${VBCABLE_DIR}/readme.txt"
             DESTINATION "drivers/VB-CABLE" COMPONENT application)
     set(SUNBEAM_WIX_MIC "<?define IncludeMicrophone = 1?>")
@@ -90,8 +112,9 @@ add_custom_target(super-screen-installer
         COMMENT "Package Sunbeam and the signed x64 virtual display driver"
         COMMAND "${CMAKE_CPACK_COMMAND}" -G WIX -D CPACK_PACKAGE_FILE_NAME=Sunshine-SuperScreen
                 -D "CPACK_PACKAGE_VERSION=${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}"
-        COMMAND "${CMAKE_BINARY_DIR}/.wix/wix.exe" build -arch x64 -ext WixToolset.Bal.wixext
-                -ext WixToolset.Util.wixext -out "${CPACK_PACKAGE_DIRECTORY}/Sunbeam-Windows-AMD64-SuperScreen-Setup.exe"
+        COMMAND "${CMAKE_BINARY_DIR}/.wix/wix.exe" build -arch x64 -dcl high -ext WixToolset.Bal.wixext
+                -ext WixToolset.Util.wixext
+                -out "${CPACK_PACKAGE_DIRECTORY}/Sunbeam-Windows-AMD64-SuperScreen-Setup.exe"
                 "${CMAKE_BINARY_DIR}/super-screen-bundle.wxs"
         DEPENDS sunshine web-ui sunshine-mtt-setup audio-info dxgi-info sunshinesvc
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"

@@ -17,6 +17,75 @@
   // local includes
   #include <src/platform/windows/input.h>
 
+TEST(WindowsButtonTest, MapsEveryDefinedButtonAndDropsReservedAndExtendedBits) {
+  using namespace platf;
+  constexpr std::array<int, 16> directions {
+    DS4_BUTTON_DPAD_NONE,
+    DS4_BUTTON_DPAD_NORTH,
+    DS4_BUTTON_DPAD_SOUTH,
+    DS4_BUTTON_DPAD_NORTH,
+    DS4_BUTTON_DPAD_WEST,
+    DS4_BUTTON_DPAD_NORTHWEST,
+    DS4_BUTTON_DPAD_SOUTHWEST,
+    DS4_BUTTON_DPAD_NORTHWEST,
+    DS4_BUTTON_DPAD_EAST,
+    DS4_BUTTON_DPAD_NORTHEAST,
+    DS4_BUTTON_DPAD_SOUTHEAST,
+    DS4_BUTTON_DPAD_NORTHEAST,
+    DS4_BUTTON_DPAD_EAST,
+    DS4_BUTTON_DPAD_NORTHEAST,
+    DS4_BUTTON_DPAD_SOUTHEAST,
+    DS4_BUTTON_DPAD_NORTHEAST,
+  };
+  for (std::uint32_t flags = 0; flags < directions.size(); ++flags) {
+    gamepad_state_t state {};
+    state.buttonFlags = flags;
+    EXPECT_EQ(vigem::x360_buttons(state), flags);
+    EXPECT_EQ(vigem::ds4_buttons(state), directions[flags]);
+  }
+  constexpr std::array<std::uint16_t, 12> xusb {
+    XUSB_GAMEPAD_START,
+    XUSB_GAMEPAD_BACK,
+    XUSB_GAMEPAD_LEFT_THUMB,
+    XUSB_GAMEPAD_RIGHT_THUMB,
+    XUSB_GAMEPAD_LEFT_SHOULDER,
+    XUSB_GAMEPAD_RIGHT_SHOULDER,
+    XUSB_GAMEPAD_GUIDE,
+    0,
+    XUSB_GAMEPAD_A,
+    XUSB_GAMEPAD_B,
+    XUSB_GAMEPAD_X,
+    XUSB_GAMEPAD_Y,
+  };
+  constexpr std::array<std::uint16_t, 12> ds4 {
+    DS4_BUTTON_OPTIONS,
+    DS4_BUTTON_SHARE,
+    DS4_BUTTON_THUMB_LEFT,
+    DS4_BUTTON_THUMB_RIGHT,
+    DS4_BUTTON_SHOULDER_LEFT,
+    DS4_BUTTON_SHOULDER_RIGHT,
+    0,
+    0,
+    DS4_BUTTON_CROSS,
+    DS4_BUTTON_CIRCLE,
+    DS4_BUTTON_SQUARE,
+    DS4_BUTTON_TRIANGLE,
+  };
+  for (unsigned bit = 4; bit < 32; ++bit) {
+    gamepad_state_t state {};
+    state.buttonFlags = 1U << bit;
+    const auto guide = state.buttonFlags == MISC_BUTTON ? XUSB_GAMEPAD_GUIDE : 0;
+    EXPECT_EQ(vigem::x360_buttons(state), bit < 16 ? xusb[bit - 4] : guide) << bit;
+    EXPECT_EQ(vigem::ds4_buttons(state), DS4_BUTTON_DPAD_NONE | (bit < 16 ? ds4[bit - 4] : 0)) << bit;
+  }
+  gamepad_state_t held {};
+  held.buttonFlags = HOME | MISC_BUTTON | DPAD_LEFT | A;
+  held.lt = 1;
+  held.rt = 255;
+  EXPECT_EQ(vigem::x360_buttons(held), XUSB_GAMEPAD_GUIDE | XUSB_GAMEPAD_DPAD_LEFT | XUSB_GAMEPAD_A);
+  EXPECT_EQ(vigem::ds4_buttons(held), static_cast<int>(DS4_BUTTON_DPAD_WEST) | DS4_BUTTON_CROSS | DS4_BUTTON_TRIGGER_LEFT | DS4_BUTTON_TRIGGER_RIGHT);
+}
+
 TEST(WindowsRumbleTest, PreservesTheEstablishedRangeForEveryAmplitude) {
   for (unsigned strength = 0; strength <= 255; ++strength) {
     EXPECT_EQ(platf::vigem::scale_rumble(static_cast<std::uint8_t>(strength)), strength * 256);

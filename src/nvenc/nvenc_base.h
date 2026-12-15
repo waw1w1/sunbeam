@@ -74,10 +74,19 @@ namespace NVENC_NAMESPACE {
      */
     void destroy_encoder() override;
 
-    /** @brief Reconfigure CBR without resetting references or forcing an IDR. */
+    /**
+     * @brief Reconfigure CBR without resetting references or forcing an IDR.
+     *
+     * @param percent Requested percentage of the initial encoder bitrate.
+     */
     void set_rate_percent(unsigned percent) override;
 
-    /** @brief Keep the original bitrate and VBV while allowing for a skipped video submission. */
+    /**
+     * @brief Keep the original bitrate and VBV while allowing for a skipped video submission.
+     *
+     * @param mixed Whether a local drawing replaces one video submission.
+     * @return True if the encoder accepts the requested cadence.
+     */
     bool set_mixed_cadence(bool mixed) override;
 
     /**

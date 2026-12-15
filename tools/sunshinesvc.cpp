@@ -4,7 +4,6 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <array>
-#include <format>
 #include <string>
 #include <Windows.h>
 #include <WtsApi32.h>
@@ -145,15 +144,16 @@ HANDLE OpenLogFileHandle() {
   return CreateFileW(log_file_name.data(), GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, 0, nullptr);
 }
 
+/**
+ * @brief Request a graceful host shutdown in the interactive session.
+ * @param console_token User session in which to start the helper.
+ * @param pid Host process ID passed to the helper in decimal.
+ * @return Whether the helper ran and reported success.
+ */
 bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
   std::array<WCHAR, MAX_PATH> module_path;
   GetModuleFileNameW(nullptr, module_path.data(), module_path.size());
-  std::wstring command;
-
-  command += L'"';
-  command += module_path.data();
-  command += L'"';
-  command += std::format(L" --terminate {}", pid);
+  auto command = std::wstring {L"\""} + module_path.data() + L"\" --terminate " + std::to_wstring(pid);
 
   STARTUPINFOW startup_info = {};
   startup_info.cb = sizeof(startup_info);

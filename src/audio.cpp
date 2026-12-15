@@ -199,12 +199,6 @@ namespace audio {
   }  // namespace tests
 #endif
 
-  /**
-   * @brief Run the capture loop for this backend.
-   * @param mail Session mailbox that signals shutdown.
-   * @param config Audio stream configuration.
-   * @param channel_data Session receiving the encoded audio packets.
-   */
   void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
 #ifdef _WIN32

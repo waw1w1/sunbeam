@@ -1,12 +1,37 @@
 # windows specific target definitions
 set_target_properties(sunshine PROPERTIES LINK_SEARCH_START_STATIC 1)
 
-# Avoid embedding the checkout path in runtime diagnostics from __FILE__ and source_location.
+# Keep source_location and __FILE__ relative even when MSYS2 lives outside the checkout.
 if(MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    foreach(host_tool sunshine audio-info dxgi-info)
+    get_filename_component(_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_compiler_root "${_compiler_bin}" DIRECTORY)
+    set(_native_release "$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>")
+    foreach(host_tool sunshine device_info_common audio-info dxgi-info)
         target_compile_options(${host_tool} PRIVATE
-                "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+                "$<${_native_release}:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>"
+                "$<${_native_release}:-ffile-prefix-map=${_compiler_root}/include=include>")
     endforeach()
+
+    # Strip at link time even when GNU strip cannot open a Unicode staging path.
+    target_link_options(sunshine PRIVATE "$<$<CONFIG:Release>:-s>")
+
+    # Group similar code in the installer's compression window without changing compiler optimizations.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "-Wl,--sort-section=name" SUNSHINE_CAN_SORT_SECTIONS)
+        if(SUNSHINE_CAN_SORT_SECTIONS)
+            target_link_options(sunshine PRIVATE "$<$<CONFIG:Release>:-Wl,--sort-section=name>")
+        endif()
+    endif()
+
+    # Optimize setup and control endpoints for size, leaving frame processing at full speed.
+    set_property(SOURCE
+            src/config.cpp src/confighttp.cpp src/display_device.cpp src/entry_handler.cpp
+            src/file_handler.cpp src/httpcommon.cpp src/main.cpp src/nvhttp.cpp src/process.cpp
+            src/rtsp.cpp src/super_screen.cpp src/system_tray.cpp src/upnp.cpp
+            src/platform/windows/ddns.cpp src/platform/windows/mtt_display.cpp
+            src/platform/windows/publish.cpp src/platform/windows/super_screen.cpp
+            APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 endif()
 
 # The bundled archive registers hundreds of unrelated codecs through allcodecs.o.

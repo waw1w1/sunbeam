@@ -32,6 +32,7 @@ extern "C" {
 #include "src/logging.h"
 #include "src/nvenc/nvenc_config.h"
 #include "src/nvenc/nvenc_dynamic_factory.h"
+#include "src/super_screen.h"
 #include "src/video.h"
 #include "utf_utils.h"
 
@@ -132,12 +133,19 @@ namespace platf::dxgi {
 
   /** @brief Select the HLSL entry point and optional tone mapping define. */
   enum class shader_mode_e {
-    vertex,
-    pixel,
-    tone_mapped,
-    compute
+    vertex,  ///< Vertex transformation.
+    pixel,  ///< Pixel conversion or cursor composition.
+    tone_mapped,  ///< Pixel conversion with HDR to SDR tone mapping.
+    compute  ///< Texture analysis for frame and region updates.
   };
 
+/**
+ * @brief Declare storage for a compiled shader.
+ *
+ * @param name Bytecode symbol stem.
+ * @param file HLSL source stem.
+ * @param mode Compilation mode.
+ */
 #define SHADER(name, file, mode) blob_t name##_hlsl;
 #include "shaders.inc"
 #undef SHADER
@@ -146,7 +154,12 @@ namespace platf::dxgi {
   #include "sunshine_shaders.h"
 #endif
 
-  /** @brief Check the complete source tree, including shared includes, before using embedded bytecode. */
+  /**
+   * @brief Check the complete source tree, including shared includes, before using embedded bytecode.
+   *
+   * @param root Installed shader directory.
+   * @return True if every source matches its build-time digest.
+   */
   bool shader_cache_matches(const std::filesystem::path &root) {
 #ifdef SUNSHINE_SHADER_CACHE
     for (const auto &[path, expected] : shader_sources) {
@@ -335,163 +348,58 @@ namespace platf::dxgi {
     }
   };
 
-  /**
-   * @brief Convert DXGI cursor mask bytes into pixels for XOR blending.
-   *
-   * @param img_data Raw pointer-shape bytes returned by DXGI.
-   * @param shape_info DXGI metadata describing the pointer shape.
-   * @return Constructed cursor xor image object.
-   */
-  util::buffer_t<std::uint8_t> make_cursor_xor_image(const util::buffer_t<std::uint8_t> &img_data, DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info) {
-    constexpr std::uint32_t inverted = 0xFFFFFFFF;
-    constexpr std::uint32_t transparent = 0;
-
-    switch (shape_info.Type) {
+  util::buffer_t<std::uint8_t> make_cursor_image(const util::buffer_t<std::uint8_t> &data, const DXGI_OUTDUPL_POINTER_SHAPE_INFO &shape, cursor_blend_e blend) {
+    const bool invert = blend == cursor_blend_e::invert;
+    switch (shape.Type) {
       case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR:
-        // This type doesn't require any XOR-blending
-        return {};
+        return invert ? util::buffer_t<std::uint8_t> {} : data;
       case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR:
         {
-          util::buffer_t<std::uint8_t> cursor_img = img_data;
-          std::ranges::for_each(std::span {(std::uint32_t *) std::begin(cursor_img), (std::uint32_t *) std::end(cursor_img)}, [](auto &pixel) {
-            auto alpha = (std::uint8_t) ((pixel >> 24) & 0xFF);
-            if (alpha == 0xFF) {
-              // Pixels with 0xFF alpha will be XOR-blended as is.
-            } else if (alpha == 0x00) {
-              // Pixels with 0x00 alpha will be blended by make_cursor_alpha_image().
-              // We make them transparent for the XOR-blended cursor image.
-              pixel = transparent;
-            } else {
-              // Other alpha values are illegal in masked color cursors
+          auto image = data;
+          for (std::size_t i = 0; i + 3 < image.size(); i += 4) {
+            auto &alpha = image[i + 3];
+            // FF selects the XOR pass and 00 selects the opaque pass.
+            if (alpha != 0xff && alpha != 0) {
               BOOST_LOG(warning) << "Illegal alpha value in masked color cursor: " << alpha;
+            } else if ((alpha == 0xff) == invert) {
+              alpha = 0xff;
+            } else {
+              std::fill_n(image.begin() + i, 4, 0);
             }
-          });
-          return cursor_img;
+          }
+          return image;
         }
       case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME:
-        // Monochrome is handled below
         break;
       default:
-        BOOST_LOG(error) << "Invalid cursor shape type: " << shape_info.Type;
+        BOOST_LOG(error) << "Invalid cursor shape type: " << shape.Type;
         return {};
     }
 
-    shape_info.Height /= 2;
-
-    util::buffer_t<std::uint8_t> cursor_img {shape_info.Width * shape_info.Height * 4};
-
-    auto bytes = shape_info.Pitch * shape_info.Height;
-    auto pixel_begin = (std::uint32_t *) std::begin(cursor_img);
-    auto pixel_data = pixel_begin;
-    const auto *and_mask = reinterpret_cast<const std::byte *>(std::begin(img_data));
-    const auto *xor_mask = and_mask + bytes;
-
-    for (auto x = 0; x < bytes; ++x) {
-      for (auto c = 7; c >= 0 && ((std::uint8_t *) pixel_data) != std::end(cursor_img); --c) {
-        const auto bit = std::byte {1} << c;
-        auto color_type = ((*and_mask & bit) != std::byte {0} ? 1 : 0) + ((*xor_mask & bit) != std::byte {0} ? 2 : 0);
-
-        switch (color_type) {
-          case 0:  // Opaque black (handled by alpha-blending)
-          case 2:  // Opaque white (handled by alpha-blending)
-          case 1:  // Color of screen (transparent)
-            *pixel_data = transparent;
-            break;
-          case 3:  // Inverse of screen
-            *pixel_data = inverted;
-            break;
-        }
-
-        ++pixel_data;
-      }
-      ++and_mask;
-      ++xor_mask;
+    // The AND mask precedes the XOR mask. The two bits select black, transparent,
+    // white or inverted pixels, in that order.
+    constexpr std::array<std::uint32_t, 4> alpha_pixels {0xff000000, 0, 0xffffffff, 0};
+    constexpr std::array<std::uint32_t, 4> xor_pixels {0, 0, 0, 0xffffffff};
+    const auto &colors = invert ? xor_pixels : alpha_pixels;
+    const auto height = shape.Height / 2;
+    const auto mask_bytes = shape.Pitch * height;
+    util::buffer_t<std::uint8_t> image {shape.Width * height * 4};
+    for (std::size_t i = 0; i < image.size() / 4 && i / 8 < mask_bytes; ++i) {
+      const auto bit = 0x80u >> (i % 8);
+      const auto index = ((data[i / 8] & bit) ? 1 : 0) | ((data[mask_bytes + i / 8] & bit) ? 2 : 0);
+      std::memcpy(image.begin() + i * 4, &colors[index], sizeof(colors[index]));
     }
-
-    return cursor_img;
+    return image;
   }
 
   /**
-   * @brief Convert DXGI cursor mask bytes into pixels for alpha blending.
+   * @brief Load matching bytecode or compile the installed shader when the source was customized.
    *
-   * @param img_data Raw pointer-shape bytes returned by DXGI.
-   * @param shape_info DXGI metadata describing the pointer shape.
-   * @return Constructed cursor alpha image object.
+   * @param file Installed HLSL source path.
+   * @param mode Shader stage and tone mapping selection.
+   * @param cached Verified bytecode, or an empty span to compile the source.
+   * @return Shader bytecode, or a null blob on failure.
    */
-  util::buffer_t<std::uint8_t> make_cursor_alpha_image(const util::buffer_t<std::uint8_t> &img_data, DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info) {
-    constexpr std::uint32_t black = 0xFF000000;
-    constexpr std::uint32_t white = 0xFFFFFFFF;
-    constexpr std::uint32_t transparent = 0;
-
-    switch (shape_info.Type) {
-      case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR:
-        {
-          util::buffer_t<std::uint8_t> cursor_img = img_data;
-          std::ranges::for_each(std::span {(std::uint32_t *) std::begin(cursor_img), (std::uint32_t *) std::end(cursor_img)}, [](auto &pixel) {
-            auto alpha = (std::uint8_t) ((pixel >> 24) & 0xFF);
-            if (alpha == 0xFF) {
-              // Pixels with 0xFF alpha will be XOR-blended by make_cursor_xor_image().
-              // We make them transparent for the alpha-blended cursor image.
-              pixel = transparent;
-            } else if (alpha == 0x00) {
-              // Pixels with 0x00 alpha will be blended as opaque with the alpha-blended image.
-              pixel |= 0xFF000000;
-            } else {
-              // Other alpha values are illegal in masked color cursors
-              BOOST_LOG(warning) << "Illegal alpha value in masked color cursor: " << alpha;
-            }
-          });
-          return cursor_img;
-        }
-      case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR:
-        // Color cursors are just an ARGB bitmap which requires no processing.
-        return img_data;
-      case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME:
-        // Monochrome cursors are handled below.
-        break;
-      default:
-        BOOST_LOG(error) << "Invalid cursor shape type: " << shape_info.Type;
-        return {};
-    }
-
-    shape_info.Height /= 2;
-
-    util::buffer_t<std::uint8_t> cursor_img {shape_info.Width * shape_info.Height * 4};
-
-    auto bytes = shape_info.Pitch * shape_info.Height;
-    auto pixel_begin = (std::uint32_t *) std::begin(cursor_img);
-    auto pixel_data = pixel_begin;
-    const auto *and_mask = reinterpret_cast<const std::byte *>(std::begin(img_data));
-    const auto *xor_mask = and_mask + bytes;
-
-    for (auto x = 0; x < bytes; ++x) {
-      for (auto c = 7; c >= 0 && ((std::uint8_t *) pixel_data) != std::end(cursor_img); --c) {
-        const auto bit = std::byte {1} << c;
-        auto color_type = ((*and_mask & bit) != std::byte {0} ? 1 : 0) + ((*xor_mask & bit) != std::byte {0} ? 2 : 0);
-
-        switch (color_type) {
-          case 0:  // Opaque black
-            *pixel_data = black;
-            break;
-          case 2:  // Opaque white
-            *pixel_data = white;
-            break;
-          case 3:  // Inverse of screen (handled by XOR blending)
-          case 1:  // Color of screen (transparent)
-            *pixel_data = transparent;
-            break;
-        }
-
-        ++pixel_data;
-      }
-      ++and_mask;
-      ++xor_mask;
-    }
-
-    return cursor_img;
-  }
-
-  /** @brief Load matching bytecode or compile the installed shader when the source was customized. */
   blob_t load_shader(const std::filesystem::path &file, shader_mode_e mode, std::span<const unsigned char> cached) {
     blob_t compiled;
     if (!cached.empty() && SUCCEEDED(D3DCreateBlob(cached.size(), &compiled))) {
@@ -567,10 +475,13 @@ namespace platf::dxgi {
         }
 
         if (difference && !img.dummy) {
-          const auto shader = update && update->patterns ? pattern_update_cs_hlsl.get() :
+          const bool pq = update && update->color == ::video::local_update_t::color_e::hdr;
+          const auto shader = pq                         ? hdr_update_cs_hlsl.get() :
+                              update && update->patterns ? pattern_update_cs_hlsl.get() :
                               update && update->adaptive ? adaptive_update_cs_hlsl.get() :
                                                            local_update_cs_hlsl.get();
-          *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get(), allow_tiles ? update : nullptr, shader);
+          auto *drawing = allow_tiles && pq == hdr_output ? update : nullptr;
+          *difference = comparison.compare(device.get(), device_ctx.get(), frame_change_cs_hlsl.get(), img_ctx.encoder_texture.get(), img_ctx.encoder_input_res.get(), drawing, shader, hdr_output && scissor);
           if (*difference == ::video::change_e::unchanged) {
             // The persistent NVENC texture already contains this exact conversion.
             img_ctx.encoder_mutex->ReleaseSync(0);
@@ -580,7 +491,7 @@ namespace platf::dxgi {
 
         // Keep the original AV1 reference chain and the same full-size viewport.
         // A new target, dummy picture or missing comparison always receives a complete conversion.
-        const bool partial = difference && update && update->adaptive && rtvs_cleared && scissor && comparison.damage.count;
+        const bool partial = difference && rtvs_cleared && scissor && comparison.damage.count;
         auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
           device_ctx->PSSetShaderResources(0, 1, &input);
 
@@ -682,9 +593,10 @@ namespace platf::dxgi {
       frame_texture->AddRef();
       output_texture.reset(frame_texture);
       comparison = {};  // A replacement encoder input must receive its own first conversion.
+      hdr_output = ::video::colorspace_is_hdr(colorspace);
       allow_tiles = width == display->width && height == display->height &&
                     (display->display_rotation == DXGI_MODE_ROTATION_UNSPECIFIED || display->display_rotation == DXGI_MODE_ROTATION_IDENTITY) &&
-                    !display->is_hdr() && !::video::colorspace_is_hdr(colorspace) && colorspace.colorspace == ::video::colorspace_e::rec709;
+                    hdr_output == display->is_hdr() && (hdr_output || colorspace.colorspace == ::video::colorspace_e::rec709);
       scissor.reset();
       if (allow_tiles && config::video.nv.local_updates && !(width % 2 || height % 2) && (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010)) {
         D3D11_RASTERIZER_DESC state {};
@@ -1165,8 +1077,9 @@ namespace platf::dxgi {
     render_target_t out_Y_or_YUV_rtv;  ///< Out y or YUV rtv.
     render_target_t out_UV_rtv;  ///< Out UV rtv.
     frame_change_t comparison;  ///< Allocates GPU state only for the optional NVENC saver.
-    raster_state_t scissor;  ///< Clip only matching SDR 4:2:0 inputs.
-    bool allow_tiles = false;  ///< Direct pixel coordinates require unscaled, unrotated SDR output.
+    raster_state_t scissor;  ///< Clip only matching 4:2:0 inputs.
+    bool allow_tiles = false;  ///< Direct pixel coordinates require unscaled, unrotated output.
+    bool hdr_output = false;  ///< Select a matching PQ renderer only for genuine HDR video.
     bool rtvs_cleared = false;  ///< Whether render-target views have been cleared for the frame.
 
     // d3d_img_t::id -> encoder_img_ctx_t
@@ -1530,8 +1443,8 @@ namespace platf::dxgi {
         return capture_e::capture_error;
       }
 
-      auto alpha_cursor_img = make_cursor_alpha_image(img_data, shape_info);
-      auto xor_cursor_img = make_cursor_xor_image(img_data, shape_info);
+      auto alpha_cursor_img = make_cursor_image(img_data, shape_info, cursor_blend_e::alpha);
+      auto xor_cursor_img = make_cursor_image(img_data, shape_info, cursor_blend_e::invert);
 
       if (!set_cursor_texture(device.get(), cursor_alpha, std::move(alpha_cursor_img), shape_info) || !set_cursor_texture(device.get(), cursor_xor, std::move(xor_cursor_img), shape_info)) {
         return capture_e::capture_error;
@@ -1569,6 +1482,15 @@ namespace platf::dxgi {
       if (capture_format == DXGI_FORMAT_UNKNOWN) {
         capture_format = desc.Format;
         BOOST_LOG(info) << "Capture format ["sv << dxgi_format_to_string(capture_format) << ']';
+        if (super_screen_hdr == true && capture_format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+          // The first real texture is authoritative even if GetDesc advertised scRGB.
+          DXGI_OUTPUT_DESC current {};
+          if (factory->IsCurrent() && SUCCEEDED(output->GetDesc(&current)) && current.DeviceName[0]) {
+            ::super_screen::backend::fallback_to_sdr(utf_utils::to_utf8(current.DeviceName));
+          }
+          BOOST_LOG(warning) << "Super Screen HDR: first texture is not FP16, discarding it and rebuilding capture";
+          return capture_e::reinit;
+        }
       }
 
       // It's also possible for the capture format to change on the fly. If that happens,
@@ -1907,6 +1829,13 @@ namespace platf::dxgi {
     return dup.release_frame();
   }
 
+  bool display_ddup_vram_t::can_reuse_for_probe() {
+    // DDA chooses its format from the output. Probe images have no cursor, and each
+    // codec still creates, converts and encodes its own image on a new encode device.
+    return super_screen_hdr && factory && factory->IsCurrent() && device && SUCCEEDED(device->GetDeviceRemovedReason()) &&
+           output && is_hdr() == *super_screen_hdr;
+  }
+
   int display_ddup_vram_t::init(const ::video::config_t &config, const std::string &display_name) {
     if (display_base_t::init(config, display_name) || dup.init(this, config)) {
       return -1;
@@ -1947,7 +1876,8 @@ namespace platf::dxgi {
     if (is_hdr()) {
       hdr_sdr_white_scrgb = get_sdr_white_scrgb(output.get());
       // This shader will normalize scRGB white levels to a user-defined white level
-      auto &normalized_cursor = config.dynamicRange ? cursor_ps : cursor_ps_sdr_white;
+      const bool pq = config.dynamicRange && super_screen_hdr.value_or(true);
+      auto &normalized_cursor = pq ? cursor_ps : cursor_ps_sdr_white;
       status = device->CreatePixelShader(cursor_ps_normalize_white_hlsl->GetBufferPointer(), cursor_ps_normalize_white_hlsl->GetBufferSize(), nullptr, &normalized_cursor);
       if (status) {
         BOOST_LOG(error) << "Failed to create cursor blending (normalized white) pixel shader [0x"sv << util::hex(status).to_string_view() << ']';
@@ -1955,7 +1885,7 @@ namespace platf::dxgi {
       }
 
       // Match SDR desktop white before tone mapping. HDR streams retain the 300 nit target.
-      std::array<float, 4> white_multiplier_data {config.dynamicRange ? 300.0f / 80.0f : *hdr_sdr_white_scrgb};
+      std::array<float, 4> white_multiplier_data {pq ? 300.0f / 80.0f : *hdr_sdr_white_scrgb};
       auto white_multiplier = make_buffer(device.get(), white_multiplier_data);
       if (!white_multiplier) {
         BOOST_LOG(warning) << "Failed to create cursor blending (normalized white) white multiplier constant buffer";
@@ -2289,6 +2219,14 @@ namespace platf::dxgi {
   }
 
   /**
+   * @def BYTECODE(name)
+   * @brief Select embedded bytecode only when all shader sources match.
+   *
+   * @param name Shader symbol stem.
+   * @return A byte span, empty when runtime compilation is required.
+   */
+
+  /**
    * @brief Initialize global D3D11 desktop duplication support.
    */
   int init() {
@@ -2301,6 +2239,13 @@ namespace platf::dxgi {
   #define BYTECODE(name) \
     {}
 #endif
+/**
+ * @brief Load a shader and require the render stages to succeed.
+ *
+ * @param name Bytecode symbol stem.
+ * @param file HLSL source stem.
+ * @param mode Compilation mode.
+ */
 #define SHADER(name, file, mode) \
   if (!(name##_hlsl = load_shader(root / #file ".hlsl", shader_mode_e::mode, BYTECODE(name))) && shader_mode_e::mode != shader_mode_e::compute) { \
     return -1; \

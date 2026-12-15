@@ -1,10 +1,11 @@
 <script setup>
+import ConfigSelect from '../ConfigSelect.vue'
 import { computed, ref } from 'vue'
 import {
   Info,
   TriangleAlert,
 } from '@lucide/vue'
-import Checkbox from "../../Checkbox.vue";
+import Checkbox from '../../Checkbox.vue'
 
 const props = defineProps({
   platform: String,
@@ -20,22 +21,11 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
 <template>
   <div id="network" class="config-page">
     <!-- UPnP -->
-    <Checkbox class="mb-3"
-              id="upnp"
-              locale-prefix="config"
-              v-model="config.upnp"
-              default="false"
-    ></Checkbox>
+    <Checkbox class="mb-3" id="upnp" locale-prefix="config"
+              v-model="config.upnp" default="false" />
 
     <!-- Address family -->
-    <div class="mb-3">
-      <label for="address_family" class="form-label">{{ $t('config.address_family') }}</label>
-      <select id="address_family" class="form-select" v-model="config.address_family">
-        <option value="ipv4">{{ $t('config.address_family_ipv4') }}</option>
-        <option value="both">{{ $t('config.address_family_both') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.address_family_desc') }}</div>
-    </div>
+    <ConfigSelect id="address_family" v-model="config.address_family" :values="['ipv4', 'both']" />
 
     <!-- Bind address -->
     <div class="mb-3">
@@ -111,15 +101,8 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
     </div>
 
     <!-- Origin Web UI Allowed -->
-    <div class="mb-3">
-      <label for="origin_web_ui_allowed" class="form-label">{{ $t('config.origin_web_ui_allowed') }}</label>
-      <select id="origin_web_ui_allowed" class="form-select" v-model="config.origin_web_ui_allowed">
-        <option value="pc">{{ $t('config.origin_web_ui_allowed_pc') }}</option>
-        <option value="lan">{{ $t('config.origin_web_ui_allowed_lan') }}</option>
-        <option value="wan">{{ $t('config.origin_web_ui_allowed_wan') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.origin_web_ui_allowed_desc') }}</div>
-    </div>
+    <ConfigSelect id="origin_web_ui_allowed" v-model="config.origin_web_ui_allowed"
+                  :values="['pc', 'lan', 'wan']" />
 
     <!-- CSRF Allowed Origins -->
     <div class="mb-3">
@@ -139,26 +122,12 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
     </div>
 
     <!-- LAN Encryption Mode -->
-    <div class="mb-3">
-      <label for="lan_encryption_mode" class="form-label">{{ $t('config.lan_encryption_mode') }}</label>
-      <select id="lan_encryption_mode" class="form-select" v-model="config.lan_encryption_mode">
-        <option value="0">{{ $t('_common.disabled_def') }}</option>
-        <option value="1">{{ $t('config.lan_encryption_mode_1') }}</option>
-        <option value="2">{{ $t('config.lan_encryption_mode_2') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.lan_encryption_mode_desc') }}</div>
-    </div>
+    <ConfigSelect id="lan_encryption_mode" v-model="config.lan_encryption_mode" :values="['0', '1', '2']"
+                  :labels="{ '0': '_common.disabled_def' }" />
 
     <!-- WAN Encryption Mode -->
-    <div class="mb-3">
-      <label for="wan_encryption_mode" class="form-label">{{ $t('config.wan_encryption_mode') }}</label>
-      <select id="wan_encryption_mode" class="form-select" v-model="config.wan_encryption_mode">
-        <option value="0">{{ $t('_common.disabled') }}</option>
-        <option value="1">{{ $t('config.wan_encryption_mode_1') }}</option>
-        <option value="2">{{ $t('config.wan_encryption_mode_2') }}</option>
-      </select>
-      <div class="form-text">{{ $t('config.wan_encryption_mode_desc') }}</div>
-    </div>
+    <ConfigSelect id="wan_encryption_mode" v-model="config.wan_encryption_mode" :values="['0', '1', '2']"
+                  :labels="{ '0': '_common.disabled' }" />
 
     <!-- Ping Timeout -->
     <div class="mb-3">
@@ -175,12 +144,8 @@ const effectivePort = computed(() => Number(config.value?.port ?? defaultMoonlig
     </div>
 
     <!-- DSCP Tagging -->
-    <Checkbox class="mb-3"
-              id="dscp_tagging"
-              locale-prefix="config"
-              v-model="config.dscp_tagging"
-              default="true"
-    ></Checkbox>
+    <Checkbox class="mb-3" id="dscp_tagging" locale-prefix="config"
+              v-model="config.dscp_tagging" default="true" />
 
   </div>
 </template>

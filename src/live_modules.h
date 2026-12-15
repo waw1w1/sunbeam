@@ -34,7 +34,12 @@ namespace stream::live {
     std::vector<instruction_t> code;  ///< Verified instructions in evaluation order.
 
   public:
-    /** @brief Compile a formula against an explicit ordered set of input names. */
+    /**
+     * @brief Compile a formula against an explicit ordered set of input names.
+     *
+     * @param line Stream containing the expression.
+     * @param names Input names in evaluation order.
+     */
     template<size_t N>
     expression_t(std::istream &line, const std::array<std::string_view, N> &names) {
       constexpr std::array<std::string_view, 8> ops {"+", "-", "*", "/", "min", "max", ">", "if"};
@@ -71,7 +76,12 @@ namespace stream::live {
       }
     }
 
-    /** @brief Evaluate without allocation, returning no value for undefined arithmetic. */
+    /**
+     * @brief Evaluate without allocation, returning no value for undefined arithmetic.
+     *
+     * @param inputs Values in the order established at construction.
+     * @return The computed value, or no value for an invalid operation.
+     */
     template<size_t N>
     std::optional<double> run(const std::array<double, N> &inputs) const noexcept {
       double stack[64];
@@ -172,12 +182,23 @@ namespace stream::live {
       return out;
     }
 
-    /** @brief Accept only short labels safe to include in diagnostics. */
+    /**
+     * @brief Accept only short labels safe to include in diagnostics.
+     *
+     * @param s Proposed module name.
+     * @return True when the length and characters are allowed.
+     */
     static bool label(const std::string &s) {
       return !s.empty() && s.size() <= 48 && s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
     }
 
-    /** @brief Validate the entire bundle before publishing either module. */
+    /**
+     * @brief Validate the entire bundle before publishing either module.
+     *
+     * @param source Text of the complete policy bundle.
+     * @return An immutable set of validated policies.
+     * @throws std::invalid_argument If the policy syntax or a limit is invalid.
+     */
     static std::shared_ptr<const modules_t> compile(const std::string &source) {
       auto out = std::make_shared<modules_t>();
       std::istringstream lines(source);
@@ -235,7 +256,18 @@ namespace stream::live {
       return out;
     }
 
-    /** @brief Limit custom algorithms to a fraction of one frame and the existing packet cap. */
+    /**
+     * @brief Limit custom algorithms to a fraction of one frame and the existing packet cap.
+     *
+     * @param fps Negotiated video frame rate.
+     * @param kbps Negotiated video bitrate in kilobits per second.
+     * @param bytes Encoded frame size in bytes.
+     * @param packets Number of datagrams for this frame.
+     * @param level Current smoothing level.
+     * @param automatic Duration selected by automatic pacing.
+     * @param cap Maximum datagrams per batch.
+     * @return Pacing duration and datagram limit per batch.
+     */
     std::pair<std::chrono::microseconds, size_t> plan(double fps, int kbps, size_t bytes, size_t packets, unsigned level, std::chrono::microseconds automatic, size_t cap) const {
       using namespace std::chrono_literals;
       if (!budget) {
@@ -261,12 +293,22 @@ namespace stream::live {
     bool initialized = false;  ///< Distinguish first read from an unchanged empty file.
 
   public:
-    /** @brief Acquire one consistent version for the entire frame. */
+    /**
+     * @brief Acquire one consistent version for the entire frame.
+     *
+     * @return A shared reference to the active policy bundle.
+     */
     auto current() const {
       return active.load();
     }
 
-    /** @brief Read a bounded local file and publish only a complete valid update. */
+    /**
+     * @brief Read a bounded local file and publish only a complete valid update.
+     *
+     * @param path Local policy file to read.
+     * @return True if a new bundle was published.
+     * @throws std::invalid_argument If the new bundle exceeds the size limit or fails validation.
+     */
     bool refresh(const std::filesystem::path &path) {
       std::ifstream input(path, std::ios::binary);
       if (!input) {

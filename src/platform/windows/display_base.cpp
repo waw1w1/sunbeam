@@ -49,7 +49,9 @@ using D3DKMT_GPU_PREFERENCE_QUERY_STATE = _D3DKMT_GPU_PREFERENCE_QUERY_STATE;  /
 #include "src/display_device.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/super_screen.h"
 #include "src/video.h"
+#include "super_screen.h"
 
 namespace platf {
   using namespace std::literals;
@@ -129,6 +131,10 @@ namespace platf::dxgi {
 
     DXGI_OUTDUPL_DESC dup_desc;
     dup->GetDesc(&dup_desc);
+    if (display->super_screen_hdr == true && dup_desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      BOOST_LOG(warning) << "Super Screen HDR: desktop duplication did not negotiate FP16 (" << display->dxgi_format_to_string(dup_desc.ModeDesc.Format) << "), using SDR";
+      display->super_screen_hdr = false;
+    }
 
     BOOST_LOG(info) << "Desktop resolution ["sv << dup_desc.ModeDesc.Width << 'x' << dup_desc.ModeDesc.Height << ']';
     BOOST_LOG(info) << "Desktop format ["sv << display->dxgi_format_to_string(dup_desc.ModeDesc.Format) << ']';
@@ -500,6 +506,7 @@ namespace platf::dxgi {
 
     auto adapter_name = utf_utils::from_utf8(config::video.adapter_name);
     auto output_name = utf_utils::from_utf8(display_name);
+    super_screen_hdr = ::super_screen::backend::capture_hdr(display_name);
 
     adapter_t::pointer adapter_p;
     for (int tries = 0; tries < 2; ++tries) {
@@ -745,10 +752,8 @@ namespace platf::dxgi {
 
     dxgi::output6_t output6 {};
     status = output->QueryInterface(IID_IDXGIOutput6, (void **) &output6);
-    if (SUCCEEDED(status)) {
-      DXGI_OUTPUT_DESC1 desc1;
-      output6->GetDesc1(&desc1);
-
+    DXGI_OUTPUT_DESC1 desc1 {};
+    if (SUCCEEDED(status) && SUCCEEDED(output6->GetDesc1(&desc1))) {
       BOOST_LOG(info)
         << std::endl
         << "Colorspace         : "sv << colorspace_to_string(desc1.ColorSpace) << std::endl
@@ -779,10 +784,8 @@ namespace platf::dxgi {
       return false;
     }
 
-    DXGI_OUTPUT_DESC1 desc1;
-    output6->GetDesc1(&desc1);
-
-    return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    DXGI_OUTPUT_DESC1 desc1 {};
+    return SUCCEEDED(output6->GetDesc1(&desc1)) && desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
   }
 
   bool display_base_t::get_hdr_metadata(SS_HDR_METADATA &metadata) {
@@ -796,8 +799,10 @@ namespace platf::dxgi {
       return false;
     }
 
-    DXGI_OUTPUT_DESC1 desc1;
-    output6->GetDesc1(&desc1);
+    DXGI_OUTPUT_DESC1 desc1 {};
+    if (FAILED(output6->GetDesc1(&desc1))) {
+      return false;
+    }
 
     // The primaries reported here seem to correspond to scRGB (Rec. 709)
     // which we then convert to Rec 2020 in our scRGB FP16 -> PQ shader
@@ -1020,6 +1025,35 @@ namespace platf::dxgi {
   }
 
 }  // namespace platf::dxgi
+
+namespace platf::super_screen {
+  std::optional<bool> output_is_pq(const std::string &name) {
+    // Never cache an output across an HDR switch. Even its GDI name may have changed.
+    dxgi::factory1_t factory;
+    if (FAILED(CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory))) {
+      return std::nullopt;
+    }
+    const std::wstring gdi(name.begin(), name.end());
+    for (UINT i = 0;; ++i) {
+      dxgi::adapter_t adapter;
+      if (FAILED(factory->EnumAdapters1(i, &adapter))) {
+        break;
+      }
+      for (UINT j = 0;; ++j) {
+        dxgi::output_t output;
+        if (FAILED(adapter->EnumOutputs(j, &output))) {
+          break;
+        }
+        dxgi::output6_t modern;
+        DXGI_OUTPUT_DESC1 desc {};
+        if (SUCCEEDED(output->QueryInterface(IID_IDXGIOutput6, (void **) &modern)) && SUCCEEDED(modern->GetDesc1(&desc)) && desc.AttachedToDesktop && desc.DeviceName == gdi && factory->IsCurrent()) {
+          return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+}  // namespace platf::super_screen
 
 namespace platf {
   /**

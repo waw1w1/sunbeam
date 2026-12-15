@@ -572,7 +572,7 @@
   import Checkbox from './Checkbox.vue'
   import { apiFetch } from './fetch_utils'
   import SunshineVersion from './sunshine_version'
-  import { Modal } from 'bootstrap/dist/js/bootstrap'
+  import Modal from 'bootstrap/js/dist/modal'
   import {
     ArrowDown,
     ArrowRight,

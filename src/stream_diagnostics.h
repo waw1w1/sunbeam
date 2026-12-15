@@ -104,7 +104,13 @@ namespace stream::diagnostics {
      */
     bool record_telemetry(std::string_view payload, clock::time_point when = clock::now());
 
-    /** @brief Retain the last cumulative phone repair counters for each window. */
+    /**
+     * @brief Retain the last cumulative phone repair counters for each window.
+     *
+     * @param payload Network-order repair status message.
+     * @param when Local receipt time.
+     * @return True when a valid report was recorded.
+     */
     bool record_repair_status(std::string_view payload, clock::time_point when = clock::now());
 
     /**

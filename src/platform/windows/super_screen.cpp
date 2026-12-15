@@ -4,11 +4,14 @@
  */
 #include "super_screen.h"
 
+#include "src/logging.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <display_device/windows/win_api_layer.h>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -19,6 +22,11 @@
 #include <vector>
 
 namespace platf::super_screen {
+  bool set_target_hdr(const DISPLAYCONFIG_PATH_INFO &path, bool enable) {
+    using namespace display_device;
+    return WinApiLayer {}.setHdrState(path, enable ? HdrState::Enabled : HdrState::Disabled);
+  }
+
   namespace {
     /** @brief Raw CCD paths and their shared mode table, preserving clone groups and desktop images. */
     struct desktop_t {
@@ -62,6 +70,30 @@ namespace platf::super_screen {
         return {};
       }
       return result;
+    }
+
+    /** @brief Distinguish the user's HDR setting from the mode currently driving scan-out. */
+    struct color_state_t {
+      LONG status;  ///< CCD result, kept for fallback diagnostics.
+      bool supported;  ///< Windows advertises High Dynamic Range for this target.
+      bool limited;  ///< Advanced color is disabled by policy or the current display configuration.
+      bool enabled;  ///< Per-target user HDR preference.
+      bool active;  ///< The active output mode is HDR, excluding plain wide gamut.
+      UINT32 depth;  ///< Actual bits per channel for diagnostics only.
+    };
+
+    /** @brief Read the Windows 11 24H2 HDR-specific flags, falling back on older CCD versions. */
+    color_state_t color_state(const display_api_t &api, const DISPLAYCONFIG_PATH_INFO &path) {
+      LONG status {};
+      const auto color = device_info<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2>(api, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2, path.targetInfo, &status);
+      if (status != ERROR_INVALID_PARAMETER && status != ERROR_NOT_SUPPORTED && status != ERROR_INVALID_FUNCTION) {
+        return {status, !!color.highDynamicRangeSupported, !!color.advancedColorLimitedByPolicy, !!color.highDynamicRangeUserEnabled, color.advancedColorActive && color.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR, color.bitsPerColorChannel};
+      }
+
+      // Legacy advanced color can also mean forced wide gamut. Never toggle that as if it were HDR.
+      const auto legacy = device_info<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(api, DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, path.targetInfo, &status);
+      const bool hdr = legacy.advancedColorEnabled && !legacy.wideColorEnforced;
+      return {status, legacy.advancedColorSupported && !legacy.wideColorEnforced, !!legacy.advancedColorForceDisabled, hdr, hdr, legacy.bitsPerColorChannel};
     }
 
     /** @brief Resolve the ASCII GDI display name used by DXGI (for example DISPLAY1). */
@@ -500,6 +532,11 @@ namespace platf::super_screen {
     UINT32 awareness {};  ///< Query awareness flags supported by this version of Windows.
     mode_t host {};  ///< Selected pre-switch capture mode.
     bool verified {};  ///< A successful restore has verified that physical monitors are back.
+    std::vector<std::optional<bool>> original_hdr;  ///< Read-only checks for the pre-session monitors, indexed by stable identity.
+    DISPLAYCONFIG_PATH_INFO virtual_path {};  ///< Last successfully activated adapter and target.
+    std::wstring virtual_monitor;  ///< Interface name pinned before activating the owned target.
+    mode_t virtual_mode {};  ///< Verified desktop timing required before color changes.
+    unsigned hdr_writes {};  ///< Bound reapplication if a driver repeatedly resets HDR during capture creation.
     std::vector<size_t> fallback_online;  ///< Connected original monitors when a usable replacement layout was verified.
     std::unique_ptr<void, close_handle_t> lease;  ///< Prevent a second Sunshine process from recovering a live session.
 
@@ -521,7 +558,112 @@ namespace platf::super_screen {
       return true;
     }
 
-    /** @brief Acquire exclusive ownership; Windows releases this lease even after abrupt termination. */
+    /**
+     * @brief Re-resolve the exact active virtual path, including its stable identity and timing.
+     *
+     * @param api Windows display operations for the current desktop.
+     * @param extended Require the original displays alongside the virtual target.
+     * @param capture Receives the verified GDI source name.
+     * @param rediscover Allow a rebuilt target after checking driver ownership.
+     * @return The active path if topology, identity and timing agree.
+     */
+    std::optional<DISPLAYCONFIG_PATH_INFO> capture_path(const display_api_t &api, bool extended, std::string &capture, bool rediscover) {
+      desktop_t active;
+      if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | (extended ? awareness : 0), active) != ERROR_SUCCESS || active.paths.size() != (extended ? monitors.size() + 1 : 1)) {
+        return std::nullopt;
+      }
+      const auto find_target = [&](const DISPLAYCONFIG_PATH_INFO &wanted) {
+        return std::find_if(active.paths.begin(), active.paths.end(), [&](const auto &path) {
+          return path.targetInfo.targetAvailable && same_target(path, wanted);
+        });
+      };
+      auto it = find_target(virtual_path);
+      std::wstring replacement;
+      if (it == active.paths.end() || _wcsicmp(monitor_name(api, *it).c_str(), virtual_monitor.c_str()) != 0) {
+        // An adapter restart can invalidate both the LUID and the monitor path.
+        // Only a new match against the owned PnP instance can authorize rebinding.
+        DISPLAYCONFIG_PATH_INFO owned {};
+        if (!rediscover || !api.locate(owned.targetInfo.adapterId, owned.targetInfo.id)) {
+          return std::nullopt;
+        }
+        it = find_target(owned);
+        if (it == active.paths.end()) {
+          return std::nullopt;
+        }
+        replacement = monitor_name(api, *it);
+        if (replacement.empty() || std::any_of(monitors.begin(), monitors.end(), [&](const auto &original) {
+              return _wcsicmp(original.c_str(), replacement.c_str()) == 0;
+            })) {
+          return std::nullopt;
+        }
+      }
+      const auto timing = current_mode(active, *it);
+      if (!timing || !same_mode(*timing, virtual_mode)) {
+        return std::nullopt;
+      }
+      const auto target = *it;
+      if (extended) {
+        active.paths.erase(it);
+        if (!matches_originals(api, active) || std::any_of(active.paths.begin(), active.paths.end(), [&](const auto &path) {
+              return same_source(path, target);
+            })) {
+          return std::nullopt;
+        }
+      }
+      auto name = source_name(api, target);
+      if (name.empty()) {
+        return std::nullopt;
+      }
+      if (!replacement.empty()) {
+        virtual_path = target;
+        virtual_monitor = std::move(replacement);
+        BOOST_LOG(info) << "Super Screen HDR: rebound owned display to " << name << " adapter=" << target.targetInfo.adapterId.HighPart
+                        << ':' << target.targetInfo.adapterId.LowPart << " target=" << target.targetInfo.id;
+      }
+      capture = std::move(name);
+      return target;
+    }
+
+    /**
+     * @brief Check Windows restored the saved per-monitor preference without writing to any original output.
+     *
+     * @param api Windows display operations for the current desktop.
+     * @param active Restored desktop to compare against the snapshot.
+     */
+    void check_original_hdr(const display_api_t &api, const desktop_t &active) const {
+      // Recovery journals predate HDR. They never modify the original monitors' color preferences either.
+      if (original_hdr.empty()) {
+        return;
+      }
+      for (const auto &path : active.paths) {
+        const auto name = monitor_name(api, path);
+        const auto it = std::find_if(monitors.begin(), monitors.end(), [&](const auto &monitor) {
+          return _wcsicmp(name.c_str(), monitor.c_str()) == 0;
+        });
+        if (it == monitors.end()) {
+          continue;
+        }
+        const auto expected = original_hdr[it - monitors.begin()];
+        if (!expected) {
+          continue;
+        }
+        const auto state = color_state(api, path);
+        if (state.status != ERROR_SUCCESS || !state.supported || state.enabled != *expected || state.active != *expected) {
+          BOOST_LOG(warning) << "Super Screen: original HDR not confirmed on " << source_name(api, path) << " saved=" << *expected
+                             << " enabled=" << state.enabled << " active=" << state.active << " status=" << state.status << " (original left untouched)";
+        } else {
+          BOOST_LOG(info) << "Super Screen: original HDR verified on " << source_name(api, path) << " active=" << state.active;
+        }
+      }
+    }
+
+    /**
+     * @brief Acquire exclusive ownership; Windows releases this lease even after abrupt termination.
+     *
+     * @param path Dedicated desktop recovery file.
+     * @param error Receives a diagnostic on failure.
+     * @return True when this instance holds the exclusive journal lock.
+     */
     bool acquire(const std::filesystem::path &path, std::string &error) {
       auto lock = path;
       lock += L".lock";
@@ -534,7 +676,11 @@ namespace platf::super_screen {
       return true;
     }
 
-    /** @brief Validate every CCD reference and stable identity before replaying a disk snapshot. */
+    /**
+     * @brief Validate every CCD reference and stable identity before replaying a disk snapshot.
+     *
+     * @return True when all saved paths, modes and monitor identities are consistent.
+     */
     bool valid() const {
       if (desktop.paths.empty() || desktop.paths.size() > max_paths || desktop.modes.empty() || desktop.modes.size() > 3 * desktop.paths.size() || monitors.size() != desktop.paths.size() || (awareness & ~(QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE))) {
         return false;
@@ -569,7 +715,13 @@ namespace platf::super_screen {
       return true;
     }
 
-    /** @brief Flush a complete snapshot to a sibling file and publish it atomically without replacing a pending journal. */
+    /**
+     * @brief Flush a complete snapshot to a sibling file and publish it atomically without replacing a pending journal.
+     *
+     * @param path Dedicated desktop recovery file.
+     * @param error Receives a diagnostic on failure.
+     * @return True when the complete snapshot has been published.
+     */
     bool write(const std::filesystem::path &path, std::string &error) const {
       journal_header_t header {journal_magic, 1, sizeof(DISPLAYCONFIG_PATH_INFO), sizeof(DISPLAYCONFIG_MODE_INFO), static_cast<UINT32>(desktop.paths.size()), static_cast<UINT32>(desktop.modes.size()), awareness, 0};
       std::vector<BYTE> bytes;
@@ -605,7 +757,13 @@ namespace platf::super_screen {
       return ok;
     }
 
-    /** @brief Decode a bounded, versioned journal without issuing any display configuration calls. */
+    /**
+     * @brief Decode a bounded, versioned journal without issuing any display configuration calls.
+     *
+     * @param path Dedicated desktop recovery file.
+     * @param error Receives a diagnostic on failure.
+     * @return True when the snapshot was read and validated.
+     */
     bool read(const std::filesystem::path &path, std::string &error) {
       std::ifstream file(path, std::ios::binary | std::ios::ate);
       const auto size = file.tellg();
@@ -732,6 +890,8 @@ namespace platf::super_screen {
         return false;
       }
       original->monitors.push_back(std::move(name));
+      const auto color = color_state(api, path);
+      original->original_hdr.push_back(color.status == ERROR_SUCCESS && color.supported ? std::optional {color.enabled} : std::nullopt);
       const auto position = path_mode(original->desktop, path, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)->sourceMode.position;
       if (!primary && position.x == 0 && position.y == 0) {
         primary = mode;
@@ -774,7 +934,9 @@ namespace platf::super_screen {
     auto matches = [&](const DISPLAYCONFIG_PATH_INFO &path) {
       return path.targetInfo.targetAvailable && same_adapter(path.targetInfo.adapterId, adapter) && path.targetInfo.id == target;
     };
+    snapshot->virtual_monitor.clear();
     std::optional<DISPLAYCONFIG_PATH_INFO> identified;
+    std::wstring identity;
     // On driver restart CCD can publish the target before its monitor interface path.
     // Re-query that exact LUID and target ID; an original physical monitor is a hard failure.
     for (int attempt = 0; attempt < 50 && !identified; ++attempt) {
@@ -818,12 +980,20 @@ namespace platf::super_screen {
         return fail("The specified virtual target belongs to an original monitor");
       }
       identified = *candidate;
+      identity = name;
     }
     if (!identified) {
       return fail("Timed out waiting for the specified virtual target's monitor interface path");
     }
+    const auto remember_target = [&] {
+      snapshot->virtual_path = *identified;
+      snapshot->virtual_monitor = std::move(identity);
+      snapshot->virtual_mode = mode;
+      snapshot->hdr_writes = 0;
+      return true;
+    };
     if (preserve_originals) {
-      return activate_extended(*identified, mode, capture_gdi_name, error, stop);
+      return activate_extended(*identified, mode, capture_gdi_name, error, stop) && remember_target();
     }
     auto path = *identified;
     path.flags = DISPLAYCONFIG_PATH_ACTIVE;
@@ -862,7 +1032,7 @@ namespace platf::super_screen {
       if (observed && same_mode(*observed, mode)) {
         capture_gdi_name = source_name(api, active.paths.front());
         if (!capture_gdi_name.empty()) {
-          return true;
+          return remember_target();
         }
       }
     }
@@ -970,6 +1140,120 @@ namespace platf::super_screen {
     return false;
   }
 
+  std::optional<bool> layout_t::configure_hdr(bool requested, std::string &capture, std::stop_token stop) {
+    if (!snapshot || snapshot->virtual_monitor.empty()) {
+      return std::nullopt;
+    }
+    const auto &target = snapshot->virtual_path.targetInfo;
+    BOOST_LOG(info) << "Super Screen HDR: requested=" << requested << " adapter=" << target.adapterId.HighPart << ':' << target.adapterId.LowPart
+                    << " target=" << target.id << " mode=" << snapshot->virtual_mode.width << 'x' << snapshot->virtual_mode.height << '@' << snapshot->virtual_mode.refresh_rate;
+
+    // A mode change can replace the GDI source while preserving the CCD monitor.
+    // Never use a stale source, a reused target ID or a user preference alone as proof of HDR.
+    bool switched = false;
+    const auto synchronize = [&](bool enable) -> std::optional<bool> {
+      std::optional<DISPLAYCONFIG_PATH_INFO> submitted;
+      bool logged = false;
+      bool repaired = false;
+      color_state_t color {};
+      std::optional<bool> pq;
+      std::optional<DISPLAYCONFIG_PATH_INFO> path;
+      for (unsigned attempt = 0; attempt < 31; ++attempt) {
+        if (attempt) {
+          api.wait(50);
+        }
+        if (stop.stop_requested()) {
+          return std::nullopt;
+        }
+        path = snapshot->capture_path(api, preserve_originals, capture, attempt == 3 || attempt == 12 || attempt == 25);
+        if (!path) {
+          // DisplayConfigSetDeviceInfo can reload the persisted extended desktop. Reassert
+          // the virtual-only timing once, after independently locating the owned adapter.
+          if (submitted && !preserve_originals && !repaired && (attempt == 2 || attempt == 10 || attempt == 24) && !stop.stop_requested()) {
+            LUID adapter {};
+            UINT32 id {};
+            if (api.locate(adapter, id)) {
+              repaired = true;
+              const auto mode = snapshot->virtual_mode;
+              const auto writes = snapshot->hdr_writes;
+              std::string diagnostic;
+              BOOST_LOG(info) << "Super Screen HDR: reapplying virtual-only layout after color change";
+              if (!activate(adapter, id, mode, capture, diagnostic, stop)) {
+                BOOST_LOG(warning) << "Super Screen HDR: layout reapplication failed: " << diagnostic;
+                return std::nullopt;
+              }
+              snapshot->hdr_writes = writes;
+            }
+          }
+          continue;
+        }
+        color = color_state(api, *path);
+        if (color.status != ERROR_SUCCESS) {
+          if (attempt < 3 || color.status == ERROR_NOT_READY || color.status == ERROR_RETRY || color.status == ERROR_DEVICE_NOT_CONNECTED) {
+            continue;
+          }
+          BOOST_LOG(warning) << "Super Screen HDR: " << ccd_error("Advanced color query", color.status) << ", using SDR";
+          return false;
+        }
+        if (!logged) {
+          BOOST_LOG(info) << "Super Screen HDR: before source=" << capture << " supported=" << color.supported << " policyLimited=" << color.limited
+                          << " enabled=" << color.enabled << " active=" << color.active << " bpc=" << color.depth;
+          logged = true;
+        }
+        if (enable && !color.supported && !color.limited && attempt < 3) {
+          // Some indirect display drivers publish their timing before the EDID capabilities.
+          continue;
+        }
+        if (!color.supported || (enable && color.limited)) {
+          if (enable) {
+            BOOST_LOG(warning) << "Super Screen HDR: " << (color.limited ? "blocked by Windows policy" : "target does not support HDR") << ", using SDR";
+          }
+          return false;
+        }
+        if ((!submitted || !same_target(*submitted, *path)) && (color.enabled != enable || color.active != enable)) {
+          // One initial change, one repair on capture recreation, and at most one SDR rollback.
+          if (snapshot->hdr_writes >= (enable ? 2U : 3U)) {
+            BOOST_LOG(warning) << "Super Screen HDR: driver did not retain the setting, using SDR";
+            return false;
+          }
+          if (stop.stop_requested()) {
+            return std::nullopt;
+          }
+          ++snapshot->hdr_writes;
+          if (!api.set_hdr(*path, enable)) {
+            BOOST_LOG(warning) << "Super Screen HDR: Windows rejected HDR=" << enable << " on " << capture << ", using SDR";
+            return false;
+          }
+          submitted = *path;
+          switched = true;
+          continue;
+        }
+        if (color.enabled == enable && color.active == enable) {
+          pq = api.pq(capture);
+          if (pq && *pq == enable) {
+            BOOST_LOG(info) << "Super Screen HDR: verified source=" << capture << " enabled=" << color.enabled << " active=" << color.active
+                            << " bpc=" << color.depth << " DXGI=" << (*pq ? "PQ/BT.2020" : "SDR");
+            return enable;
+          }
+        }
+      }
+      if (!path) {
+        BOOST_LOG(warning) << "Super Screen HDR: virtual monitor or timing disappeared during verification";
+        return std::nullopt;
+      }
+      BOOST_LOG(warning) << "Super Screen HDR: timed out waiting for HDR=" << enable << " on " << capture << " enabled=" << color.enabled
+                         << " active=" << color.active << " status=" << color.status << " DXGI=" << (pq ? (*pq ? "PQ" : "SDR") : "unavailable") << ", using SDR";
+      return false;
+    };
+
+    auto result = synchronize(requested);
+    if (requested && switched && result == false && !stop.stop_requested()) {
+      // Undo a partially applied toggle before capture opens. No rollback ever targets a physical monitor.
+      result = synchronize(false);
+    }
+    return result;
+  }
+
   layout_result_t layout_t::restore_physical(std::string &error, bool adapter_released) {
     error.clear();
     if (!snapshot) {
@@ -983,6 +1267,7 @@ namespace platf::super_screen {
       snapshot = std::move(pending);
     }
     snapshot->verified = false;
+    snapshot->virtual_monitor.clear();
     if (preserve_originals) {
       desktop_t active;
       if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active) != ERROR_SUCCESS) {
@@ -993,6 +1278,7 @@ namespace platf::super_screen {
         return layout_result_t::release_then_verify;
       }
       if (snapshot->matches_originals(api, active)) {
+        snapshot->check_original_hdr(api, active);
         snapshot->verified = true;
         return layout_result_t::complete;
       }
@@ -1139,6 +1425,7 @@ namespace platf::super_screen {
       return can_anchor && matches_layout(active, rebound) && usable_physical_desktop();
     };
     const auto verified = [&] {
+      snapshot->check_original_hdr(api, active);
       snapshot->verified = complete;
       if (complete) {
         snapshot->fallback_online.clear();

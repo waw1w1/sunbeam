@@ -54,7 +54,7 @@ namespace logging {
   inline std::error_code rotate_log_file(const std::filesystem::path &log_file) noexcept {
     const auto rotated_log_path = [&log_file](std::size_t generation) {
       auto rotated_path = log_file;
-      rotated_path += std::format(".{}", generation);
+      rotated_path += "." + std::to_string(generation);
       return rotated_path;
     };
 

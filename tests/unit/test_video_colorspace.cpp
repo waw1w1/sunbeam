@@ -47,11 +47,14 @@ TEST(VideoColorspaceTest, DescribesEveryColorspaceAndUnknownValues) {
   }
 }
 
+/** @brief A 10-bit request still uses Rec. 709 SDR when the captured display is SDR. */
 TEST(VideoColorspaceTest, SelectsClientColorspaceAndPreservesFallbacks) {
   using enum video::colorspace_e;
   const std::array cases {
     std::tuple {0, 0, false, rec601, 8U},
     std::tuple {2, 0, false, rec709, 8U},
+    std::tuple {2, 1, false, rec709, 10U},
+    std::tuple {2, 1, true, bt2020, 10U},
     std::tuple {4, 1, false, bt2020sdr, 10U},
     std::tuple {4, 0, false, rec709, 8U},
     std::tuple {6, 0, false, rec709, 8U},

@@ -590,7 +590,7 @@ namespace stream {
       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
       client_fec_feedback_t client_fec_feedback;  ///< Deduplication state for inbound FEC reports.
       enet_uint32 last_rtt_ack = 0;  ///< ENet ACK timestamp of the last control RTT observation.
-      bool local_renderer = false;  ///< Log only the first negotiated renderer for this session.
+      std::optional<bool> renderer_hdr;  ///< Last confirmed drawing surface, logged on initial readiness and color changes.
       std::optional<std::uint32_t> renderer_sequence;  ///< Last valid local renderer diagnostics serial.
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
@@ -971,12 +971,23 @@ namespace stream {
         return nr_shards;
       }
 
-      /** @brief Authenticated and transmitted payload length, excluding the encryption prefix. */
+      /**
+       * @brief Authenticated and transmitted payload length, excluding the encryption prefix.
+       *
+       * @param index Zero-based shard index within the FEC block.
+       * @return Payload bytes after omitting eligible tail padding.
+       */
       size_t wire_size(size_t index) const {
         return index + 1 == data_shards ? blocksize - padding : blocksize;
       }
 
-      /** @brief Split a scheduled send only where an unequal datagram needs its own socket call. */
+      /**
+       * @brief Split a scheduled send only where an unequal datagram needs its own socket call.
+       *
+       * @param first Index of the first scheduled shard.
+       * @param count Number of scheduled shards.
+       * @return Length of the leading run of equal-sized datagrams.
+       */
       size_t run(size_t first, size_t count) const {
         if (!padding || first >= data_shards) {
           return count;
@@ -1115,6 +1126,79 @@ namespace stream {
   }
 
   /**
+   * @brief Pass one complete, packed controller feedback message to its immediate consumer.
+   * @param msg Controller feedback and client-relative slot.
+   * @param consume Synchronous callback that reads the typed message before it leaves scope.
+   * @return False if the feedback type is unknown.
+   */
+  template<class Consumer>
+  static bool pack_feedback(const platf::gamepad_feedback_msg_t &msg, Consumer consume) {
+    const auto write = [&](int index, auto packet) {
+      packet.header.type = packetTypes[index];
+      packet.header.payloadLength = sizeof(packet) - sizeof(control_header_v2);
+      consume(packet);
+    };
+    using enum platf::gamepad_feedback_e;
+    switch (msg.type) {
+      case rumble:
+        {
+          const auto &data = msg.data.rumble;
+          BOOST_LOG(verbose) << "Rumble: "sv << msg.id << " :: "sv << util::hex(data.lowfreq).to_string_view() << " :: "sv << util::hex(data.highfreq).to_string_view();
+          write(IDX_RUMBLE_DATA, control_rumble_t {{}, 0xC0FFEE, util::endian::little(msg.id), util::endian::little(data.lowfreq), util::endian::little(data.highfreq)});
+          break;
+        }
+      case rumble_triggers:
+        {
+          const auto &data = msg.data.rumble_triggers;
+          BOOST_LOG(verbose) << "Rumble triggers: "sv << msg.id << " :: "sv << util::hex(data.left_trigger).to_string_view() << " :: "sv << util::hex(data.right_trigger).to_string_view();
+          write(IDX_RUMBLE_TRIGGER_DATA, control_rumble_triggers_t {{}, util::endian::little(msg.id), util::endian::little(data.left_trigger), util::endian::little(data.right_trigger)});
+          break;
+        }
+      case set_motion_event_state:
+        {
+          const auto &data = msg.data.motion_event_state;
+          BOOST_LOG(verbose) << "Motion event state: "sv << msg.id << " :: "sv << util::hex(data.report_rate).to_string_view() << " :: "sv << util::hex(data.motion_type).to_string_view();
+          write(IDX_SET_MOTION_EVENT, control_set_motion_event_t {{}, util::endian::little(msg.id), util::endian::little(data.report_rate), data.motion_type});
+          break;
+        }
+      case set_rgb_led:
+        {
+          const auto &data = msg.data.rgb_led;
+          BOOST_LOG(verbose) << "RGB: "sv << msg.id << " :: "sv << util::hex(data.r).to_string_view() << util::hex(data.g).to_string_view() << util::hex(data.b).to_string_view();
+          write(IDX_SET_RGB_LED, control_set_rgb_led_t {{}, util::endian::little(msg.id), data.r, data.g, data.b});
+          break;
+        }
+      case set_player_leds:
+        {
+          const auto &data = msg.data.player_leds;
+          BOOST_LOG(verbose) << "Player LEDs: "sv << msg.id << " :: solid "sv << util::hex(data.solid).to_string_view() << " :: flashing "sv << util::hex(data.flashing).to_string_view();
+          write(IDX_SET_PLAYER_LEDS, control_set_player_leds_t {{}, util::endian::little(msg.id), data.solid, data.flashing});
+          break;
+        }
+      case set_adaptive_triggers:
+        {
+          const auto &data = msg.data.adaptive_triggers;
+          write(IDX_SET_ADAPTIVE_TRIGGERS, control_adaptive_triggers_t {{}, util::endian::little(msg.id), data.event_flags, data.type_left, data.type_right, data.left, data.right});
+          break;
+        }
+      default:
+        return false;
+    }
+    return true;
+  }
+
+#ifdef SUNSHINE_TESTS
+  /** @brief Serialize a feedback report for byte-level checks without a session or a driver. */
+  std::string test_feedback_wire(const platf::gamepad_feedback_msg_t &msg) {
+    std::string payload;
+    pack_feedback(msg, [&](const auto &packet) {
+      payload = util::view(packet);
+    });
+    return payload;
+  }
+#endif
+
+  /**
    * @brief Pass gamepad feedback data back to the client.
    * @param session The session object.
    * @param msg The message to pass.
@@ -1128,105 +1212,11 @@ namespace stream {
     }
 
     std::string payload;
-    if (msg.type == platf::gamepad_feedback_e::rumble) {
-      control_rumble_t plaintext;
-      plaintext.header.type = packetTypes[IDX_RUMBLE_DATA];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      auto &data = msg.data.rumble;
-
-      plaintext.useless = 0xC0FFEE;
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.lowfreq = util::endian::little(data.lowfreq);
-      plaintext.highfreq = util::endian::little(data.highfreq);
-
-      BOOST_LOG(verbose) << "Rumble: "sv << msg.id << " :: "sv << util::hex(data.lowfreq).to_string_view() << " :: "sv << util::hex(data.highfreq).to_string_view();
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::rumble_triggers) {
-      control_rumble_triggers_t plaintext;
-      plaintext.header.type = packetTypes[IDX_RUMBLE_TRIGGER_DATA];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      auto &data = msg.data.rumble_triggers;
-
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.left = util::endian::little(data.left_trigger);
-      plaintext.right = util::endian::little(data.right_trigger);
-
-      BOOST_LOG(verbose) << "Rumble triggers: "sv << msg.id << " :: "sv << util::hex(data.left_trigger).to_string_view() << " :: "sv << util::hex(data.right_trigger).to_string_view();
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::set_motion_event_state) {
-      control_set_motion_event_t plaintext;
-      plaintext.header.type = packetTypes[IDX_SET_MOTION_EVENT];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      auto &data = msg.data.motion_event_state;
-
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.reportrate = util::endian::little(data.report_rate);
-      plaintext.type = data.motion_type;
-
-      BOOST_LOG(verbose) << "Motion event state: "sv << msg.id << " :: "sv << util::hex(data.report_rate).to_string_view() << " :: "sv << util::hex(data.motion_type).to_string_view();
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::set_rgb_led) {
-      control_set_rgb_led_t plaintext;
-      plaintext.header.type = packetTypes[IDX_SET_RGB_LED];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      auto &data = msg.data.rgb_led;
-
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.r = data.r;
-      plaintext.g = data.g;
-      plaintext.b = data.b;
-
-      BOOST_LOG(verbose) << "RGB: "sv << msg.id << " :: "sv << util::hex(data.r).to_string_view() << util::hex(data.g).to_string_view() << util::hex(data.b).to_string_view();
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::set_player_leds) {
-      control_set_player_leds_t plaintext;
-      plaintext.header.type = packetTypes[IDX_SET_PLAYER_LEDS];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      auto &data = msg.data.player_leds;
-
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.solid = data.solid;
-      plaintext.flashing = data.flashing;
-
-      BOOST_LOG(verbose) << "Player LEDs: "sv << msg.id << " :: solid "sv << util::hex(data.solid).to_string_view() << " :: flashing "sv << util::hex(data.flashing).to_string_view();
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else if (msg.type == platf::gamepad_feedback_e::set_adaptive_triggers) {
-      control_adaptive_triggers_t plaintext;
-      plaintext.header.type = packetTypes[IDX_SET_ADAPTIVE_TRIGGERS];
-      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
-
-      plaintext.id = util::endian::little(msg.id);
-      plaintext.event_flags = msg.data.adaptive_triggers.event_flags;
-      plaintext.type_left = msg.data.adaptive_triggers.type_left;
-      std::ranges::copy(msg.data.adaptive_triggers.left, plaintext.left.begin());
-      plaintext.type_right = msg.data.adaptive_triggers.type_right;
-      std::ranges::copy(msg.data.adaptive_triggers.right, plaintext.right.begin());
-
-      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-        encrypted_payload;
-
-      payload = encode_control(session, util::view(plaintext), encrypted_payload);
-    } else {
+    const bool known = pack_feedback(msg, [&](const auto &packet) {
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(packet)) + crypto::cipher::tag_size> encrypted;
+      payload = encode_control(session, util::view(packet), encrypted);
+    });
+    if (!known) {
       BOOST_LOG(error) << "Unknown gamepad feedback message type"sv;
       return -1;
     }
@@ -1383,16 +1373,21 @@ namespace stream {
     });
 
     server->map(local_update_channel_t::feedback, [](session_t *session, const std::string_view &payload) {
-      if (session->overlays && session->control.peer && session->control.peer->channelCount > local_update_channel_t::channel) {
-        const auto limit = local_payload_limit(session->control.peer);
-        const auto now = local_update_channel_t::clock::now();
-        if (session->overlays->accept(payload, now, limit) && !session->control.local_renderer && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
-          session->control.local_renderer = true;
-          const auto version = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()));
-          session->compact_av1.store(version >= 2 && session->config.monitor.videoFormat == 2, std::memory_order_relaxed);
-          BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit
-                          << " version=" << version;
-        }
+      if (!session->overlays || !session->control.peer || session->control.peer->channelCount <= local_update_channel_t::channel) {
+        return;
+      }
+      const auto limit = local_payload_limit(session->control.peer);
+      const auto now = local_update_channel_t::clock::now();
+      const auto *fields = reinterpret_cast<const unsigned char *>(payload.data());
+      if (!session->overlays->accept(payload, now, limit) || boost::endian::load_big_u32(fields + 4) != 1) {
+        return;
+      }
+      const auto version = boost::endian::load_big_u32(fields);
+      const bool hdr = version == 4 && boost::endian::load_big_u32(fields + 8) == 1;
+      if (session->control.renderer_hdr != hdr && session->overlays->prepare(now) != video::local_update_t::mode_e::off) {
+        session->control.renderer_hdr = hdr;
+        session->compact_av1.store(version >= 2 && session->config.monitor.videoFormat == 2, std::memory_order_relaxed);
+        BOOST_LOG(info) << "Moonbeam local renderer ready: control_payload_limit=" << limit << " version=" << version << " hdr=" << hdr;
       }
     });
 

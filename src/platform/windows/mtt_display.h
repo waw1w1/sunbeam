@@ -19,8 +19,21 @@ namespace platf::super_screen {
    */
   class mtt_display_t {
   public:
-    /** @brief Check for a supported device and Sunshine-owned settings. */
+    /**
+     * @brief Check for a supported device and Sunshine-owned settings.
+     *
+     * @return True when a compatible dedicated display can be configured.
+     */
     static bool available();
+
+    /**
+     * @brief Re-identify the connected, owned adapter after a device rebuild without changing any settings.
+     *
+     * @param adapter Receives the adapter LUID of the dedicated display.
+     * @param target Receives its target ID on that adapter.
+     * @return True if the owned virtual target was located.
+     */
+    static bool current_target(LUID &adapter, UINT32 &target);
 
     /**
      * @brief Publish a mode and wait for the dedicated Windows display target.

@@ -97,7 +97,12 @@ namespace audio {
       ++active_captures;
     }
 
-    /** @brief Remember only the preference of the final established capture to leave. */
+    /**
+     * @brief Remember only the preference of the final established capture to leave.
+     *
+     * @param mute Whether to mute the restored playback endpoint.
+     * @return True when the last active capture closes.
+     */
     bool capture_closed(bool mute) {
       if (--active_captures != 0) {
         return false;

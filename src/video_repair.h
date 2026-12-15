@@ -54,14 +54,30 @@ namespace stream {
       unsigned burst = 0;  ///< Maximum accumulated datagram credits.
     };
 
-    /** @brief Update the session RTT without blocking the control worker. */
+    /**
+     * @brief Update the session RTT without blocking the control worker.
+     *
+     * @param ms Control channel round-trip time in milliseconds.
+     */
     void rtt(unsigned ms) {
       if (ms && ms <= 1000) {
         round_trip.store(ms, std::memory_order_relaxed);
       }
     }
 
-    /** @brief Derive credits from actual frame cadence, negotiated rate, datagram size and congestion. */
+    /**
+     * @brief Derive credits from actual frame cadence, negotiated rate, datagram size and congestion.
+     *
+     * @param policy Current repair limits.
+     * @param fps Negotiated video frame rate.
+     * @param kbps Negotiated video bitrate in kilobits per second.
+     * @param bytes Nominal bytes per datagram.
+     * @param load Video and retransmission demand relative to the encoder target.
+     * @param busy Estimated congestion from zero to one.
+     * @param frame Current frame number.
+     * @param encoded Time the frame was encoded.
+     * @param idr Whether this is an IDR picture.
+     */
     void configure(live::repair_policy_t policy, double fps, int kbps, size_t bytes, double load, double busy, std::uint32_t frame, clock::time_point encoded, bool idr) {
       std::lock_guard lock {mutex};
       current = frame;
@@ -92,7 +108,13 @@ namespace stream {
       }
     }
 
-    /** @brief Retire abandoned frames. Escalate repeated advancing invalidations once per cooldown. */
+    /**
+     * @brief Retire abandoned frames. Escalate repeated advancing invalidations once per cooldown.
+     *
+     * @param frame Latest frame abandoned by the receiver.
+     * @param now Current sender time.
+     * @return True if consecutive failures warrant a new IDR.
+     */
     bool invalidate(std::uint32_t frame, clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock {mutex};
@@ -113,19 +135,37 @@ namespace stream {
       return true;
     }
 
-    /** @brief Check the fast path without taking a lock on legacy streams. */
+    /**
+     * @brief Check the fast path without taking a lock on legacy streams.
+     *
+     * @return True if the session accepts repair requests.
+     */
     bool enabled() const {
       return active.load(std::memory_order_acquire);
     }
 
-    /** @brief Cache an original datagram exactly as sent, including its optional encryption prefix. */
+    /**
+     * @brief Cache an original datagram exactly as sent, including its optional encryption prefix.
+     *
+     * @param seq Datagram sequence number.
+     * @param prefix Optional encryption prefix.
+     * @param data Transmitted payload without the prefix.
+     * @param now Original send time.
+     */
     void remember(std::uint16_t seq, std::string_view prefix, std::string_view data, clock::time_point now) {
       remember_batch(seq, 1, now, [&](size_t) {
         return std::pair {prefix, data};
       });
     }
 
-    /** @brief Publish a contiguous send batch under one lock, preserving per-datagram retry budgets and sequence wrap. */
+    /**
+     * @brief Publish a contiguous send batch under one lock, preserving per-datagram retry budgets and sequence wrap.
+     *
+     * @param first First datagram sequence number.
+     * @param count Number of datagrams to cache.
+     * @param now Original send time.
+     * @param packet Returns prefix and payload views for a zero-based batch index.
+     */
     template<class Packet>
     void remember_batch(std::uint16_t first, size_t count, clock::time_point now, Packet packet) {
       if (!enabled()) {
@@ -229,7 +269,12 @@ namespace stream {
       return true;
     }
 
-    /** @brief Wait for requests outside the capture and control threads, releasing the lock before I/O. */
+    /**
+     * @brief Wait for requests outside the capture and control threads, releasing the lock before I/O.
+     *
+     * @param stop Session cancellation token.
+     * @param send Sends the cached bytes and reports success.
+     */
     template<class Sender>
     void run(std::stop_token stop, Sender send) {
       std::unique_lock lock {mutex};
@@ -282,7 +327,11 @@ namespace stream {
       }
     }
 
-    /** @brief Read a consistent snapshot for the existing phone telemetry log. */
+    /**
+     * @brief Read a consistent snapshot for the existing phone telemetry log.
+     *
+     * @return Cumulative repair statistics for this stream.
+     */
     stats_t stats() const {
       std::lock_guard lock {mutex};
       return counters;

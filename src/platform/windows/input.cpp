@@ -755,62 +755,12 @@ namespace platf {
     raw->vigem->free_target(nr);
   }
 
-  /**
-   * @brief Converts the standard button flags into X360 format.
-   * @param gamepad_state The gamepad button/axis state sent from the client.
-   * @return XUSB_BUTTON flags.
-   */
-  static XUSB_BUTTON x360_buttons(const gamepad_state_t &gamepad_state) {
-    int buttons {};
-
-    auto flags = gamepad_state.buttonFlags;
-    if (flags & DPAD_UP) {
-      buttons |= XUSB_GAMEPAD_DPAD_UP;
-    }
-    if (flags & DPAD_DOWN) {
-      buttons |= XUSB_GAMEPAD_DPAD_DOWN;
-    }
-    if (flags & DPAD_LEFT) {
-      buttons |= XUSB_GAMEPAD_DPAD_LEFT;
-    }
-    if (flags & DPAD_RIGHT) {
-      buttons |= XUSB_GAMEPAD_DPAD_RIGHT;
-    }
-    if (flags & START) {
-      buttons |= XUSB_GAMEPAD_START;
-    }
-    if (flags & BACK) {
-      buttons |= XUSB_GAMEPAD_BACK;
-    }
-    if (flags & LEFT_STICK) {
-      buttons |= XUSB_GAMEPAD_LEFT_THUMB;
-    }
-    if (flags & RIGHT_STICK) {
-      buttons |= XUSB_GAMEPAD_RIGHT_THUMB;
-    }
-    if (flags & LEFT_BUTTON) {
-      buttons |= XUSB_GAMEPAD_LEFT_SHOULDER;
-    }
-    if (flags & RIGHT_BUTTON) {
-      buttons |= XUSB_GAMEPAD_RIGHT_SHOULDER;
-    }
-    if (flags & (HOME | MISC_BUTTON)) {
-      buttons |= XUSB_GAMEPAD_GUIDE;
-    }
-    if (flags & A) {
-      buttons |= XUSB_GAMEPAD_A;
-    }
-    if (flags & B) {
-      buttons |= XUSB_GAMEPAD_B;
-    }
-    if (flags & X) {
-      buttons |= XUSB_GAMEPAD_X;
-    }
-    if (flags & Y) {
-      buttons |= XUSB_GAMEPAD_Y;
-    }
-
-    return (XUSB_BUTTON) buttons;
+  std::uint16_t vigem::x360_buttons(const gamepad_state_t &state) {
+    // Moonlight uses XUSB positions for these flags. Exclude the reserved bit and extensions.
+    constexpr auto shared = DPAD_UP | DPAD_DOWN | DPAD_LEFT | DPAD_RIGHT | START | BACK |
+                            LEFT_STICK | RIGHT_STICK | LEFT_BUTTON | RIGHT_BUTTON | HOME | A | B | X | Y;
+    const auto guide = (state.buttonFlags & MISC_BUTTON) ? XUSB_GAMEPAD_GUIDE : 0;
+    return static_cast<std::uint16_t>((state.buttonFlags & shared) | guide);
   }
 
   /**
@@ -821,7 +771,7 @@ namespace platf {
   static void x360_update_state(gamepad_context_t &gamepad, const gamepad_state_t &gamepad_state) {
     auto &report = gamepad.report.x360;
 
-    report.wButtons = x360_buttons(gamepad_state);
+    report.wButtons = vigem::x360_buttons(gamepad_state);
     report.bLeftTrigger = gamepad_state.lt;
     report.bRightTrigger = gamepad_state.rt;
     report.sThumbLX = gamepad_state.lsX;
@@ -830,86 +780,39 @@ namespace platf {
     report.sThumbRY = gamepad_state.rsY;
   }
 
-  static DS4_DPAD_DIRECTIONS ds4_dpad(const gamepad_state_t &gamepad_state) {
-    if (auto flags = gamepad_state.buttonFlags; flags & DPAD_UP) {
-      if (flags & DPAD_RIGHT) {
-        return DS4_BUTTON_DPAD_NORTHEAST;
-      } else if (flags & DPAD_LEFT) {
-        return DS4_BUTTON_DPAD_NORTHWEST;
-      } else {
-        return DS4_BUTTON_DPAD_NORTH;
-      }
+  /**
+   * @brief Resolve the DS4 hat direction, preferring up over down and right over left.
+   * @param flags Moonlight button mask.
+   * @return One of the eight hat directions or the neutral value.
+   */
+  static DS4_DPAD_DIRECTIONS ds4_dpad(std::uint32_t flags) {
+    const bool right = flags & DPAD_RIGHT;
+    const bool left = flags & DPAD_LEFT;
+    if (flags & DPAD_UP) {
+      return right ? DS4_BUTTON_DPAD_NORTHEAST : left ? DS4_BUTTON_DPAD_NORTHWEST :
+                                                        DS4_BUTTON_DPAD_NORTH;
     }
-
-    else if (flags & DPAD_DOWN) {
-      if (flags & DPAD_RIGHT) {
-        return DS4_BUTTON_DPAD_SOUTHEAST;
-      } else if (flags & DPAD_LEFT) {
-        return DS4_BUTTON_DPAD_SOUTHWEST;
-      } else {
-        return DS4_BUTTON_DPAD_SOUTH;
-      }
+    if (flags & DPAD_DOWN) {
+      return right ? DS4_BUTTON_DPAD_SOUTHEAST : left ? DS4_BUTTON_DPAD_SOUTHWEST :
+                                                        DS4_BUTTON_DPAD_SOUTH;
     }
-
-    else if (flags & DPAD_RIGHT) {
-      return DS4_BUTTON_DPAD_EAST;
-    }
-
-    else if (flags & DPAD_LEFT) {
-      return DS4_BUTTON_DPAD_WEST;
-    }
-
-    return DS4_BUTTON_DPAD_NONE;
+    return right ? DS4_BUTTON_DPAD_EAST : left ? DS4_BUTTON_DPAD_WEST :
+                                                 DS4_BUTTON_DPAD_NONE;
   }
 
-  /**
-   * @brief Converts the standard button flags into DS4 format.
-   * @param gamepad_state The gamepad button/axis state sent from the client.
-   * @return DS4_BUTTONS flags.
-   */
-  static DS4_BUTTONS ds4_buttons(const gamepad_state_t &gamepad_state) {
-    int buttons {};
-
-    auto flags = gamepad_state.buttonFlags;
-    if (flags & LEFT_STICK) {
-      buttons |= DS4_BUTTON_THUMB_LEFT;
-    }
-    if (flags & RIGHT_STICK) {
-      buttons |= DS4_BUTTON_THUMB_RIGHT;
-    }
-    if (flags & LEFT_BUTTON) {
-      buttons |= DS4_BUTTON_SHOULDER_LEFT;
-    }
-    if (flags & RIGHT_BUTTON) {
-      buttons |= DS4_BUTTON_SHOULDER_RIGHT;
-    }
-    if (flags & START) {
-      buttons |= DS4_BUTTON_OPTIONS;
-    }
-    if (flags & BACK) {
-      buttons |= DS4_BUTTON_SHARE;
-    }
-    if (flags & A) {
-      buttons |= DS4_BUTTON_CROSS;
-    }
-    if (flags & B) {
-      buttons |= DS4_BUTTON_CIRCLE;
-    }
-    if (flags & X) {
-      buttons |= DS4_BUTTON_SQUARE;
-    }
-    if (flags & Y) {
-      buttons |= DS4_BUTTON_TRIANGLE;
-    }
-
-    if (gamepad_state.lt > 0) {
-      buttons |= DS4_BUTTON_TRIGGER_LEFT;
-    }
-    if (gamepad_state.rt > 0) {
-      buttons |= DS4_BUTTON_TRIGGER_RIGHT;
-    }
-
-    return (DS4_BUTTONS) buttons;
+  std::uint16_t vigem::ds4_buttons(const gamepad_state_t &state) {
+    const auto button = [flags = state.buttonFlags](std::uint32_t flag, DS4_BUTTONS target) {
+      return (flags & flag) ? target : 0;
+    };
+    return static_cast<std::uint16_t>(
+      ds4_dpad(state.buttonFlags) |
+      button(LEFT_STICK, DS4_BUTTON_THUMB_LEFT) | button(RIGHT_STICK, DS4_BUTTON_THUMB_RIGHT) |
+      button(LEFT_BUTTON, DS4_BUTTON_SHOULDER_LEFT) | button(RIGHT_BUTTON, DS4_BUTTON_SHOULDER_RIGHT) |
+      button(START, DS4_BUTTON_OPTIONS) | button(BACK, DS4_BUTTON_SHARE) |
+      button(A, DS4_BUTTON_CROSS) | button(B, DS4_BUTTON_CIRCLE) |
+      button(X, DS4_BUTTON_SQUARE) | button(Y, DS4_BUTTON_TRIANGLE) |
+      (state.lt ? DS4_BUTTON_TRIGGER_LEFT : 0) | (state.rt ? DS4_BUTTON_TRIGGER_RIGHT : 0)
+    );
   }
 
   static DS4_SPECIAL_BUTTONS ds4_special_buttons(const gamepad_state_t &gamepad_state) {
@@ -950,7 +853,7 @@ namespace platf {
   static void ds4_update_state(gamepad_context_t &gamepad, const gamepad_state_t &gamepad_state) {
     auto &report = gamepad.report.ds4.Report;
 
-    report.wButtons = static_cast<uint16_t>(ds4_buttons(gamepad_state)) | static_cast<uint16_t>(ds4_dpad(gamepad_state));
+    report.wButtons = vigem::ds4_buttons(gamepad_state);
     report.bSpecial = ds4_special_buttons(gamepad_state);
 
     report.bTriggerL = gamepad_state.lt;
@@ -1178,36 +1081,39 @@ namespace platf {
   }
 
   /**
+   * @brief Find the ViGEm controller that accepts touch, motion and battery updates.
+   * @param vigem Optional fallback backend after VirtualHID routing.
+   * @param index Global slot assigned to the controller.
+   * @return The live DS4 context, or nullptr for a missing or incompatible target.
+   */
+  static gamepad_context_t *ds4_for_event(vigem_t *vigem, int index) {
+    if (!vigem) {
+      return nullptr;
+    }
+    auto &pad = vigem->gamepads[index];
+    return pad.gp && vigem_target_get_type(pad.gp.get()) == DualShock4Wired ? &pad : nullptr;
+  }
+
+  /**
    * @brief Sends a gamepad touch event to the OS.
    * @param input The global input context.
    * @param touch The touch event.
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, touch.id.globalIndex)) {
+    auto *raw = input.get();
+    const int index = touch.id.globalIndex;
+    if (virtualhid::has_gamepad(raw->virtualhid, index)) {
       virtualhid::gamepad_touch(raw->virtualhid, touch);
       return;
     }
 
     auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
+    auto *gamepad = ds4_for_event(vigem, index);
+    if (!gamepad) {
       return;
     }
-
-    auto &gamepad = vigem->gamepads[touch.id.globalIndex];
-    if (!gamepad.gp) {
-      return;
-    }
-
-    // Touch is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
-      return;
-    }
-
-    if (vigem::update_touch(gamepad.report.ds4, gamepad.pointer_id_map, gamepad.available_pointers, touch)) {
-      ds4_update_ts_and_send(vigem, touch.id.globalIndex);
+    if (vigem::update_touch(gamepad->report.ds4, gamepad->pointer_id_map, gamepad->available_pointers, touch)) {
+      ds4_update_ts_and_send(vigem, index);
     }
   }
 
@@ -1217,31 +1123,20 @@ namespace platf {
    * @param motion The motion event.
    */
   void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, motion.id.globalIndex)) {
+    auto *raw = input.get();
+    const int index = motion.id.globalIndex;
+    if (virtualhid::has_gamepad(raw->virtualhid, index)) {
       virtualhid::gamepad_motion(raw->virtualhid, motion);
       return;
     }
 
     auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
+    auto *gamepad = ds4_for_event(vigem, index);
+    if (!gamepad) {
       return;
     }
-
-    auto &gamepad = vigem->gamepads[motion.id.globalIndex];
-    if (!gamepad.gp) {
-      return;
-    }
-
-    // Motion is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
-      return;
-    }
-
-    ds4_update_motion(gamepad, motion.motionType, motion.x, motion.y, motion.z);
-    ds4_update_ts_and_send(vigem, motion.id.globalIndex);
+    ds4_update_motion(*gamepad, motion.motionType, motion.x, motion.y, motion.z);
+    ds4_update_ts_and_send(vigem, index);
   }
 
   /**
@@ -1250,31 +1145,20 @@ namespace platf {
    * @param battery The battery event.
    */
   void gamepad_battery(input_t &input, const gamepad_battery_t &battery) {
-    auto raw = (input_raw_t *) input.get();
-    if (virtualhid::has_gamepad(raw->virtualhid, battery.id.globalIndex)) {
+    auto *raw = input.get();
+    const int index = battery.id.globalIndex;
+    if (virtualhid::has_gamepad(raw->virtualhid, index)) {
       virtualhid::gamepad_battery(raw->virtualhid, battery);
       return;
     }
 
     auto *vigem = raw->vigem.get();
-
-    // If there is no gamepad support
-    if (!vigem) {
+    auto *gamepad = ds4_for_event(vigem, index);
+    if (!gamepad) {
       return;
     }
-
-    auto &gamepad = vigem->gamepads[battery.id.globalIndex];
-    if (!gamepad.gp) {
-      return;
-    }
-
-    // Battery is only supported on DualShock 4 controllers
-    if (vigem_target_get_type(gamepad.gp.get()) != DualShock4Wired) {
-      return;
-    }
-
-    vigem::update_battery(gamepad.report.ds4, battery);
-    ds4_update_ts_and_send(vigem, battery.id.globalIndex);
+    vigem::update_battery(gamepad->report.ds4, battery);
+    ds4_update_ts_and_send(vigem, index);
   }
 
   void freeInput(input_raw_t *input) {

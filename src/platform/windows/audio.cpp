@@ -21,6 +21,7 @@
 #include <Audioclient.h>
 #include <avrt.h>
 #include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
 #include <newdev.h>
 #include <roapi.h>
@@ -28,6 +29,7 @@
 
 // local includes
 #include "audio_restore.h"
+#include "com_ptr.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -38,25 +40,6 @@
 // clang-format off
 #include "PolicyConfig.h"
 // clang-format on
-
-#ifdef DOXYGEN
-/**
- * @brief Property key for a device description.
- */
-extern const PROPERTYKEY PKEY_Device_DeviceDesc;
-/**
- * @brief Property key for a device friendly name.
- */
-extern const PROPERTYKEY PKEY_Device_FriendlyName;
-/**
- * @brief Property key for a device interface friendly name.
- */
-extern const PROPERTYKEY PKEY_DeviceInterface_FriendlyName;
-#else
-DEFINE_PROPERTYKEY(PKEY_Device_DeviceDesc, 0xa45c254e, 0xdf1c, 0x4efd, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0, 2);  // DEVPROP_TYPE_STRING
-DEFINE_PROPERTYKEY(PKEY_Device_FriendlyName, 0xa45c254e, 0xdf1c, 0x4efd, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0, 14);  // DEVPROP_TYPE_STRING
-DEFINE_PROPERTYKEY(PKEY_DeviceInterface_FriendlyName, 0x026e516e, 0xb814, 0x414b, 0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22, 2);
-#endif
 
 #if defined(__x86_64) || defined(__x86_64__) || defined(__amd64) || defined(__amd64__) || defined(_M_AMD64)
   #define STEAM_DRIVER_SUBDIR L"x64"
@@ -69,68 +52,27 @@ namespace {
   constexpr auto STEAM_AUDIO_DRIVER_PATH = L"%CommonProgramFiles(x86)%\\Steam\\drivers\\Windows10\\" STEAM_DRIVER_SUBDIR L"\\SteamStreamingSpeakers.inf";
 #endif
 
-  constexpr auto waveformat_mask_stereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-
-  constexpr auto waveformat_mask_surround51_with_backspeakers = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
-                                                                SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY |
-                                                                SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
-
-  constexpr auto waveformat_mask_surround51_with_sidespeakers = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
-                                                                SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY |
-                                                                SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
-
-  constexpr auto waveformat_mask_surround71 = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT |
-                                              SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY |
-                                              SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT |
-                                              SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
-
-  enum class sample_format_e {
-    f32,
-    s32,
-    s24in32,
-    s24,
-    s16,
-    _size,
+  /** @brief Precision and representation of a single WASAPI sample. */
+  struct sample_t {
+    WORD storage_bits;  ///< Container width in bits.
+    WORD valid_bits;  ///< Meaningful bits in the container.
+    bool floating_point = false;  ///< True for IEEE float, false for signed PCM.
   };
 
-  constexpr WAVEFORMATEXTENSIBLE create_waveformat(sample_format_e sample_format, WORD channel_count, DWORD channel_mask) {
-    WAVEFORMATEXTENSIBLE waveformat = {};
+  constexpr sample_t float32 {32, 32, true};  ///< Capture and preferred surround format.
 
-    switch (sample_format) {
-      default:
-      case sample_format_e::f32:
-        waveformat.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        waveformat.Format.wBitsPerSample = 32;
-        waveformat.Samples.wValidBitsPerSample = 32;
-        break;
-
-      case sample_format_e::s32:
-        waveformat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-        waveformat.Format.wBitsPerSample = 32;
-        waveformat.Samples.wValidBitsPerSample = 32;
-        break;
-
-      case sample_format_e::s24in32:
-        waveformat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-        waveformat.Format.wBitsPerSample = 32;
-        waveformat.Samples.wValidBitsPerSample = 24;
-        break;
-
-      case sample_format_e::s24:
-        waveformat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-        waveformat.Format.wBitsPerSample = 24;
-        waveformat.Samples.wValidBitsPerSample = 24;
-        break;
-
-      case sample_format_e::s16:
-        waveformat.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
-        waveformat.Format.wBitsPerSample = 16;
-        waveformat.Samples.wValidBitsPerSample = 16;
-        break;
-    }
-
-    static_assert(std::to_underlying(sample_format_e::_size) == 5, "Unrecognized sample_format_e");
-
+  /**
+   * @brief Build one extensible WASAPI format at the stream sample rate.
+   * @param sample Representation of each channel sample.
+   * @param channel_count Channels per interleaved frame.
+   * @param channel_mask Windows speaker positions in the frame.
+   * @return Format with sample precision, block alignment and throughput.
+   */
+  constexpr WAVEFORMATEXTENSIBLE create_waveformat(sample_t sample, WORD channel_count, DWORD channel_mask) {
+    WAVEFORMATEXTENSIBLE waveformat {};
+    waveformat.SubFormat = sample.floating_point ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
+    waveformat.Format.wBitsPerSample = sample.storage_bits;
+    waveformat.Samples.wValidBitsPerSample = sample.valid_bits;
     waveformat.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     waveformat.Format.nChannels = channel_count;
     waveformat.Format.nSamplesPerSec = SAMPLE_RATE;
@@ -147,52 +89,32 @@ namespace {
   using virtual_sink_waveformats_t = std::vector<WAVEFORMATEXTENSIBLE>;
 
   /**
-   * @brief Build supported waveformats in preference order for an N-channel virtual audio device.
-   * @tparam channel_count Number of virtual audio channels
-   * @returns std::vector<WAVEFORMATEXTENSIBLE>
-   * @note The list of virtual formats returned are sorted in preference order and the first valid
-   *       format will be used. All bits-per-sample options are listed because we try to match
-   *       this to the default audio device. See also: set_format() below.
+   * @brief List virtual speaker formats in negotiation order.
+   * @param channel_count Supported stereo, 5.1 or 7.1 speaker count.
+   * @return Preferred formats, or an empty list for an unsupported layout.
    */
-  template<WORD channel_count>
-  virtual_sink_waveformats_t create_virtual_sink_waveformats() {
-    using enum sample_format_e;
-    if constexpr (channel_count == 2) {
-      auto channel_mask = waveformat_mask_stereo;
-      // The 32-bit formats are a lower priority for stereo because using one will disable Dolby/DTS
-      // spatial audio mode if the user enabled it on the Steam speaker.
-      return {
-        create_waveformat(s24in32, channel_count, channel_mask),
-        create_waveformat(s24, channel_count, channel_mask),
-        create_waveformat(s16, channel_count, channel_mask),
-        create_waveformat(f32, channel_count, channel_mask),
-        create_waveformat(s32, channel_count, channel_mask),
-      };
-    } else if (channel_count == 6) {
-      auto channel_mask1 = waveformat_mask_surround51_with_backspeakers;
-      auto channel_mask2 = waveformat_mask_surround51_with_sidespeakers;
-      return {
-        create_waveformat(f32, channel_count, channel_mask1),
-        create_waveformat(f32, channel_count, channel_mask2),
-        create_waveformat(s32, channel_count, channel_mask1),
-        create_waveformat(s32, channel_count, channel_mask2),
-        create_waveformat(s24in32, channel_count, channel_mask1),
-        create_waveformat(s24in32, channel_count, channel_mask2),
-        create_waveformat(s24, channel_count, channel_mask1),
-        create_waveformat(s24, channel_count, channel_mask2),
-        create_waveformat(s16, channel_count, channel_mask1),
-        create_waveformat(s16, channel_count, channel_mask2),
-      };
-    } else if (channel_count == 8) {
-      auto channel_mask = waveformat_mask_surround71;
-      return {
-        create_waveformat(f32, channel_count, channel_mask),
-        create_waveformat(s32, channel_count, channel_mask),
-        create_waveformat(s24in32, channel_count, channel_mask),
-        create_waveformat(s24, channel_count, channel_mask),
-        create_waveformat(s16, channel_count, channel_mask),
-      };
+  virtual_sink_waveformats_t create_virtual_sink_waveformats(WORD channel_count) {
+    constexpr sample_t s32 {32, 32}, s24in32 {32, 24}, s24 {24, 24}, s16 {16, 16};
+    // Prefer 24-bit or 16-bit stereo to preserve spatial audio on Steam speakers.
+    constexpr std::array stereo {s24in32, s24, s16, float32, s32};
+    constexpr std::array surround {float32, s32, s24in32, s24, s16};
+
+    if (channel_count != 2 && channel_count != 6 && channel_count != 8) {
+      return {};
     }
+    const auto mask = channel_count == 2 ? KSAUDIO_SPEAKER_STEREO :
+                      channel_count == 6 ? KSAUDIO_SPEAKER_5POINT1 :
+                                           KSAUDIO_SPEAKER_7POINT1_SURROUND;
+    virtual_sink_waveformats_t result;
+    result.reserve(surround.size() * (channel_count == 6 ? 2 : 1));
+    for (const auto sample : channel_count == 2 ? stereo : surround) {
+      result.push_back(create_waveformat(sample, channel_count, mask));
+      if (channel_count == 6) {
+        // For each precision, try rear speakers before side speakers.
+        result.push_back(create_waveformat(sample, channel_count, KSAUDIO_SPEAKER_5POINT1_SURROUND));
+      }
+    }
+    return result;
   }
 
   std::string waveformat_to_pretty_string(const WAVEFORMATEXTENSIBLE &waveformat) {
@@ -203,19 +125,19 @@ namespace {
     result += std::format("{} {} ", static_cast<int>(waveformat.Samples.wValidBitsPerSample), static_cast<int>(waveformat.Format.nSamplesPerSec));
 
     switch (waveformat.dwChannelMask) {
-      case waveformat_mask_stereo:
+      case KSAUDIO_SPEAKER_STEREO:
         result += "2.0";
         break;
 
-      case waveformat_mask_surround51_with_backspeakers:
+      case KSAUDIO_SPEAKER_5POINT1:
         result += "5.1";
         break;
 
-      case waveformat_mask_surround51_with_sidespeakers:
+      case KSAUDIO_SPEAKER_5POINT1_SURROUND:
         result += "5.1 (sidespeakers)";
         break;
 
-      case waveformat_mask_surround71:
+      case KSAUDIO_SPEAKER_7POINT1_SURROUND:
         result += "7.1";
         break;
 
@@ -232,66 +154,16 @@ namespace {
 using namespace std::literals;
 
 namespace platf::audio {
-  /**
-   * @brief Release the COM or platform reference owned by the pointer.
-   *
-   * @param p Pointer passed to the deleter or conversion helper.
-   */
-  template<class T>
-  void Release(T *p) {
-    p->Release();
-  }
-
-  /**
-   * @brief Free memory allocated by COM task APIs.
-   *
-   * @param p Pointer passed to the deleter or conversion helper.
-   */
-  template<class T>
-  void co_task_free(T *p) {
-    CoTaskMemFree((LPVOID) p);
-  }
-
-  /**
-   * @brief COM device enumerator pointer for WASAPI endpoint discovery.
-   */
-  using device_enum_t = util::safe_ptr<IMMDeviceEnumerator, &Release<IMMDeviceEnumerator>>;
-  /**
-   * @brief COM pointer to a Windows audio endpoint device.
-   */
-  using device_t = util::safe_ptr<IMMDevice, &Release<IMMDevice>>;
-  /**
-   * @brief COM pointer to a collection of Windows audio endpoint devices.
-   */
-  using collection_t = util::safe_ptr<IMMDeviceCollection, &Release<IMMDeviceCollection>>;
-  /**
-   * @brief COM pointer to the WASAPI audio client interface.
-   */
-  using audio_client_t = util::safe_ptr<IAudioClient, &Release<IAudioClient>>;
-  /**
-   * @brief COM pointer to the WASAPI capture client interface.
-   */
-  using audio_capture_t = util::safe_ptr<IAudioCaptureClient, &Release<IAudioCaptureClient>>;
-  /**
-   * @brief CoTaskMem-allocated WAVEFORMATEX pointer.
-   */
-  using wave_format_t = util::safe_ptr<WAVEFORMATEX, &co_task_free<WAVEFORMATEX>>;
-  /**
-   * @brief CoTaskMem-allocated wide string pointer.
-   */
-  using wstring_t = util::safe_ptr<WCHAR, &co_task_free<WCHAR>>;
-  /**
-   * @brief Windows HANDLE wrapper closed with `CloseHandle`.
-   */
-  using handle_t = util::safe_ptr_v2<void, BOOL, &CloseHandle>;
-  /**
-   * @brief COM pointer to the Windows policy configuration interface.
-   */
-  using policy_t = util::safe_ptr<IPolicyConfig, &Release<IPolicyConfig>>;
-  /**
-   * @brief COM pointer to a Windows property store.
-   */
-  using prop_t = util::safe_ptr<IPropertyStore, &Release<IPropertyStore>>;
+  using device_enum_t = com_ptr_t<IMMDeviceEnumerator>;  ///< WASAPI endpoint enumerator.
+  using device_t = com_ptr_t<IMMDevice>;  ///< Audio endpoint.
+  using collection_t = com_ptr_t<IMMDeviceCollection>;  ///< Audio endpoint collection.
+  using audio_client_t = com_ptr_t<IAudioClient>;  ///< WASAPI audio client.
+  using audio_capture_t = com_ptr_t<IAudioCaptureClient>;  ///< WASAPI capture client.
+  using wave_format_t = task_ptr_t<WAVEFORMATEX>;  ///< Mix format descriptor.
+  using wstring_t = task_ptr_t<WCHAR>;  ///< Endpoint ID.
+  using handle_t = util::safe_ptr_v2<void, BOOL, &CloseHandle>;  ///< Event handle.
+  using policy_t = com_ptr_t<IPolicyConfig>;  ///< Endpoint policy configuration.
+  using prop_t = com_ptr_t<IPropertyStore>;  ///< Endpoint property store.
 
   /**
    * @brief Initializes COM for the current thread and uninitializes it on exit.
@@ -305,22 +177,6 @@ namespace platf::audio {
     ~co_init_t() override {
       CoUninitialize();
     }
-  };
-
-  /**
-   * @brief RAII wrapper that initializes and clears a Windows PROPVARIANT.
-   */
-  class prop_var_t {
-  public:
-    prop_var_t() {
-      PropVariantInit(&prop);
-    }
-
-    ~prop_var_t() {
-      PropVariantClear(&prop);
-    }
-
-    PROPVARIANT prop;  ///< Variant value returned by Windows property-store queries.
   };
 
   /**
@@ -340,20 +196,20 @@ namespace platf::audio {
     format_t {
       2,
       "Stereo",
-      waveformat_mask_stereo,
-      create_virtual_sink_waveformats<2>(),
+      KSAUDIO_SPEAKER_STEREO,
+      create_virtual_sink_waveformats(2),
     },
     format_t {
       6,
       "Surround 5.1",
-      waveformat_mask_surround51_with_backspeakers,
-      create_virtual_sink_waveformats<6>(),
+      KSAUDIO_SPEAKER_5POINT1,
+      create_virtual_sink_waveformats(6),
     },
     format_t {
       8,
       "Surround 7.1",
-      waveformat_mask_surround71,
-      create_virtual_sink_waveformats<8>(),
+      KSAUDIO_SPEAKER_7POINT1_SURROUND,
+      create_virtual_sink_waveformats(8),
     },
   };
 
@@ -380,7 +236,7 @@ namespace platf::audio {
     }
 
     WAVEFORMATEXTENSIBLE capture_waveformat =
-      create_waveformat(sample_format_e::f32, format.channel_count, format.capture_waveformat_channel_mask);
+      create_waveformat(float32, format.channel_count, format.capture_waveformat_channel_mask);
 
     {
       wave_format_t mixer_waveformat;
@@ -1242,7 +1098,13 @@ namespace platf::audio {
       return success ? 0 : -1;
     }
 
-    /** @brief Read the endpoint ID for one Windows playback or recording role. */
+    /**
+     * @brief Read the endpoint ID for one Windows playback or recording role.
+     *
+     * @param role Windows audio role index.
+     * @param flow Playback or recording direction.
+     * @return Default endpoint ID, or an empty string on failure.
+     */
     std::wstring role_id(size_t role, EDataFlow flow = eRender) {
       device_t device;
       wstring_t id;
@@ -1252,7 +1114,13 @@ namespace platf::audio {
       return {};
     }
 
-    /** @brief Assign one playback or recording role without changing endpoint visibility or volume. */
+    /**
+     * @brief Assign one playback or recording role without changing endpoint visibility or volume.
+     *
+     * @param role Windows audio role index.
+     * @param id Endpoint ID to assign.
+     * @return True if Windows accepted the new default.
+     */
     bool set_role(size_t role, const std::wstring &id) {
       auto status = policy->SetDefaultEndpoint(id.c_str(), static_cast<ERole>(role));
       if (FAILED(status)) {
@@ -1261,7 +1129,12 @@ namespace platf::audio {
       return SUCCEEDED(status);
     }
 
-    /** @brief Finish routing before applying the last session's endpoint mute preference. */
+    /**
+     * @brief Finish routing before applying the last session's endpoint mute preference.
+     *
+     * @param mute Whether to mute the restored playback endpoint.
+     * @return True if all owned routes were released, regardless of mute success.
+     */
     bool finish(bool mute) {
       assigned_sink.clear();
       if (!routes.restore([this](auto role) {
@@ -1274,7 +1147,7 @@ namespace platf::audio {
       }
       if (mute && !config::audio.external_audio) {
         auto device = default_device(device_enum);
-        util::safe_ptr<IAudioEndpointVolume, &Release<IAudioEndpointVolume>> volume;
+        com_ptr_t<IAudioEndpointVolume> volume;
         if (!device || FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **) &volume)) || FAILED(volume->SetMute(TRUE, nullptr))) {
           BOOST_LOG(warning) << "Couldn't mute the default host playback endpoint";
         }
@@ -1598,16 +1471,16 @@ namespace platf::audio {
      * @return Preferred waveformats, or an empty list for unsupported channel counts.
      */
     std::vector<WAVEFORMATEXTENSIBLE> virtual_sink_waveformats(WORD channel_count) {
-      switch (channel_count) {
-        case 2:
-          return create_virtual_sink_waveformats<2>();
-        case 6:
-          return create_virtual_sink_waveformats<6>();
-        case 8:
-          return create_virtual_sink_waveformats<8>();
-        default:
-          return {};
-      }
+      return create_virtual_sink_waveformats(channel_count);
+    }
+
+    /**
+     * @brief Describe a negotiated format without opening an audio endpoint.
+     * @param format Format returned by the virtual speaker negotiation.
+     * @return Production log label for this precision and speaker layout.
+     */
+    std::string describe_waveformat(const WAVEFORMATEXTENSIBLE &format) {
+      return waveformat_to_pretty_string(format);
     }
 
     /**

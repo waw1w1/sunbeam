@@ -471,18 +471,19 @@ namespace video {
     const std::unique_ptr<const encoder_platform_formats_t> platform_formats;  ///< Platform-specific memory and pixel formats accepted by the encoder.
 
     /**
-     * @brief Codec capabilities for AV1, HEVC, or H.264.
+     * @brief Options for one codec. Unspecified groups are empty until configured.
+     * Each codec starts with no capabilities and is probed independently.
      */
     struct codec_t {
-      std::vector<option_t> common_options;  ///< Options applied to every encode mode for this codec.
-      std::vector<option_t> sdr_options;  ///< Options applied to SDR 4:2:0 streams.
-      std::vector<option_t> hdr_options;  ///< Options applied to HDR 4:2:0 streams.
-      std::vector<option_t> sdr444_options;  ///< Options applied to SDR 4:4:4 streams.
-      std::vector<option_t> hdr444_options;  ///< Options applied to HDR 4:4:4 streams.
-      std::vector<option_t> fallback_options;  ///< Options used when the preferred mode cannot be selected.
+      std::vector<option_t> common_options {};  ///< Options applied to every encode mode for this codec.
+      std::vector<option_t> sdr_options {};  ///< Options applied to SDR 4:2:0 streams.
+      std::vector<option_t> hdr_options {};  ///< Options applied to HDR 4:2:0 streams.
+      std::vector<option_t> sdr444_options {};  ///< Options applied to SDR 4:4:4 streams.
+      std::vector<option_t> hdr444_options {};  ///< Options applied to HDR 4:4:4 streams.
+      std::vector<option_t> fallback_options {};  ///< Options used when the preferred mode cannot be selected.
 
-      std::string name;  ///< Codec name passed to the encoder backend.
-      std::bitset<MAX_FLAGS> capabilities;  ///< Capability flags supported by this codec on the encoder.
+      std::string name {};  ///< Codec name passed to the encoder backend.
+      std::bitset<MAX_FLAGS> capabilities {};  ///< Capability flags supported by this codec on the encoder.
 
       /**
        * @brief Test whether a codec capability is enabled.
@@ -502,6 +503,34 @@ namespace video {
        */
       std::bitset<MAX_FLAGS>::reference operator[](flag_e flag) {
         return capabilities[(std::size_t) flag];
+      }
+
+      /**
+       * @brief Check the requested HEVC or AV1 profile on a selected encoder.
+       * @param mode Configured codec mode. Mode 5 accepts either 10-bit layout.
+       * @return True for automatic or disabled modes, or when the requested profile passed.
+       */
+      bool supports_mode(int mode) const {
+        switch (mode) {
+          case 2:
+            return capabilities[PASSED];
+          case 3:
+            return capabilities[DYNAMIC_RANGE];
+          case 4:
+            return capabilities[DYNAMIC_RANGE_YUV444];
+          case 5:
+            return capabilities[DYNAMIC_RANGE] || capabilities[DYNAMIC_RANGE_YUV444];
+          default:
+            return true;
+        }
+      }
+
+      /**
+       * @brief Resolve automatic mode from the base probe and both 10-bit layouts.
+       * @return 1 if disabled, otherwise 2 plus one for 4:2:0 and two for 4:4:4.
+       */
+      int automatic_mode() const {
+        return capabilities[PASSED] ? 2 + capabilities[DYNAMIC_RANGE] + 2 * capabilities[DYNAMIC_RANGE_YUV444] : 1;
       }
     };
 

@@ -13,6 +13,7 @@
   #include <cstdlib>
   #include <cstring>
   #include <functional>
+  #include <string>
   #include <tuple>
   #include <type_traits>
   #include <vector>
@@ -29,10 +30,13 @@
   #include "src/config.h"
   #include "src/platform/common.h"
   #include "src/platform/windows/audio_restore.h"
+  #include "src/platform/windows/com_ptr.h"
   #include "src/platform/windows/stream_assist.h"
 
 namespace platf::audio::tests {
   std::vector<WAVEFORMATEXTENSIBLE> virtual_sink_waveformats(WORD channel_count);
+  /** @brief Get the production label for a virtual speaker format. */
+  std::string describe_waveformat(const WAVEFORMATEXTENSIBLE &format);
   int initialize_audio_control(const std::function<std::remove_pointer_t<decltype(&CoCreateInstance)>> &create_instance);
   std::optional<sink_t> configured_sink_info();
   bool finish_test_capture(IMMDeviceEnumerator *enumerator, bool mute);
@@ -429,6 +433,53 @@ namespace {
   };
 }  // namespace
 
+TEST(WindowsAudioTest, EndpointResourcesReleaseExactlyOneReferenceAfterMove) {
+  struct reference_t final: IUnknown {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override {
+      return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return ++references;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+      return --references;
+    }
+
+    ULONG references = 1;
+  } endpoint;
+
+  static_assert(!std::is_copy_constructible_v<platf::prop_var_t>);
+  {
+    platf::com_ptr_t<IUnknown> reference {&endpoint};
+    auto owner = std::move(reference);
+    EXPECT_EQ(reference.get(), nullptr);
+    EXPECT_EQ(owner.get(), &endpoint);
+    platf::prop_var_t property;
+    ASSERT_EQ(property.prop.vt, VT_EMPTY);
+    property.prop.vt = VT_UNKNOWN;
+    property.prop.punkVal = owner.release();
+    EXPECT_EQ(endpoint.references, 1U);
+  }
+  EXPECT_EQ(endpoint.references, 0U);
+
+  endpoint.AddRef();
+  {
+    platf::com_ptr_t<IUnknown> reference {&endpoint};
+    auto owner = std::move(reference);
+    EXPECT_EQ(owner.get(), &endpoint);
+  }
+  EXPECT_EQ(endpoint.references, 0U);
+
+  platf::task_ptr_t<WCHAR> id {static_cast<WCHAR *>(CoTaskMemAlloc(sizeof(WCHAR)))};
+  ASSERT_NE(id.get(), nullptr);
+  *id = L'X';
+  auto moved = std::move(id);
+  EXPECT_EQ(id.get(), nullptr);
+  EXPECT_EQ(*moved, L'X');
+}
+
 TEST(WindowsAudioTest, PreservesVirtualSpeakerFormatPreferenceAndChannelMasks) {
   constexpr DWORD stereo_mask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
   constexpr DWORD surround_back_mask = stereo_mask | SPEAKER_FRONT_CENTER | SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
@@ -462,14 +513,26 @@ TEST(WindowsAudioTest, PreservesVirtualSpeakerFormatPreferenceAndChannelMasks) {
       EXPECT_EQ(format.Format.wBitsPerSample, storage_bits);
       EXPECT_EQ(format.Samples.wValidBitsPerSample, valid_bits);
       EXPECT_EQ(format.SubFormat.Data1, subformat);
+      EXPECT_TRUE(IsEqualGUID(format.SubFormat, subformat == WAVE_FORMAT_PCM ? KSDATAFORMAT_SUBTYPE_PCM : KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
+      EXPECT_EQ(format.Format.cbSize, sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX));
       EXPECT_EQ(format.Format.nBlockAlign, channels * storage_bits / 8);
       EXPECT_EQ(format.Format.nAvgBytesPerSec, 48000 * format.Format.nBlockAlign);
+      const auto layout = channels == 2 ? "2.0" : channels == 8 ? "7.1" :
+                                                i % 2           ? "5.1 (sidespeakers)" :
+                                                                  "5.1";
+      const std::string tag = subformat == WAVE_FORMAT_PCM ? "S" : "F";
+      EXPECT_EQ(platf::audio::tests::describe_waveformat(format), tag + std::to_string(valid_bits) + " 48000 " + layout);
       EXPECT_EQ(format.dwChannelMask, channels == 2 ? stereo_mask : channels == 8 ? surround71_mask :
                                                                   i % 2 == 0      ? surround_back_mask :
                                                                                     surround_side_mask);
     }
   }
-  EXPECT_TRUE(platf::audio::tests::virtual_sink_waveformats(4).empty());
+  WAVEFORMATEXTENSIBLE unknown {};
+  unknown.Format.nChannels = 4;
+  EXPECT_EQ(platf::audio::tests::describe_waveformat(unknown), "UNKNOWN0 0 4 channels (unrecognized)");
+  for (WORD count : {0, 1, 3, 4, 5, 7, 9, 65535}) {
+    EXPECT_TRUE(platf::audio::tests::virtual_sink_waveformats(count).empty());
+  }
 }
 
 TEST(WindowsAudioTest, AssignedSinkTakesPriorityOverConfiguredSink) {

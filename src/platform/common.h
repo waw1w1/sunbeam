@@ -816,6 +816,17 @@ namespace platf {
     }
 
     /**
+     * @brief Whether a probe can allocate another dummy frame without reopening this capture device.
+     *
+     * @return True if the capture device can safely serve another probe.
+     */
+    virtual bool can_reuse_for_probe() {
+      return false;
+    }
+
+    std::optional<bool> super_screen_hdr;  ///< Virtual capture may send HDR only after desktop and capture checks. Unset for normal displays.
+
+    /**
      * @brief Report whether the active display mode is HDR.
      *
      * @return True when the active display mode is HDR.

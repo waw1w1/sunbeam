@@ -1,11 +1,11 @@
-import { flushPromises } from '@vue/test-utils'
+import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src_assets/common/assets/web/locale', () => ({ default: vi.fn() }))
-vi.mock('bootstrap/dist/js/bootstrap', () => ({}))
 
 import createI18n from '../../src_assets/common/assets/web/locale'
 import { initApp } from '../../src_assets/common/assets/web/init'
+import Navbar from '../../src_assets/common/assets/web/Navbar.vue'
 
 /**
  * @brief Create application spies for initialization tests.
@@ -22,6 +22,59 @@ beforeEach(() => {
 })
 
 afterEach(() => vi.restoreAllMocks())
+
+it('keeps the main links and theme buttons in display order with their icons and labels', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn() }))
+  localStorage.setItem('theme', 'rose-pine')
+  const wrapper = mount(Navbar, {
+    attachTo: document.body,
+    global: { mocks: { $t: key => key }, stubs: { RouterLink: RouterLinkStub, Notification: true } },
+  })
+  try {
+    const links = wrapper.get('.navbar-nav').findAllComponents(RouterLinkStub)
+    expect(links.map(link => link.props('to'))).toEqual(['/', '/pin', '/apps', '/featured', '/config', '/troubleshooting'])
+    expect(links.map(link => link.text())).toEqual(['navbar.home', 'navbar.pin', 'navbar.applications',
+      'navbar.featured', 'navbar.configuration', 'navbar.troubleshoot'])
+    const toggle = wrapper.get('.navbar-toggler')
+    const nav = wrapper.get('#navbarSupportedContent')
+    await toggle.trigger('click')
+    await vi.waitFor(() => expect(nav.classes()).toContain('show'))
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    const account = wrapper.get('#navbarUserMenu')
+    const theme = wrapper.get('#bd-theme')
+    await account.trigger('click')
+    expect(account.attributes('aria-expanded')).toBe('true')
+    await theme.trigger('click')
+    expect(account.attributes('aria-expanded')).toBe('false')
+    expect(theme.attributes('aria-expanded')).toBe('true')
+    await theme.trigger('click')
+    await toggle.trigger('click')
+    await vi.waitFor(() => expect(nav.classes()).toContain('collapse'))
+    expect(nav.classes()).not.toContain('show')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    const themes = wrapper.findAll('.theme-menu-group button')
+    expect(themes.map(button => button.attributes('data-bs-theme-value'))).toEqual([
+      'dark', 'dracula', 'mocha', 'ember', 'rose-pine', 'moonlight', 'slate', 'midnight', 'nord',
+      'light', 'alucard', 'latte', 'ember-light', 'rose-pine-dawn', 'sunshine', 'indigo', 'ocean',
+      'forest', 'rose', 'lavender', 'monochrome',
+    ])
+    expect(wrapper.get('.theme-menu-group .active').text()).toBe('navbar.theme_rose_pine')
+    for (const button of themes) {
+      const id = button.attributes('data-bs-theme-value')
+      expect(button.text()).toBe('navbar.theme_' + id.replaceAll('-', '_'))
+      await button.trigger('click')
+      expect(localStorage.getItem('theme')).toBe(id)
+      expect(button.attributes('aria-pressed')).toBe('true')
+      expect(wrapper.get('.theme-icon-active svg').html()).toBe(button.get('svg').html())
+    }
+  } finally {
+    wrapper.unmount()
+    localStorage.removeItem('theme')
+    delete document.documentElement.dataset.theme
+    delete document.documentElement.dataset.bsTheme
+    vi.unstubAllGlobals()
+  }
+})
 
 describe('initApp', () => {
   it('waits for the locale before installing and mounting the application', async () => {

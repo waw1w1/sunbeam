@@ -10,10 +10,13 @@
 #include <bit>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -403,6 +406,62 @@ namespace util {
     }
   }
 
+  namespace detail {
+    /**
+     * @brief Write two uppercase hexadecimal digits per byte.
+     *
+     * @param first Beginning of the byte range.
+     * @param last End of the byte range.
+     * @param rev Preserve input order when true, otherwise start at the last byte.
+     * @param out Destination with room for twice the input size.
+     */
+    template<class It>
+    void write_hex(It first, It last, bool rev, char *out) {
+      constexpr char digits[] = "0123456789ABCDEF";
+      while (first != last) {
+        const auto byte = static_cast<std::uint8_t>(rev ? *first++ : *--last);
+        *out++ = digits[byte >> 4];
+        *out++ = digits[byte & 0xf];
+      }
+    }
+
+    /**
+     * @brief Preserve the legacy decoder's acceptance of letters beyond F.
+     * @param ch Input character.
+     * @return Whether the character counts towards the decoded length.
+     */
+    constexpr bool is_hex_input(char ch) {
+      return ('0' <= ch && ch <= '9') || ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z');
+    }
+
+    /**
+     * @brief Read low-order bytes first, ignoring separators and padding missing digits with zero.
+     * @param text Hexadecimal input.
+     * @param out Destination whose length determines padding and truncation.
+     * @param rev Reverse the decoded bytes after padding.
+     */
+    inline void read_hex(std::string_view text, std::span<std::byte> out, bool rev) {
+      const auto digit = [&text]() {
+        while (!text.empty()) {
+          const char ch = text.back();
+          text.remove_suffix(1);
+          if (is_hex_input(ch)) {
+            return static_cast<std::byte>(ch <= '9' ? ch - '0' : (ch | 0x20) - 'a' + 10);
+          }
+        }
+        return std::byte {0};
+      };
+
+      for (auto &byte : out) {
+        const auto low = digit();
+        byte = (digit() << 4) | low;
+      }
+      if (rev) {
+        std::ranges::reverse(out);
+      }
+    }
+  }  // namespace detail
+
   /**
    * @brief Formatter that exposes a value's bytes as hexadecimal text.
    */
@@ -415,25 +474,6 @@ namespace util {
     using elem_type = T;
 
   private:
-    const std::array<char, 16> _bits {
-      '0',
-      '1',
-      '2',
-      '3',
-      '4',
-      '5',
-      '6',
-      '7',
-      '8',
-      '9',
-      'A',
-      'B',
-      'C',
-      'D',
-      'E',
-      'F'
-    };
-
     std::array<char, sizeof(elem_type) * 2> _hex;  ///< Formatted hexadecimal characters.
 
   public:
@@ -441,22 +481,11 @@ namespace util {
      * @brief Format the supplied object's byte representation as hexadecimal text.
      *
      * @param elem Element value being serialized as bytes.
-     * @param rev Whether bytes should be emitted in reverse order.
+     * @param rev Preserve input byte order when true, otherwise reverse it.
      */
     Hex(const elem_type &elem, bool rev) {
-      if (!rev) {
-        const auto *data = reinterpret_cast<const std::byte *>(&elem) + sizeof(elem_type) - 1;
-        for (auto it = begin(); it < cend();) {
-          *it++ = _bits[std::to_integer<unsigned>(*data) / 16];
-          *it++ = _bits[std::to_integer<unsigned>(*data--) % 16];
-        }
-      } else {
-        const auto *data = reinterpret_cast<const std::byte *>(&elem);
-        for (auto it = begin(); it < cend();) {
-          *it++ = _bits[std::to_integer<unsigned>(*data) / 16];
-          *it++ = _bits[std::to_integer<unsigned>(*data++) % 16];
-        }
-      }
+      const auto *data = reinterpret_cast<const std::byte *>(&elem);
+      detail::write_hex(data, data + sizeof(elem_type), rev, begin());
     }
 
     /**
@@ -536,7 +565,7 @@ namespace util {
    * @brief Serialize an element as hexadecimal text.
    *
    * @param elem Element value being serialized as bytes.
-   * @param rev Whether bytes should be emitted in reverse order.
+   * @param rev Preserve input byte order when true, otherwise reverse it.
    * @return Lightweight hexadecimal formatter for the input object.
    */
   template<class T>
@@ -560,60 +589,21 @@ namespace util {
    *
    * @param begin Iterator or pointer marking the start of the input range.
    * @param end Iterator or pointer marking the end of the input range.
-   * @param rev Whether bytes should be emitted in reverse order.
+   * @param rev Preserve input byte order when true, otherwise reverse it.
    * @return Hexadecimal string for the byte range.
    */
   template<class It>
   std::string hex_vec(It begin, It end, bool rev = false) {
-    auto str_size = 2 * std::distance(begin, end);
-
-    std::string hex;
-    hex.resize(str_size);
-
-    if (begin == end) {
-      return hex;
-    }
-
-    const std::array<char, 16> _bits {
-      '0',
-      '1',
-      '2',
-      '3',
-      '4',
-      '5',
-      '6',
-      '7',
-      '8',
-      '9',
-      'A',
-      'B',
-      'C',
-      'D',
-      'E',
-      'F'
-    };
-
-    if (rev) {
-      for (auto it = std::begin(hex); it < std::end(hex);) {
-        *it++ = _bits[((uint8_t) *begin) / 16];
-        *it++ = _bits[((uint8_t) *begin++) % 16];
-      }
-    } else {
-      --end;
-      for (auto it = std::begin(hex); it < std::end(hex);) {
-        *it++ = _bits[((uint8_t) *end) / 16];
-        *it++ = _bits[((uint8_t) *end--) % 16];
-      }
-    }
-
+    std::string hex(2 * std::distance(begin, end), '\0');
+    detail::write_hex(begin, end, rev, hex.data());
     return hex;
   }
 
   /**
-   * @brief Parse hexadecimal text into a byte vector.
+   * @brief Encode a container of bytes as uppercase hexadecimal text.
    *
-   * @param c Character or context value being converted or released.
-   * @param rev Whether bytes should be emitted in reverse order.
+   * @param c Container of input bytes.
+   * @param rev Preserve input byte order when true, otherwise reverse it.
    * @return Hexadecimal string for the contiguous container.
    */
   template<class C>
@@ -634,55 +624,7 @@ namespace util {
   template<class T>
   T from_hex(const std::string_view &hex, bool rev = false) {
     std::array<std::byte, sizeof(T)> buf;
-
-    auto is_convertable = [](char ch) {
-      if (isdigit(ch)) {
-        return true;
-      }
-
-      return ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z');
-    };
-
-    auto digits_left = std::ranges::count_if(hex, is_convertable);
-    auto buf_size = std::min<std::size_t>((digits_left + 1) / 2, sizeof(T));
-    auto padding = sizeof(T) - buf_size;
-
-    const char *data = hex.data() + hex.size() - 1;
-
-    auto convert = [](char ch) {
-      if (ch >= '0' && ch <= '9') {
-        return static_cast<std::byte>(ch - '0');
-      }
-
-      const auto lowercase = std::byte {static_cast<unsigned char>(ch)} | std::byte {'a' - 'A'};
-      return static_cast<std::byte>(std::to_integer<unsigned>(lowercase) - 'a' + 10);
-    };
-
-    std::fill_n(buf.begin() + buf_size, padding, std::byte {0});
-
-    std::for_each_n(buf.begin(), buf_size, [&](auto &el) {
-      while (!is_convertable(*data)) {
-        --data;
-      }
-      const auto ch_r = convert(*data--);
-      --digits_left;
-
-      auto ch_l = std::byte {0};
-      if (digits_left > 0) {
-        while (!is_convertable(*data)) {
-          --data;
-        }
-        ch_l = convert(*data--);
-        --digits_left;
-      }
-
-      el = (ch_l << 4) | ch_r;
-    });
-
-    if (rev) {
-      std::ranges::reverse(buf);
-    }
-
+    detail::read_hex(hex, buf, rev);
     return std::bit_cast<T>(buf);
   }
 
@@ -694,48 +636,9 @@ namespace util {
    * @return Value converted from hex vec.
    */
   inline std::string from_hex_vec(const std::string &hex, bool rev = false) {
-    std::string buf;
-
-    auto is_convertable = [](char ch) {
-      if (isdigit(ch)) {
-        return true;
-      }
-
-      return ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z');
-    };
-
-    auto buf_size = std::ranges::count_if(hex, is_convertable) / 2;
-    buf.resize(buf_size);
-
-    const char *data = hex.data() + hex.size() - 1;
-
-    auto convert = [](char ch) {
-      if (ch >= '0' && ch <= '9') {
-        return static_cast<std::byte>(ch - '0');
-      }
-
-      const auto lowercase = std::byte {static_cast<unsigned char>(ch)} | std::byte {'a' - 'A'};
-      return static_cast<std::byte>(std::to_integer<unsigned>(lowercase) - 'a' + 10);
-    };
-
-    for (auto &el : buf) {
-      while (!is_convertable(*data)) {
-        --data;
-      }
-      const auto ch_r = convert(*data--);
-
-      while (!is_convertable(*data)) {
-        --data;
-      }
-      const auto ch_l = convert(*data--);
-
-      el = std::to_integer<char>((ch_l << 4) | ch_r);
-    }
-
-    if (rev) {
-      std::ranges::reverse(buf);
-    }
-
+    // Unlike fixed-width values, byte strings discard an unmatched leading digit.
+    std::string buf(std::ranges::count_if(hex, detail::is_hex_input) / 2, '\0');
+    detail::read_hex(hex, std::as_writable_bytes(std::span {buf}), rev);
     return buf;
   }
 

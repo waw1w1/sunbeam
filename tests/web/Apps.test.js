@@ -13,6 +13,28 @@ import Apps from '../../src_assets/common/assets/web/Apps.vue'
 beforeEach(() => vi.clearAllMocks())
 afterEach(() => vi.unstubAllGlobals())
 
+it('opens and closes the edit dialog with its backdrop and keyboard settings', () => {
+  const editModal = document.createElement('div')
+  editModal.className = 'modal'
+  editModal.dataset.bsBackdrop = 'static'
+  editModal.dataset.bsKeyboard = 'false'
+  editModal.innerHTML = '<div class="modal-dialog"></div>'
+  document.body.append(editModal)
+  const ctx = { $refs: { editModal }, $nextTick: callback => callback() }
+  try {
+    Apps.methods.openEditModal.call(ctx)
+    expect(editModal.classList.contains('show')).toBe(true)
+    expect(document.querySelector('.modal-backdrop')).not.toBeNull()
+    editModal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(editModal.classList.contains('show')).toBe(true)
+    Apps.methods.closeEditModal.call(ctx)
+    expect(editModal.classList.contains('show')).toBe(false)
+    expect(document.querySelector('.modal-backdrop')).toBeNull()
+  } finally {
+    editModal.remove()
+  }
+})
+
 /**
  * Build a minimal context object that satisfies
  * the `this` contract of fileBrowserConfirm().

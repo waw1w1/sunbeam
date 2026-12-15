@@ -1,5 +1,5 @@
 <script setup>
-const props = defineProps({
+defineProps({
   platform: {
     type: String,
     required: true
@@ -8,19 +8,7 @@ const props = defineProps({
 </script>
 
 <template>
-  <template v-if="$slots.windows && platform === 'windows'">
-    <slot name="windows"></slot>
-  </template>
-
-  <template v-if="$slots.freebsd && platform === 'freebsd'">
-    <slot name="freebsd"></slot>
-  </template>
-
-  <template v-if="$slots.linux && platform === 'linux'">
-    <slot name="linux"></slot>
-  </template>
-
-  <template v-if="$slots.macos && platform === 'macos'">
-    <slot name="macos"></slot>
-  </template>
+  <slot v-if="platform === 'windows' || platform === 'macos'" :name="platform" />
+  <slot v-else-if="platform === 'freebsd' || platform === 'linux'"
+        :name="$slots[platform] ? platform : 'linuxFreebsd'" />
 </template>

@@ -414,10 +414,15 @@ TEST_F(ConfigConsistencyTest, AllConfigSidebarTabsUseEnglishLocaleKeys) {
 TEST_F(ConfigConsistencyTest, ConfigSidebarTabsDoNotNavigateAway) {
   const std::string content = readFixture("src_assets/common/assets/web/Config.vue");
   const std::regex tabButtonPattern(R"(<button\s+type="button"\s+class="nav-link")");
-  const std::sregex_iterator tabButtonBegin(content.begin(), content.end(), tabButtonPattern);
-  const std::sregex_iterator tabButtonEnd;
+  const auto start = content.find("<nav class=\"config-nav\">");
+  const auto end = content.find("</nav>", start);
+  ASSERT_NE(start, std::string::npos);
+  ASSERT_NE(end, std::string::npos);
+  const auto sidebar = content.substr(start, end - start);
 
-  EXPECT_EQ(std::distance(tabButtonBegin, tabButtonEnd), 2);
+  // Both groups now share this template. Configuration.test.js clicks every rendered button.
+  EXPECT_TRUE(std::regex_search(sidebar, tabButtonPattern));
+  EXPECT_EQ(sidebar.find("<a "), std::string::npos);
   EXPECT_EQ(content.find("href=\"#\""), std::string::npos);
 }
 

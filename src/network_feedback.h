@@ -30,17 +30,32 @@ namespace stream {
       bool recovery = false;  ///< Receiver is waiting for a usable reference.
       bool late = false;  ///< Retransmissions are unlikely to arrive in time.
       bool congested = false;  ///< Loss accompanied by excess delay.
-      unsigned fixed = 0, failed = 0;  ///< Recovered and abandoned blocks in the most recent interval.
-      unsigned used = 0, overdue = 0, reordered = 0;  ///< Requested packets used, late arrivals and reordered packets.
+      unsigned fixed = 0;  ///< Blocks recovered in the last report.
+      unsigned failed = 0;  ///< Blocks abandoned in the last report.
+      unsigned used = 0;  ///< Requested packets used by the receiver.
+      unsigned overdue = 0;  ///< Packets arriving too late.
+      unsigned reordered = 0;  ///< Packets received out of order.
       unsigned received_kbps = 0;  ///< Observed delivery rate, not path capacity.
     };
 
-    /** @brief Compare serial numbers modulo 2^32, including a wrapped sequence. */
+    /**
+     * @brief Compare serial numbers modulo 2^32, including a wrapped sequence.
+     *
+     * @param a Candidate sequence number.
+     * @param b Reference sequence number.
+     * @return True if the candidate follows the reference within half the sequence space.
+     */
     static bool newer(std::uint32_t a, std::uint32_t b) {
       return a != b && a - b < 0x80000000u;
     }
 
-    /** @brief Read a complete network-order report. Reject duplicate reports before changing any state. */
+    /**
+     * @brief Read a complete network-order report. Reject duplicate reports before changing any state.
+     *
+     * @param payload Network-order client feedback.
+     * @param now Local receipt time.
+     * @return True if the report was accepted.
+     */
     bool accept(std::string_view payload, clock::time_point now) {
       using namespace std::chrono_literals;
       std::array<std::uint32_t, 16> fields {};
@@ -106,21 +121,38 @@ namespace stream {
       return true;
     }
 
-    /** @brief Only a recent, successful decoder submission can silence the last static refresh. */
+    /**
+     * @brief Only a recent, successful decoder submission can silence the last static refresh.
+     *
+     * @param frame Video frame awaiting confirmation.
+     * @param now Current sender time.
+     * @return True if fresh feedback confirms this frame without a pending recovery.
+     */
     bool submitted(std::uint32_t frame, clock::time_point now) {
       std::lock_guard lock(mutex);
       return frame && last && now >= *last && now - *last <= std::chrono::seconds(2) &&
              confirmed == frame && !policy.recovery && !policy.failed;
     }
 
-    /** @brief Remember the last fully sent IDR without assuming the receiver has decoded it. */
+    /**
+     * @brief Remember the last fully sent IDR without assuming the receiver has decoded it.
+     *
+     * @param frame Number of the IDR just sent.
+     * @param now Time of the last datagram.
+     */
     void refresh(std::uint32_t frame, clock::time_point now) {
       std::lock_guard lock(mutex);
       idr = frame;
       sent = now;
     }
 
-    /** @brief Coalesce stale invalidations for one repair deadline, then require receiver confirmation. */
+    /**
+     * @brief Coalesce stale invalidations for one repair deadline, then require receiver confirmation.
+     *
+     * @param frame Frame invalidated by the receiver.
+     * @param now Current sender time.
+     * @return True if a newer IDR already covers this request.
+     */
     bool superseded(std::uint32_t frame, clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
@@ -128,7 +160,12 @@ namespace stream {
              (now - sent < 45ms || (confirmed && (confirmed == idr || newer(confirmed, idr))));
     }
 
-    /** @brief Ignore stale evidence and gradually release a previous rate cut if feedback stops. */
+    /**
+     * @brief Ignore stale evidence and gradually release a previous rate cut if feedback stops.
+     *
+     * @param now Current sender time.
+     * @return Receiver policy adjusted for the age of the last report.
+     */
     policy_t snapshot(clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);

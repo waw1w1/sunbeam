@@ -908,6 +908,30 @@ namespace confighttp {
   }
 
   /**
+   * @brief Check a Web UI change request before logging it or reading its body.
+   * @param response Receives the first validation error.
+   * @param request Incoming request.
+   * @return Whether the handler can proceed with the change.
+   */
+  static bool prepare_update(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request) || !validate_csrf_token(response, request, get_client_id(request))) {
+      return false;
+    }
+    print_req(request);
+    return true;
+  }
+
+  /**
+   * @brief Validate the media type first for endpoints that require a JSON body.
+   * @param response Receives the first validation error.
+   * @param request Incoming request.
+   * @return Whether the handler can parse the request body.
+   */
+  static bool prepare_json_update(const resp_https_t &response, const req_https_t &request) {
+    return check_content_type(response, request, "application/json") && prepare_update(response, request);
+  }
+
+  /**
    * @brief Validates the application index and sends an error response if invalid.
    */
   bool check_app_index(const resp_https_t &response, int index) {
@@ -1270,19 +1294,9 @@ namespace confighttp {
    * @api_examples{/api/apps|:| POST|:| {"name":"Hello, World!","index":-1}}
    */
   void saveApp(const resp_https_t &response, const req_https_t &request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -1339,16 +1353,9 @@ namespace confighttp {
    * @api_examples{/api/apps/close|:| POST|:| null}
    */
   void closeApp(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     proc::proc.terminate();
 
@@ -1365,16 +1372,9 @@ namespace confighttp {
    * @api_examples{/api/apps/9999|:| DELETE|:| null}
    */
   void deleteApp(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     try {
       nlohmann::json output_tree;
@@ -1445,18 +1445,9 @@ namespace confighttp {
    * @api_examples{/api/clients/update|:| POST|:| {"uuid":"<uuid>","enabled":true}}
    */
   void updateClient(resp_https_t response, req_https_t request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -1499,19 +1490,9 @@ namespace confighttp {
    * @api_examples{/api/unpair|:| POST|:| {"uuid":"1234"}}
    */
   void unpair(const resp_https_t &response, const req_https_t &request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -1543,16 +1524,9 @@ namespace confighttp {
    * @api_examples{/api/clients/unpair-all|:| POST|:| null}
    */
   void unpairAll(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     nvhttp::erase_all_clients();
     proc::proc.terminate();
@@ -1624,19 +1598,9 @@ namespace confighttp {
    * @api_examples{/api/config|:| POST|:| {"key":"value"}}
    */
   void saveConfig(const resp_https_t &response, const req_https_t &request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -1958,19 +1922,9 @@ namespace confighttp {
    * @api_examples{/api/pin|:| DELETE|:| {"pairing_id":"0123456789abcdef0123456789abcdef"}}
    */
   void cancelPairing(const resp_https_t &response, const req_https_t &request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-
-    const std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -2009,19 +1963,9 @@ namespace confighttp {
    * @api_examples{/api/pin|:| POST|:| {"pairing_id":"0123456789abcdef0123456789abcdef","pin":"1234","name":"My PC"}}
    */
   void savePin(const resp_https_t &response, const req_https_t &request) {
-    if (!check_content_type(response, request, "application/json")) {
+    if (!prepare_json_update(response, request)) {
       return;
     }
-    if (!authenticate(response, request)) {
-      return;
-    }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -2060,16 +2004,9 @@ namespace confighttp {
    * @api_examples{/api/reset-display-device-persistence|:| POST|:| null}
    */
   void resetDisplayDevicePersistence(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     nlohmann::json output_tree;
     output_tree["status"] = display_device::reset_persistence();
@@ -2086,16 +2023,9 @@ namespace confighttp {
    * @api_examples{/api/reset-portal-token|:| POST|:| null}
    */
   void resetPortalToken(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     bool status = true;
 #if defined(linux) || defined(__FreeBSD__)
@@ -2121,16 +2051,9 @@ namespace confighttp {
    * @api_examples{/api/restart|:| POST|:| null}
    */
   void restart(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
 
     // We may not return from this call
     platf::restart();
@@ -2333,16 +2256,9 @@ namespace confighttp {
    * @api_examples{/api/virtual-input/license|:| POST|:| {"action":"validate"}}
    */
   void updateVirtualInputLicense(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!prepare_update(response, request)) {
       return;
     }
-
-    const auto client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
-      return;
-    }
-
-    print_req(request);
     try {
       std::stringstream content;
       content << request->content.rdbuf();

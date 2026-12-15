@@ -1,6 +1,7 @@
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
 
+import Config from '../../src_assets/common/assets/web/Config.vue'
 import configTabs from '../../src_assets/common/assets/web/configs/config_tabs.json'
 import DisplayDeviceOptions from '../../src_assets/common/assets/web/configs/tabs/audiovideo/DisplayDeviceOptions.vue'
 import Advanced from '../../src_assets/common/assets/web/configs/tabs/Advanced.vue'
@@ -8,6 +9,8 @@ import General from '../../src_assets/common/assets/web/configs/tabs/General.vue
 import Inputs from '../../src_assets/common/assets/web/configs/tabs/Inputs.vue'
 import Network from '../../src_assets/common/assets/web/configs/tabs/Network.vue'
 import WeakNetwork from '../../src_assets/common/assets/web/configs/tabs/WeakNetwork.vue'
+import PlatformLayout from '../../src_assets/common/assets/web/PlatformLayout.vue'
+import ContainerEncoders from '../../src_assets/common/assets/web/configs/tabs/ContainerEncoders.vue'
 import NvidiaNvencEncoder from '../../src_assets/common/assets/web/configs/tabs/encoders/NvidiaNvencEncoder.vue'
 
 const globalOptions = {
@@ -28,6 +31,99 @@ const globalOptions = {
     Undo: true,
   },
 }
+
+describe('configuration sidebar', () => {
+  it.each([
+    ['windows', ['ddns', 'nv', 'qsv', 'amd', 'sw']],
+    ['linux', ['nv', 'vaapi', 'vulkan', 'sw']],
+    ['freebsd', ['nv', 'vaapi', 'vulkan', 'sw']],
+    ['macos', ['vt', 'sw']],
+  ])('switches every %s tab without leaving the current URL', async (platform, specific) => {
+    const ids = ['general', 'input', 'av', 'network', 'files', 'advanced', 'weak_network', ...specific]
+    const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ json: async () => ({ platform }) })
+    const initial = window.location.href
+    const wrapper = mount(Config, {
+      shallow: true,
+      global: { mocks: globalOptions.mocks },
+    })
+    try {
+      await flushPromises()
+      const groups = wrapper.findAll('.config-nav .config-nav-list')
+      expect(groups).toHaveLength(2)
+      expect(groups[1].findAll('button')).toHaveLength(specific.filter(id => id !== 'ddns').length)
+      const buttons = wrapper.findAll('.config-nav .nav-link')
+      expect(buttons.map(button => button.text())).toEqual(ids.map(id => configTabs.find(tab => tab.id === id).nameKey))
+      for (const [index, button] of buttons.entries()) {
+        expect(button.element.tagName).toBe('BUTTON')
+        expect(button.attributes('type')).toBe('button')
+        await button.trigger('click')
+        expect(wrapper.vm.currentTab).toBe(ids[index])
+        expect(wrapper.findAll('.config-nav .nav-link.active')).toHaveLength(1)
+        expect(button.classes()).toContain('active')
+        expect(window.location.href).toBe(initial)
+      }
+    } finally {
+      wrapper.unmount()
+      request.mockRestore()
+    }
+  })
+})
+
+describe('shared encoder and network settings', () => {
+  it.each([
+    ['nv', 'nvenc_twopass', 'full_res', 'config.nvenc_twopass_full_res'],
+    ['qsv', 'qsv_coder', 'auto', 'config.ffmpeg_auto'],
+    ['amd', 'amd_quality', 'speed', 'config.amd_quality_speed'],
+    ['vt', 'vt_coder', 'auto', '_common.auto'],
+    ['vaapi', 'vaapi_rc', 'auto', 'auto'],
+    ['vulkan', 'vk_rc_mode', '4', 'config.vk_rc_vbr'],
+    ['sw', 'sw_tune', 'film', 'config.sw_tune_film'],
+  ])('mounts the %s panel with its original option labels and string values', async (currentTab, id, value, label) => {
+    const defaults = configTabs.find(tab => tab.id === currentTab).options
+    const config = { ...defaults }
+    const wrapper = mount(ContainerEncoders, { props: { currentTab, config, platform: 'windows' }, global: globalOptions })
+    const select = wrapper.get('select#' + id)
+    expect(select.element.value).toBe(String(defaults[id]))
+    expect(select.get('option[value="' + value + '"]').text()).toBe(label)
+    expect(wrapper.get('label[for="' + id + '"]').text()).toBe('config.' + id)
+    expect(select.element.nextElementSibling !== null).toBe(!['vt', 'qsv'].includes(currentTab))
+    expect(config).toEqual(defaults)
+
+    for (const option of select.findAll('option')) {
+      await select.setValue(option.element.value)
+      expect(config).toEqual({ ...defaults, [id]: option.element.value })
+    }
+    await wrapper.setProps({ currentTab: 'network' })
+    expect(wrapper.find('select').exists()).toBe(false)
+    await wrapper.setProps({ currentTab })
+    expect(wrapper.get('select#' + id).element.value).toBe(config[id])
+  })
+
+  it('keeps LAN and WAN labels distinct and reacts to a change of web access scope', async () => {
+    const config = { ...configTabs.find(tab => tab.id === 'network').options }
+    const wrapper = mount(Network, { props: { platform: 'windows', config }, global: globalOptions })
+    expect(wrapper.get('#lan_encryption_mode option[value="0"]').text()).toBe('_common.disabled_def')
+    expect(wrapper.get('#wan_encryption_mode option[value="0"]').text()).toBe('_common.disabled')
+    const scope = wrapper.get('#origin_web_ui_allowed')
+    for (const value of ['wan', 'pc', 'lan']) {
+      await scope.setValue(value)
+      expect(config.origin_web_ui_allowed).toBe(value)
+      expect(wrapper.find('.alert-warning').exists()).toBe(value === 'wan')
+    }
+  })
+
+  it('uses shared Linux and FreeBSD content only when the platform slot is absent', async () => {
+    const wrapper = mount(PlatformLayout, {
+      props: { platform: 'freebsd' },
+      slots: { linuxFreebsd: 'common', linux: 'specific', windows: 'windows' },
+    })
+    expect(wrapper.text()).toBe('common')
+    for (const [platform, text] of [['linux', 'specific'], ['windows', 'windows'], ['macos', ''], ['other', '']]) {
+      await wrapper.setProps({ platform })
+      expect(wrapper.text()).toBe(text)
+    }
+  })
+})
 
 describe('NVENC split frame encoding', () => {
   const defaults = configTabs.find(tab => tab.id === 'nv').options

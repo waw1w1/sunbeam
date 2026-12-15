@@ -5,10 +5,9 @@ import 'bootstrap/dist/css/bootstrap.min.css'
 // Makes themes load and style correctly.
 import './sunshine.css'
 
-// must import even if not implicitly using here
-// https://github.com/aurelia/skeleton-navigation/issues/894
-// https://discourse.aurelia.io/t/bootstrap-import-bootstrap-breaks-dropdown-menu-in-navbar/641/9
-import 'bootstrap/dist/js/bootstrap'
+// Both controls register delegated handlers for navigation and configuration panels.
+import 'bootstrap/js/dist/collapse'
+import 'bootstrap/js/dist/dropdown'
 
 /**
  * @brief Mount the application after locale initialization and report startup failures.

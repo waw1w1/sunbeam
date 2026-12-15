@@ -12,6 +12,7 @@
   #include <filesystem>
   #include <fstream>
   #include <limits>
+  #include <optional>
   #include <stop_token>
   #include <vector>
 
@@ -20,6 +21,11 @@
 
 namespace {
   namespace ss = platf::super_screen;
+
+  /** @brief DXGI must not substitute the primary display when a requested virtual source vanishes. */
+  TEST(SuperScreenLayout, MissingSourceHasNoObservedColorSpace) {
+    EXPECT_FALSE(ss::output_is_pq("not-a-GDI-display").has_value());
+  }
 
   /** @brief Simulated pair of physical monitors and a separately identified virtual target. */
   struct desktop_t {
@@ -55,6 +61,26 @@ namespace {
     unsigned missing_names = 0;  ///< Target is available before its interface path is published.
     LONG name_error = ERROR_SUCCESS;  ///< Inject a permanent target name lookup failure.
     unsigned waits = 0;  ///< Count delayed retries without sleeping in tests.
+    bool legacy_color {};  ///< Simulate Windows before the HDR-specific CCD query.
+    bool supports_hdr = true;  ///< HDR support advertised by the virtual target.
+    bool primary_hdr = true;  ///< Existing HDR setting on the original primary monitor.
+    std::stop_source *cancel_on_color = nullptr;  ///< Disconnect after reading capabilities but before writing.
+    bool policy_limited {};  ///< Windows policy prevents HDR.
+    bool wide_only {};  ///< Advanced color is WCG, not HDR.
+    bool enabled {};  ///< Requested HDR setting on the virtual display.
+    bool active_hdr {};  ///< Current HDR output on the virtual display.
+    bool refuse_color {};  ///< Reject the per-target setter.
+    bool no_pq {};  ///< DXGI is still reporting SDR.
+    bool rebuilt {};  ///< The authenticated adapter was re-created with another LUID.
+    bool extend_on_color {};  ///< Windows reloads a persisted extended layout after the HDR API succeeds.
+    bool reset_timing {};  ///< A color change restores a different desktop refresh rate.
+    bool lose_owner {};  ///< The adapter receipt can no longer be verified.
+    unsigned lookups {};  ///< Independent checks of the PnP owner.
+    bool rename_source {};  ///< The virtual GDI name changes when HDR takes effect.
+    LONG color_error {};  ///< Error returned by the advanced color query.
+    unsigned color_delay {};  ///< Number of polling intervals before Windows presents HDR.
+    unsigned dxgi_delay {};  ///< Additional intervals before the output can be enumerated.
+    std::vector<bool> writes;  ///< Ordered HDR writes, exclusively on the dedicated target.
     std::stop_source *cancel_on_wait = nullptr;  ///< Cancel preparation during the next enumeration wait.
 
     /** @brief Build a path with an identity known to both query and name lookup. */
@@ -160,6 +186,37 @@ namespace {
 
     /** @brief Resolve stable source and monitor names for both sets of transient identifiers. */
     static LONG WINAPI info(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
+      if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2) {
+        if (instance->legacy_color) {
+          return ERROR_INVALID_PARAMETER;
+        }
+        auto &color = *reinterpret_cast<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 *>(header);
+        const bool owned = header->id == 12;
+        if (owned && instance->cancel_on_color) {
+          instance->cancel_on_color->request_stop();
+        }
+        const bool primary = header->id % 100 == 10;
+        const bool active = owned ? instance->active_hdr : primary && instance->primary_hdr;
+        const bool wide = owned && instance->wide_only;
+        color.highDynamicRangeSupported = owned ? instance->supports_hdr : primary;
+        color.highDynamicRangeUserEnabled = owned ? instance->enabled : active;
+        color.advancedColorLimitedByPolicy = owned && instance->policy_limited;
+        color.advancedColorActive = active || wide;
+        color.activeColorMode = wide ? DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG : active ? DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR :
+                                                                                        DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR;
+        color.bitsPerColorChannel = active || wide ? 10 : 8;
+        return owned ? instance->color_error : ERROR_SUCCESS;
+      }
+      if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO) {
+        auto &color = *reinterpret_cast<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO *>(header);
+        const bool owned = header->id == 12;
+        color.advancedColorSupported = !owned || instance->supports_hdr;
+        color.advancedColorEnabled = owned ? instance->active_hdr : header->id % 100 == 10;
+        color.wideColorEnforced = owned && instance->wide_only;
+        color.advancedColorForceDisabled = owned && instance->policy_limited;
+        color.bitsPerColorChannel = color.advancedColorEnabled ? 10 : 8;
+        return owned ? instance->color_error : ERROR_SUCCESS;
+      }
       if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
         auto &name = *reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
         if (header->id % 100 == 11 && instance->replacement) {
@@ -181,7 +238,8 @@ namespace {
           return ERROR_NOT_READY;
         }
         auto &name = *reinterpret_cast<DISPLAYCONFIG_SOURCE_DEVICE_NAME *>(header);
-        std::swprintf(name.viewGdiDeviceName, 32, L"Display%u", header->id + 1);
+        const bool renamed = header->id == 2 && instance->rename_source && instance->active_hdr;
+        std::swprintf(name.viewGdiDeviceName, 32, L"Display%u", renamed ? 42U : header->id + 1);
       }
       return ERROR_SUCCESS;
     }
@@ -286,19 +344,299 @@ namespace {
       return DISP_CHANGE_SUCCESSFUL;
     }
 
+    /** @brief Accept writes only on the exact adapter, target and active timing. */
+    static bool set_hdr(const DISPLAYCONFIG_PATH_INFO &path, bool enable) {
+      EXPECT_EQ(path.targetInfo.id, 12U);
+      EXPECT_EQ(path.targetInfo.adapterId.LowPart, instance->rebuilt ? 9U : 1U);
+      EXPECT_EQ(path.targetInfo.adapterId.HighPart, 0);
+      EXPECT_TRUE(path.flags & DISPLAYCONFIG_PATH_ACTIVE);
+      instance->writes.push_back(enable);
+      if (instance->refuse_color) {
+        return false;
+      }
+      instance->enabled = enable;
+      if (instance->extend_on_color) {
+        instance->paths.push_back(make_path(0));
+        instance->paths.push_back(make_path(1));
+        instance->modes.front().sourceMode.position = {3840, 0};
+      }
+      if (instance->reset_timing) {
+        instance->paths.front().targetInfo.refreshRate = {60, 1};
+      }
+      if (!enable || !instance->color_delay) {
+        instance->active_hdr = enable;
+      }
+      return true;
+    }
+
+    /** @brief Simulate delayed DXGI publication after Windows has already committed a color change. */
+    static std::optional<bool> pq(const std::string &name) {
+      EXPECT_EQ(name, instance->rename_source && instance->active_hdr ? "Display42" : "Display3");
+      if (instance->dxgi_delay) {
+        --instance->dxgi_delay;
+        return std::nullopt;
+      }
+      return instance->active_hdr && !instance->no_pq;
+    }
+
+    /** @brief Only the simulated owned adapter can resolve to a replacement endpoint. */
+    static bool locate(LUID &adapter, UINT32 &target) {
+      ++instance->lookups;
+      adapter = {instance->rebuilt ? 9U : 1U, 0};
+      target = 12;
+      return !instance->lose_owner;
+    }
+
     /** @brief Return entry points that only operate on the simulated desktop. */
     static ss::display_api_t api() {
-      return {sizes, query, info, apply, enum_mode, change_mode, wait};
+      return {sizes, query, info, apply, enum_mode, change_mode, wait, set_hdr, pq, locate};
     }
 
     /** @brief Advance simulated monitor enumeration without sleeping. */
     static void WINAPI wait(DWORD) {
       ++instance->waits;
+      if (instance->enabled && instance->color_delay && !--instance->color_delay) {
+        instance->active_hdr = true;
+      }
       if (instance->cancel_on_wait) {
         instance->cancel_on_wait->request_stop();
       }
     }
   };
+
+  /** @brief Exercise the production layout and color controller without opening real Windows displays. */
+  struct SuperScreenHdr: BaseTest {
+    desktop_t desktop;  ///< Two physical monitors and the owned virtual target.
+    ss::layout_t layout {desktop.api()};  ///< Layout configured entirely with synthetic CCD and DXGI calls.
+    std::string error, capture;  ///< Operation results.
+    ss::mode_t host;  ///< Saved primary display mode.
+
+    /** @brief Start in the tablet's landscape mode with a verified desktop. */
+    void SetUp() override {
+      BaseTest::SetUp();
+      EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+      ASSERT_TRUE(layout.save({}, host, error)) << error;
+      ASSERT_TRUE(layout.activate({1, 0}, 12, {3392, 2400, 120}, capture, error)) << error;
+    }
+  };
+
+  /** @brief Wait for the real color mode, the new GDI source, and PQ rather than just a successful setter. */
+  TEST_F(SuperScreenHdr, WaitsForActivePqAndRebindsBeforeCapture) {
+    desktop.color_delay = 3;
+    desktop.dxgi_delay = 2;
+    desktop.rename_source = true;
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    EXPECT_EQ(capture, "Display42");
+    EXPECT_EQ(desktop.waits, 5U);
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+    EXPECT_EQ(layout.configure_hdr(false, capture), false);
+    EXPECT_EQ(capture, "Display3");
+    EXPECT_EQ(layout.configure_hdr(false, capture), false);
+    EXPECT_EQ(desktop.writes, (std::vector<bool> {true, false}));
+    ASSERT_TRUE(layout.restore(error)) << error;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    EXPECT_EQ(desktop.paths.size(), 2U);
+  }
+
+  /** @brief Rotation, new timings and a reset during capture recreation can each require a new HDR write. */
+  TEST_F(SuperScreenHdr, ReappliesAfterRotationAndRecreationWithoutAnInfiniteLoop) {
+    ASSERT_EQ(layout.configure_hdr(true, capture), true);
+    for (const auto &mode : {ss::mode_t {2400, 3392, 120}, ss::mode_t {3392, 2400, 60}}) {
+      desktop.enabled = desktop.active_hdr = false;
+      ASSERT_TRUE(layout.activate({1, 0}, 12, mode, capture, error)) << error;
+      ASSERT_EQ(layout.configure_hdr(true, capture), true);
+    }
+    desktop.enabled = desktop.active_hdr = false;
+    ASSERT_EQ(layout.configure_hdr(true, capture), true);
+    desktop.enabled = desktop.active_hdr = false;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    EXPECT_EQ(desktop.writes.size(), 4U);
+    EXPECT_EQ(desktop.calls, 3U);
+    desktop.renumber = true;
+    ASSERT_TRUE(layout.restore(error)) << error;
+    EXPECT_EQ(desktop.paths[1].targetInfo.id, 111U);
+  }
+
+  /** @brief HDR failure is an SDR decision on a still usable desktop, including policy and query failures. */
+  TEST_F(SuperScreenHdr, UnsupportedBlockedAndUnreadableTargetsStayUsable) {
+    desktop.supports_hdr = false;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    desktop.supports_hdr = true;
+    desktop.policy_limited = true;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    desktop.policy_limited = false;
+    desktop.color_error = ERROR_ACCESS_DENIED;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    EXPECT_TRUE(desktop.writes.empty());
+    desktop.color_error = ERROR_SUCCESS;
+    desktop.refuse_color = true;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+    EXPECT_EQ(capture, "Display3");
+    EXPECT_EQ(desktop.calls, 1U);
+    EXPECT_TRUE(layout.restore(error));
+  }
+
+  /** @brief Enabling HDR must be undone if scan-out or DXGI never leaves SDR. */
+  TEST_F(SuperScreenHdr, RollsBackAStalledWindowsOrDxgiSwitch) {
+    for (bool stale_dxgi : {false, true}) {
+      desktop.no_pq = stale_dxgi;
+      desktop.color_delay = stale_dxgi ? 0 : 100;
+      desktop.waits = 0;
+      desktop.writes.clear();
+      ASSERT_TRUE(layout.activate({1, 0}, 12, {3392, 2400, 120}, capture, error)) << error;
+      EXPECT_EQ(layout.configure_hdr(true, capture), false);
+      EXPECT_EQ(desktop.writes, (std::vector<bool> {true, false}));
+      EXPECT_FALSE(desktop.enabled);
+      EXPECT_FALSE(desktop.active_hdr);
+      EXPECT_LE(desktop.waits, 32U);
+    }
+  }
+
+  /** @brief Modern WCG and legacy wide-color flags cannot be mistaken for HDR, even with 10-bit output. */
+  TEST_F(SuperScreenHdr, DistinguishesWideGamutFromPqAndSupportsLegacyCcd) {
+    desktop.wide_only = true;
+    desktop.supports_hdr = false;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    desktop.legacy_color = true;
+    desktop.supports_hdr = true;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    EXPECT_TRUE(desktop.writes.empty());
+    desktop.wide_only = false;
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    EXPECT_EQ(layout.configure_hdr(false, capture), false);
+    EXPECT_EQ(desktop.writes, (std::vector<bool> {true, false}));
+  }
+
+  /** @brief Windows may re-enable both original displays when the virtual target changes color mode. */
+  TEST_F(SuperScreenHdr, RestoresExclusiveLayoutInTheSameLaunchForBothColorDirections) {
+    desktop.extend_on_color = true;
+    for (bool hdr : {true, false}) {
+      ASSERT_EQ(layout.configure_hdr(hdr, capture), hdr);
+      ASSERT_EQ(desktop.paths.size(), 1U);
+      EXPECT_EQ(desktop.paths.front().targetInfo.id, 12U);
+      EXPECT_EQ(desktop.modes.front().sourceMode.position.x, 0);
+      EXPECT_EQ(desktop.modes.front().sourceMode.width, 3392U);
+      EXPECT_EQ(desktop.modes.front().sourceMode.height, 2400U);
+    }
+    EXPECT_EQ(desktop.writes, (std::vector<bool> {true, false}));
+    EXPECT_EQ(desktop.calls, 3U);
+    ASSERT_TRUE(layout.restore(error)) << error;
+    ASSERT_EQ(desktop.paths.size(), 2U);
+    EXPECT_EQ(desktop.modes[1].sourceMode.position.x, -1080);
+  }
+
+  /** @brief Reapply the requested refresh without spending another color write or losing the original snapshot. */
+  TEST_F(SuperScreenHdr, RepairsResetTimingAndKeepsTheColorRetryLimit) {
+    desktop.reset_timing = true;
+    for (int i = 0; i < 2; ++i) {
+      desktop.active_hdr = desktop.enabled = false;
+      EXPECT_EQ(layout.configure_hdr(true, capture), true);
+      EXPECT_EQ(desktop.paths.front().targetInfo.refreshRate.Numerator, 120000U);
+    }
+    desktop.active_hdr = desktop.enabled = false;
+    EXPECT_EQ(layout.configure_hdr(true, capture), false);
+    EXPECT_EQ(desktop.writes.size(), 2U);
+    EXPECT_EQ(desktop.calls, 3U);
+  }
+
+  /** @brief The persisted layout cannot be changed again without a fresh match to the owned PnP device. */
+  TEST_F(SuperScreenHdr, DoesNotRepairAnUnauthenticatedAdapter) {
+    desktop.extend_on_color = desktop.lose_owner = true;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    EXPECT_EQ(desktop.calls, 1U);
+    EXPECT_TRUE(layout.restore(error));
+  }
+
+  /** @brief A failed topology repair cannot publish an unverified source or overwrite the physical snapshot. */
+  TEST_F(SuperScreenHdr, FailedReisolationPreservesOriginalSnapshot) {
+    desktop.extend_on_color = true;
+    desktop.apply_error = ERROR_ACCESS_DENIED;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+    EXPECT_TRUE(layout.has_saved_layout());
+    desktop.apply_error = ERROR_SUCCESS;
+    desktop.primary_hdr = false;
+    ASSERT_TRUE(layout.restore(error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 2U);
+    EXPECT_EQ(desktop.writes.size(), 1U);
+    EXPECT_FALSE(desktop.primary_hdr);
+  }
+
+  /** @brief Never submit the color change if a newer display request supersedes the capability query. */
+  TEST_F(SuperScreenHdr, CancellationDuringCapabilityReadPreventsWriting) {
+    std::stop_source cancel;
+    desktop.cancel_on_color = &cancel;
+    EXPECT_FALSE(layout.configure_hdr(true, capture, cancel.get_token()).has_value());
+    EXPECT_EQ(desktop.waits, 0U);
+    EXPECT_TRUE(desktop.writes.empty());
+  }
+
+  /** @brief A newly enumerated endpoint is usable only after confirming the dedicated driver again. */
+  TEST_F(SuperScreenHdr, RebindsAnOwnedReplacementButNotAnotherAdapter) {
+    desktop.rebuilt = true;
+    desktop.paths.front().targetInfo.adapterId.LowPart = 7;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    EXPECT_TRUE(desktop.writes.empty());
+    EXPECT_EQ(desktop.lookups, 3U);
+    desktop.paths.front().targetInfo.adapterId.LowPart = 9;
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    EXPECT_EQ(desktop.lookups, 4U);
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    EXPECT_EQ(desktop.lookups, 4U);
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+  }
+
+  /** @brief A stale LUID, monitor, GDI source or timing must never select another device. */
+  TEST_F(SuperScreenHdr, RejectsReusedTargetOrUnverifiedTimingBeforeWriting) {
+    auto &path = desktop.paths.front();
+    path.targetInfo.adapterId.HighPart = 1;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    path.targetInfo.adapterId.HighPart = 0;
+    desktop.name_error = ERROR_NOT_FOUND;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    desktop.name_error = ERROR_SUCCESS;
+    desktop.missing_virtual_source = true;
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    desktop.missing_virtual_source = false;
+    path.targetInfo.refreshRate = {60, 1};
+    EXPECT_FALSE(layout.configure_hdr(true, capture).has_value());
+    EXPECT_TRUE(desktop.writes.empty());
+  }
+
+  /** @brief Stop polling immediately on disconnect and let the serialized owner restore the desktop. */
+  TEST_F(SuperScreenHdr, DisconnectCancelsPendingSwitchAndRestoresLayout) {
+    std::stop_source cancel;
+    desktop.cancel_on_wait = &cancel;
+    desktop.color_delay = 5;
+    EXPECT_FALSE(layout.configure_hdr(true, capture, cancel.get_token()).has_value());
+    EXPECT_EQ(desktop.waits, 1U);
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+    EXPECT_TRUE(layout.restore(error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 2U);
+  }
+
+  /** @brief Only an independent extension may receive an HDR request in the physical-display-preserving build. */
+  TEST(SuperScreenLayout, ExtendedHdrNeverTouchesAnOriginalOrMirroredOutput) {
+    desktop_t desktop;
+    desktop.preserve_pair = true;
+    ss::layout_t layout(desktop.api(), true);
+    ss::mode_t host;
+    std::string capture, error;
+    ASSERT_TRUE(layout.save({}, host, error));
+    desktop.attach_extension();
+    ASSERT_TRUE(layout.activate({1, 0}, 12, {2772, 1272, 60}, capture, error)) << error;
+    EXPECT_EQ(layout.configure_hdr(true, capture), true);
+    desktop.paths.back().sourceInfo.id = 0;
+    EXPECT_FALSE(layout.configure_hdr(false, capture).has_value());
+    EXPECT_EQ(desktop.writes, std::vector<bool> {true});
+    EXPECT_EQ(desktop.attempts, 0U);
+    desktop.paths.pop_back();
+    desktop.modes.pop_back();
+    EXPECT_EQ(layout.restore_physical(error, true), ss::layout_result_t::complete);
+    EXPECT_TRUE(layout.finish_recovery(error));
+  }
 
   /** @brief Own a temporary journal under the test working directory. */
   struct recovery_file_t {

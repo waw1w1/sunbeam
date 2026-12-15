@@ -39,6 +39,7 @@ Sunbeam is an independently maintained fork of [Sunshine](https://github.com/Sun
 Super Screen requires the MttVDD virtual display driver. When enabled, Sunbeam creates a virtual display for the stream. For example, you can use a 4:3 desktop on a 4:3 tablet even when your PC has a 16:9 monitor.
 
 - Match the host display or the client screen, or choose a custom resolution and refresh rate.
+- Super Screen follows Moonbeam’s HDR setting. Reconnect after changing it. Sunbeam switches HDR only on the dedicated virtual display and streams HDR10 over AV1 or HEVC when supported, with SDR fallback.
 - After a successful switch, Windows sends the desktop only to the virtual display. When you disconnect, Sunbeam tries to restore the original display layout.
 - After pairing, open **More → Super Screen** in Moonbeam’s host menu. During a stream, tap the floating button and choose **Display → Super Screen** to switch modes.
 
@@ -62,7 +63,9 @@ Open **Configuration → Weak Network Optimization** in the web interface to con
 
 On Windows, **Configuration → NVIDIA NVENC Encoder → Save bandwidth on static screens** is optional. Leave **Minimum FPS Target** at 0. The host sends changed pictures immediately and skips identical pictures after text has sharpened. With decoder confirmation from Moonbeam, a still screen can pause video entirely. Audio and control traffic continue. Low frame rates and long video gaps are expected while the screen is still.
 
-With Moonbeam Android 12.2.31 or later, enable **Send desktop changes losslessly** on an unscaled, unrotated SDR desktop. Disable just this option to retain static screen savings. Moonbeam can pin the incoming bitrate on the stream. Starting with 12.2.32, the video and local update rates are counted separately and can reach zero when the desktop is still.
+Enable **Send desktop changes losslessly** for unscaled, unrotated desktops. SDR works with Moonbeam Android 12.2.31 or later, including 10-bit SDR video. HDR10 requires Sunbeam 0.0.21 and Moonbeam Android 12.2.46 or later, with a native HDR overlay on the device. Other receivers keep full HDR video and static frame skipping.
+
+In the host's `Moonbeam local updates` log, `patches` counts selected drawings and `applied` counts confirmed draws. The static saver's `local` counter measures small changes still sent as video. Moonbeam can pin the incoming bitrate on the stream. Starting with 12.2.32, the video and local update rates are counted separately and can reach zero when the desktop is still.
 
 With 12.2.33 or later, Sunbeam checks each changed image against recent video costs, available bandwidth and renderer feedback. A large flat area may need just one fill command. A moving shape can reuse pixels the phone confirmed displaying. Complex motion, detail refinement and recovery can use normal video with the original settings. Compatible 4:2:0 desktops can convert just the changed regions while keeping the same video stream. AV1 can also omit zero padding from the final data packet. Older clients retain single-packet updates. See [local update negotiation](docs/configuration.md#nvenc_local_updates).
 
@@ -111,14 +114,16 @@ Standard Moonlight clients support basic streaming. For remote Super Screen cont
 
 This table describes the features supported by this fork. Older builds may include only some of them. Check the release notes before downloading.
 
+To build the full Windows x64 package, follow the [offline installer instructions](docs/windows_super_screen.md#build-the-offline-installer). Distribute the outer EXE so all bundled drivers can be installed.
+
 ## Credits
 
 Thanks to the developers and contributors of [Sunshine](https://github.com/SunshineStream/Sunshine) and [Moonlight](https://moonlight-stream.org/). Sunbeam is maintained and released independently. Please report issues with this fork on the [Sunbeam issue tracker](https://github.com/waw1w1/sunbeam/issues).
 
 | Component | Role in Sunbeam |
 | --- | --- |
-| [ddns-go](https://github.com/jeessy2/ddns-go) | Thanks to jeessy and the project contributors for dynamic DNS support. Scheduled checks use the official executable. Sunbeam’s [ddns-once](tools/ddns-once) helper uses the unmodified upstream Go module for address changes. |
-| [Virtual Display Driver 25.7.23](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23) | Provides the MttVDD virtual display driver for Super Screen. See the [license](cmake/packaging/MttVDD-LICENSE.txt). |
+| [ddns-go](https://github.com/jeessy2/ddns-go) | Thanks to jeessy and the project contributors for dynamic DNS support. Scheduled checks use the official executable. Sunbeam’s [ddns-once](https://github.com/waw1w1/sunbeam/tree/main/tools/ddns-once) helper uses the unmodified upstream Go module for address changes. |
+| [Virtual Display Driver 25.7.23](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23) | Provides the MttVDD virtual display driver for Super Screen. See the [license](https://github.com/waw1w1/sunbeam/blob/main/cmake/packaging/MttVDD-LICENSE.txt). |
 | [Nonary/libvirtualgamepad v0.1.0-beta.10](https://github.com/Nonary/libvirtualgamepad/tree/5a3e4d222dd0b87556d4c564eb58b450ab579fb0) | Connects Sunbeam to virtual HID keyboards and mice on Windows. |
 | [Vibeshine 2.18.9](https://github.com/Nonary/vibeshine/releases/tag/2.18.9) | Supplies the signed VHF driver (0.1.0.92) and device setup utility. |
 

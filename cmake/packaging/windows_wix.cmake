@@ -13,10 +13,11 @@ if(NOT DOTNET_EXECUTABLE)
 endif()
 
 set(CPACK_WIX_VERSION 4)
+# Compress the embedded MSI cabinet before Burn packages the MSI and drivers.
+list(APPEND CPACK_WIX_BUILD_EXTRA_FLAGS -dcl high)
 set(WIX_VERSION 4.0.4)
 set(WIX_UI_VERSION 4.0.4)  # extension versioning is independent of the WiX version
 set(WIX_BUILD_PARENT_DIRECTORY "${CMAKE_BINARY_DIR}/wix_packaging")
-set(WIX_BUILD_DIRECTORY "${CPACK_PACKAGE_DIRECTORY}/_CPack_Packages/win64/WIX")
 
 # Download and install WiX tools locally in the build directory
 set(WIX_TOOL_PATH "${CMAKE_BINARY_DIR}/.wix")
@@ -33,9 +34,9 @@ set(_wix_extensions WixToolset.UI.wixext WixToolset.Util.wixext)
 if(SUNSHINE_PACKAGE_SUPER_SCREEN)
     list(APPEND _wix_extensions WixToolset.Bal.wixext)
 endif()
-foreach(_extension IN LISTS _wix_extensions)
-    if(NOT EXISTS "${WIX_TOOL_PATH}/extensions/${_extension}/${WIX_UI_VERSION}/wixext4/${_extension}.dll")
-        execute_process(COMMAND "${WIX_TOOL_PATH}/wix" extension add "${_extension}/${WIX_UI_VERSION}"
+foreach(extension IN LISTS _wix_extensions)
+    if(NOT EXISTS "${WIX_TOOL_PATH}/extensions/${extension}/${WIX_UI_VERSION}/wixext4/${extension}.dll")
+        execute_process(COMMAND "${WIX_TOOL_PATH}/wix" extension add "${extension}/${WIX_UI_VERSION}"
                 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
     endif()
 endforeach()
@@ -73,24 +74,16 @@ endif()
 configure_file("${CMAKE_CURRENT_LIST_DIR}/wix_resources/sunshine-installer.wxs"
         "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs" @ONLY)
 
-set(CPACK_WIX_EXTRA_SOURCES
-        "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs"
-)
-set(CPACK_WIX_PATCH_FILE
-        "${WIX_BUILD_PARENT_DIRECTORY}/patch.xml"
-)
+set(CPACK_WIX_EXTRA_SOURCES "${WIX_BUILD_PARENT_DIRECTORY}/sunshine-installer.wxs")
+set(CPACK_WIX_PATCH_FILE "${WIX_BUILD_PARENT_DIRECTORY}/patch.xml")
 # CPack's default WiX template blocks downgrades. Sunshine users commonly switch
 # between release and PR builds, so allow any build to replace the installed one.
 # https://docs.firegiant.com/wix/schema/wxs/majorupgrade/#allowdowngrades
-set(CPACK_WIX_TEMPLATE
-        "${WIX_BUILD_PARENT_DIRECTORY}/wix.template.in"
-)
+set(CPACK_WIX_TEMPLATE "${WIX_BUILD_PARENT_DIRECTORY}/wix.template.in")
 
 # Copy root LICENSE and rename to have .txt extension
-file(COPY "${CMAKE_SOURCE_DIR}/LICENSE"
-        DESTINATION "${CMAKE_BINARY_DIR}")
-file(RENAME "${CMAKE_BINARY_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/LICENSE.txt")
-set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_BINARY_DIR}/LICENSE.txt")  # cpack will covert this to an RTF if it is txt
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_BINARY_DIR}/LICENSE.txt")
+configure_file("${CMAKE_SOURCE_DIR}/LICENSE" "${CPACK_RESOURCE_FILE_LICENSE}" COPYONLY)
 
 # https://cmake.org/cmake/help/latest/cpack_gen/wix.html#variable:CPACK_WIX_ARCHITECTURE
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")

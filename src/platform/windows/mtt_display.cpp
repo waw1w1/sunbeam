@@ -368,6 +368,15 @@ namespace platf::super_screen {
     }
   }
 
+  bool mtt_display_t::current_target(LUID &adapter, UINT32 &target) {
+    try {
+      const auto device = installation();
+      return device && locate_target(device->node, adapter, target);
+    } catch (const std::exception &) {
+      return false;
+    }
+  }
+
   bool mtt_display_t::prepare(unsigned width, unsigned height, unsigned hz, LUID &adapter, UINT32 &target, std::string &error, std::stop_token stop) {
     error.clear();
     try {

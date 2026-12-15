@@ -26,16 +26,32 @@ namespace stream {
   /** @brief Optional per-second draw timing measured entirely on the Moonbeam client. */
   struct renderer_sample_t {
     static constexpr std::uint16_t type = 0x5516;  ///< Client diagnostics on authenticated control V2.
-    std::uint32_t sequence, window_ms;  ///< Report serial and measurement interval.
-    std::uint32_t received, drawn, committed;  ///< Received updates, draw calls and completed submissions.
-    std::uint32_t applied_sent, ready_sent, resets, throttle;  ///< Feedback attempts and ENet throttle, or UINT32_MAX.
-    std::uint32_t patch_mean_us, patch_p95_us;  ///< Arrival to overlay submission callback.
-    std::uint32_t video_count, video_mean_us, video_p95_us;  ///< Reference video timing on the same phone.
+    std::uint32_t sequence;  ///< Report sequence number.
+    std::uint32_t window_ms;  ///< Measurement interval in milliseconds.
+    std::uint32_t received;  ///< Updates received by the client.
+    std::uint32_t drawn;  ///< Drawing calls issued.
+    std::uint32_t committed;  ///< Completed overlay submissions.
+    std::uint32_t applied_sent;  ///< Version 1 APPLIED feedback attempts.
+    std::uint32_t ready_sent;  ///< Version 1 READY feedback attempts.
+    std::uint32_t resets;  ///< Renderer resets.
+    std::uint32_t throttle;  ///< ENet throttle, or UINT32_MAX if unavailable.
+    std::uint32_t patch_mean_us;  ///< Mean arrival-to-commit time in microseconds.
+    std::uint32_t patch_p95_us;  ///< 95th percentile arrival-to-commit time in microseconds.
+    std::uint32_t video_count;  ///< Timed video frames.
+    std::uint32_t video_mean_us;  ///< Mean video submission latency in microseconds.
+    std::uint32_t video_p95_us;  ///< 95th percentile video submission latency in microseconds.
     std::uint32_t superseded;  ///< Updates replaced before drawing.
     bool timed = false;  ///< Version 2 replaces two diagnostic counters with a second timing pair.
-    std::uint32_t work_mean_us = 0, work_p95_us = 0;  ///< Same commits with only confirmed base presentation waits removed.
+    std::uint32_t work_mean_us = 0;  ///< Mean commit time excluding verified video waits, in microseconds.
+    std::uint32_t work_p95_us = 0;  ///< 95th percentile of the same adjusted times, in microseconds.
 
-    /** @brief Accept complete, fresh samples. Drawing and receipt can occur in different reporting windows. */
+    /**
+     * @brief Accept complete, fresh samples. Drawing and receipt can occur in different reporting windows.
+     *
+     * @param payload Network-order renderer statistics.
+     * @param previous Last accepted report sequence, if any.
+     * @return A validated report, or no value for stale or malformed input.
+     */
     static std::optional<renderer_sample_t> decode(std::string_view payload, std::optional<std::uint32_t> previous) {
       std::array<std::uint32_t, 16> values {};
       if (payload.size() != values.size() * 4) {
@@ -75,25 +91,54 @@ namespace stream {
 
     /** @brief Totals exclude ordinary video and reverse-path client feedback. */
     struct counters_t {
-      std::uint64_t packets = 0, bytes = 0, retries = 0;  ///< Encrypted messages successfully queued to ENet.
-      std::uint64_t applied = 0, restored = 0, coalesced = 0;  ///< Applied reports, forced video and superseded unsent snapshots.
-      std::uint64_t rejected = 0, resets = 0, expired = 0;  ///< Transport failures, client resets and lost draw progress.
-      std::uint64_t ack_us = 0, slow = 0;  ///< Time to renderer confirmation and switches triggered by slow draws.
-      std::uint64_t retired = 0, retired_us = 0;  ///< Draws confirmed after a newer video base or acknowledgment.
+      std::uint64_t packets = 0;  ///< Encrypted messages accepted by ENet.
+      std::uint64_t bytes = 0;  ///< Total encrypted message bytes.
+      std::uint64_t retries = 0;  ///< Repeated transmissions.
+      std::uint64_t applied = 0;  ///< Confirmed drawings on the current base.
+      std::uint64_t restored = 0;  ///< Forced video refreshes.
+      std::uint64_t coalesced = 0;  ///< Unsent snapshots replaced by newer ones.
+      std::uint64_t rejected = 0;  ///< Failed transport submissions.
+      std::uint64_t resets = 0;  ///< Client reset reports.
+      std::uint64_t expired = 0;  ///< Draws abandoned after a timeout.
+      std::uint64_t ack_us = 0;  ///< Total time to drawing confirmation in microseconds.
+      std::uint64_t slow = 0;  ///< Switches to video due to slow drawing.
+      std::uint64_t timely = 0;  ///< Late confirmations explained by bounded return-path jitter.
+      std::uint64_t pauses = 0;  ///< Brief video-only periods after measured compositor pressure.
+      std::uint64_t retired = 0;  ///< Late confirmations for superseded drawings.
+      std::uint64_t retired_us = 0;  ///< Total time to those confirmations in microseconds.
       std::uint64_t queued_us = 0;  ///< Accumulated encoder-to-control delay on first sends.
-      std::uint64_t snapshots = 0, parity = 0, repairs = 0;  ///< First sends, XOR packets and selectively resent data packets.
-      std::uint64_t referenced = 0, broad = 0, costly = 0;  ///< Reused drawings, broad patches and video cost wins.
-      std::uint64_t beyond_legacy = 0, credit_denied = 0;  ///< Larger than v1's grid and shared budget refusals.
+      std::uint64_t snapshots = 0;  ///< First sends of complete updates.
+      std::uint64_t parity = 0;  ///< XOR parity packets.
+      std::uint64_t repairs = 0;  ///< Selectively retransmitted fragments.
+      std::uint64_t referenced = 0;  ///< Updates using a confirmed reference.
+      std::uint64_t broad = 0;  ///< Updates spanning a broad region.
+      std::uint64_t costly = 0;  ///< Decisions favoring cheaper video.
+      std::uint64_t atlas_full = 0;  ///< Updates exceeding the pixel atlas capacity.
+      std::uint64_t refining = 0;  ///< Detail passes kept on video.
+      std::uint64_t no_fit = 0;  ///< Draw commands exceeding the available packet size.
+      std::uint64_t beyond_legacy = 0;  ///< Updates exceeding the original tile limit.
+      std::uint64_t credit_denied = 0;  ///< Updates denied by the shared budget.
       std::uint64_t patterned = 0;  ///< Snapshots sent with at least one verified bitmap repeat.
       std::uint64_t foreground = 0;  ///< Snapshots sent over a confirmed, unchanged drawing.
       std::uint64_t interleaved = 0;  ///< Single-packet drawings admitted between moving pictures.
       std::uint64_t rechecks = 0;  ///< Long pauses shortened after the phone submitted all outstanding drawings.
       std::uint64_t verified = 0;  ///< Rechecks that needed measured base waiting to qualify.
-      std::uint64_t patch_pixels = 0, video_pixels = 0, compared_video = 0;  ///< V3 source changes, independent of video compression.
+      std::uint64_t patch_pixels = 0;  ///< Changed source pixels sent as drawings.
+      std::uint64_t video_pixels = 0;  ///< Changed source pixels sent as video.
+      std::uint64_t compared_video = 0;  ///< Video pictures with a measured change count.
       std::uint64_t padding_saved = 0;  ///< FEC tail bytes omitted from successfully sent AV1 pictures.
     };
 
-    /** @brief Reserve room for protocol overhead and never enlarge the smallest ordinary video datagram. */
+    /**
+     * @brief Reserve room for protocol overhead and never enlarge the smallest ordinary video datagram.
+     *
+     * @param width Input width in pixels.
+     * @param height Input height in pixels.
+     * @param packet_size Negotiated video datagram size in bytes.
+     * @param kbps Negotiated video bitrate in kilobits per second.
+     * @param fps Negotiated video frame rate.
+     * @param credit Optional budget shared with video and repair.
+     */
     local_update_channel_t(int width, int height, int packet_size, int kbps, int fps, video_budget_t *credit = nullptr):
         width(width),
         height(height),
@@ -121,7 +166,7 @@ namespace stream {
         fields[i] = boost::endian::load_big_u32(reinterpret_cast<const unsigned char *>(payload.data()) + 4 * i);
       }
       const auto [version, status, seq, frame, w, h] = fields;
-      if (version < 1 || version > 3) {
+      if (version < 1 || version > 4) {
         return false;
       }
       std::lock_guard lock(mutex);
@@ -147,13 +192,16 @@ namespace stream {
         failed = base != 0;
         ++stats.resets;
         slow_draws = 0;
+        timely_until = paced_until = {};
         cooldown = now + 1s;
         return true;
       }
       if (w != width || h != height || !frame) {
         return false;
       }
-      if (status == 1 && !seq && now >= cooldown) {
+      // Only READY uses the sequence field as a surface selector. An old renderer or
+      // a delayed heartbeat must never re-enable SDR drawing over a PQ picture.
+      if (status == 1 && seq == unsigned(hdr) && (!hdr || version == 4) && now >= cooldown) {
         protocol = version;
         // The ENet control MTU is independent of the (often larger) RTP packet size.
         limit = std::min(limit, body_limit);
@@ -192,9 +240,23 @@ namespace stream {
       if (warmup) {
         --warmup;
       } else {
-        slow_draws = elapsed > receipt.rtt + draw_budget ? slow_draws + 1 : 0;
+        // A round trip includes transport jitter and the wait for a compositor callback.
+        // A healthy renderer can absorb one short ACK variation, never a stalled submission.
+        const auto target = receipt.rtt + draw_budget;
+        const bool late = elapsed > target;
+        const bool timely = late && now < timely_until && elapsed <= std::min(45ms, target + 8ms);
+        stats.timely += timely;
+        slow_draws = late && !timely ? slow_draws + 1 : 0;
       }
       if (slow_draws >= 4) {
+        // A renderer that just demonstrated sustained throughput can briefly drain
+        // on video without renegotiating its surface. Never extend a repeated stall.
+        if (now < paced_until && elapsed <= 45ms && now - video_only_until >= 1500ms) {
+          video_only_until = now + 2 * draw_budget;
+          slow_draws = 0;
+          ++stats.pauses;
+          return true;
+        }
         ++stats.slow;
         failed = true;
         cooldown = now + 3s;
@@ -202,7 +264,12 @@ namespace stream {
       return true;
     }
 
-    /** @brief Use the phone's recent control measurement when the host's ACK interval understates network time. */
+    /**
+     * @brief Use the phone's recent control measurement when the host's ACK interval understates network time.
+     *
+     * @param hundredths Round-trip time in hundredths of a millisecond.
+     * @param now Local receipt time.
+     */
     void observe_rtt(std::uint32_t hundredths, clock::time_point now) {
       if (hundredths && hundredths <= 6000) {
         std::lock_guard lock(mutex);
@@ -211,12 +278,20 @@ namespace stream {
       }
     }
 
-    /** @brief Learn typical transported non-key picture size without encoding a second version of the frame. */
+    /**
+     * @brief Learn typical transported non-key picture size without encoding a second version of the frame.
+     *
+     * @param bytes Padded video cost in bytes, or zero to skip the sample.
+     * @param protect Whether recent loss warrants fragment protection.
+     * @param congested Whether to limit optional traffic.
+     * @param now Current sender time.
+     * @param omitted Tail padding excluded from the transmitted frame.
+     */
     void observe_video(std::uint64_t bytes, bool protect, bool congested, clock::time_point now, std::uint64_t omitted = 0) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
       stats.padding_saved += omitted;
-      if (protocol == 3) {
+      if (protocol >= 3) {
         // Compare a new drawing against what the compact video actually sent.
         bytes -= std::min(bytes, omitted);
       }
@@ -232,7 +307,12 @@ namespace stream {
       }
     }
 
-    /** @brief Reduce the optional work on a slow UI and protect fragmented updates during loss. */
+    /**
+     * @brief Reduce the optional work on a slow UI and protect fragmented updates during loss.
+     *
+     * @param sample Validated rendering statistics.
+     * @param now Local receipt time.
+     */
     void observe_renderer(const renderer_sample_t &sample, clock::time_point now) {
       using namespace std::chrono_literals;
       std::lock_guard lock(mutex);
@@ -246,6 +326,22 @@ namespace stream {
       const auto video_wait = mixed && sample.video_count ? std::min(std::chrono::microseconds(sample.video_mean_us), std::chrono::duration_cast<std::chrono::microseconds>(draw_budget) / 2) : 0us;
       const auto mean = std::chrono::microseconds(sample.patch_mean_us);
       const auto tail = std::chrono::microseconds(sample.patch_p95_us);
+      bool paced = false;
+      if (protocol == 4 && (sample.received >= 4 || sample.resets)) {
+        // Callback latency can include several overlapping presentation intervals.
+        // Count real commits as well. Two submissions may straddle a report boundary.
+        const bool drained = sample.timed && sample.window_ms >= 500 && sample.window_ms <= 1500 &&
+                             !sample.resets && sample.committed >= 4 && sample.superseded <= sample.received / 8 &&
+                             sample.received <= sample.committed + sample.superseded + 2 && sample.committed <= sample.received + 2 &&
+                             sample.drawn + 2 >= sample.committed && mean > 0us && tail > 0us;
+        // A busy but stable surface presents at least three frames per two draw
+        // budgets without a growing queue. Allow a single extra display interval.
+        paced = drained && sample.committed * draw_budget * 2 >= 3ms * sample.window_ms &&
+                mean <= draw_budget + 4ms && tail <= draw_budget + 8ms;
+        paced_until = paced ? now + 1500ms : clock::time_point {};
+        const bool timely = paced || (drained && mean <= draw_budget && tail <= draw_budget + 4ms);
+        timely_until = timely ? now + 1500ms : clock::time_point {};
+      }
       const bool smooth = sample.video_count && sample.video_p95_us && std::chrono::microseconds(sample.video_p95_us) <= draw_budget;
       const bool stalled = mixed && sample.committed && std::max(mean, tail) > 45ms;
       const bool backlog = sample.committed + 1 < sample.received || sample.superseded > 1;
@@ -254,7 +350,7 @@ namespace stream {
       // Only credit time the phone spent with a finished drawing waiting
       // for this exact video picture. Keep the raw tail and pressure limits.
       const auto work = std::chrono::microseconds(sample.work_mean_us);
-      const bool measured = protocol == 3 && sample.timed && only_mixed && accounted && !stalled && sample.work_mean_us && sample.work_p95_us &&
+      const bool measured = protocol >= 3 && sample.timed && only_mixed && accounted && !stalled && sample.work_mean_us && sample.work_p95_us &&
                             sample.committed <= sample.received + 1 && sample.video_count + 1 >= sample.received &&
                             work < mean && work <= draw_budget && std::chrono::microseconds(sample.work_p95_us) <= draw_budget;
       const auto base_wait = measured ? std::min({mean - work, video_wait / 2, 4000us}) : 0us;
@@ -288,35 +384,47 @@ namespace stream {
       if (sample.throttle < 32) {
         protect_until = now + 2s;
       }
-      if ((sample.committed >= 4 && late) || (sample.received >= 8 && sample.superseded > sample.received / 2)) {
+      if ((sample.committed >= 4 && late && !paced) || (sample.received >= 8 && sample.superseded > sample.received / 2)) {
         busy_until = now + 1500ms;
+      }
+    }
+
+    /**
+     * @brief Require a fresh READY for the actual output after an SDR/HDR transition.
+     *
+     * @param enabled Whether the active stream carries HDR10.
+     */
+    void set_hdr(bool enabled) {
+      std::lock_guard lock(mutex);
+      if (hdr != enabled) {
+        retire_locked();
+        hdr = enabled;
       }
     }
 
     /** @brief Stop retransmission when the encoder or its capture device is replaced. Retain the session serial. */
     void retire() {
       std::lock_guard lock(mutex);
-      cancel_pending();
-      base = 0;
-      ready_until = {};
-      smooth_until = {};
-      recheck.reset();
-      last_mixed = stats.interleaved;
-      last_snapshots = stats.snapshots;
-      failed = false;
-      slow_draws = oversize = 0;
+      retire_locked();
     }
 
-    /** @brief Supply a confirmed reference and byte estimate without waiting for a newer acknowledgment. */
+    /**
+     * @brief Supply a confirmed reference and byte estimate without waiting for a newer acknowledgment.
+     *
+     * @param now Capture time for the next decision.
+     * @param update Optional request to populate with the format, reference and budget.
+     * @return Local update mode permitted for this capture.
+     */
     update_t::mode_e prepare(clock::time_point now, update_t *update = nullptr) {
       std::lock_guard lock(mutex);
-      const bool active = available(now) && (protocol >= 2 || now >= video_only_until);
+      const bool active = available(now) && now >= video_only_until;
       if (update) {
+        update->color = color();
         update->adaptive = active && protocol >= 2;
-        update->patterns = active && protocol == 3;
+        update->patterns = active && protocol >= 3;
         update->interleaved = update->patterns && !base && now < smooth_until && now >= defer_mixing && now >= busy_until;
         update->pattern_count = 0;
-        update->changed_pixels = 0;
+        update->changed_pixels = update->bitmap_pixels = 0;
         update->background = 0;
         update->serial = next_serial();
         update->reference = base && drawn && update->serial - acknowledged <= update_t::history ? acknowledged : 0;
@@ -395,6 +503,15 @@ namespace stream {
       if (update.changed_pixels && !recovery && update.mode != update_t::mode_e::off) {
         stats.video_pixels += update.changed_pixels;
         ++stats.compared_video;
+        if (!update.size) {
+          if (update.refining) {
+            ++stats.refining;
+          } else if (update.bitmap_pixels > update_t::max_pixels) {
+            ++stats.atlas_full;
+          } else {
+            ++stats.no_fit;
+          }
+        }
       }
       return force ? decision_e::restore : decision_e::video;
     }
@@ -438,6 +555,10 @@ namespace stream {
         stats.patch_pixels += latest.changed_pixels;
         if (!last_send.time_since_epoch().count() || now - last_send > 500ms) {
           warmup = 4;
+          // A new run needs a chance to produce its first one-second timing report.
+          if (protocol == 4) {
+            timely_until = now + 1200ms;
+          }
         }
         const auto network = now - client_sample < 2s ? std::max(client_rtt, rtt) : rtt;
         history[sequence % history.size()] = {sequence, base, queued, network};
@@ -475,13 +596,38 @@ namespace stream {
       return success;
     }
 
-    /** @brief Snapshot session counters without touching the video packet counters. */
+    /**
+     * @brief Snapshot session counters without touching the video packet counters.
+     *
+     * @return A consistent copy of the accumulated channel statistics.
+     */
     counters_t counters() {
       std::lock_guard lock(mutex);
       return stats;
     }
 
   private:
+    /** @brief Select the command encoding while holding the channel lock. */
+    update_t::color_e color() const {
+      using color_t = update_t::color_e;
+      return protocol < 4 ? color_t::legacy : hdr ? color_t::hdr :
+                                                    color_t::sdr;
+    }
+
+    /** @brief Release queued work and the old video reference without changing the connection protocol. */
+    void retire_locked() {
+      cancel_pending();
+      base = 0;
+      ready_until = {};
+      timely_until = paced_until = video_only_until = {};
+      smooth_until = {};
+      recheck.reset();
+      last_mixed = stats.interleaved;
+      last_snapshots = stats.snapshots;
+      failed = false;
+      slow_draws = oversize = 0;
+    }
+
     /** @brief Zero is reserved for READY, including at wraparound. */
     std::uint32_t next_serial() const {
       return sequence == UINT32_MAX ? 1 : sequence + 1;
@@ -517,11 +663,14 @@ namespace stream {
     /** @brief Reserve the complete transmission before suppressing video. Never send half a budget. */
     bool admit(const update_t &update, video::change_e change, clock::time_point now) {
       if (protocol >= 2) {
-        if (!update.adaptive || update.patterns != (protocol == 3) || (change != video::change_e::local && change != video::change_e::full) || update.serial != next_serial()) {
+        if (update.color != color() || !update.adaptive || update.patterns != (protocol >= 3) || (change != video::change_e::local && change != video::change_e::full) || update.serial != next_serial()) {
+          return false;
+        }
+        if (protocol == 4 && (boost::endian::load_big_u32(update.data.data()) != 4 || bool(update.data[19] & update_t::hdr_flag) != hdr)) {
           return false;
         }
         layout = local_update_fragments_t::plan(update.size, limit, now < protect_until);
-        if (!layout.count || (update.interleaved && (protocol != 3 || base || layout.count != 1 || now >= smooth_until || now < defer_mixing || now < busy_until))) {
+        if (!layout.count || (update.interleaved && (protocol < 3 || base || layout.count != 1 || now >= smooth_until || now < defer_mixing || now < busy_until))) {
           return false;
         }
         const auto cost = layout.wire();
@@ -567,15 +716,18 @@ namespace stream {
     std::chrono::milliseconds deadline {45}, draw_budget {};  ///< Maximum stall and normal compositor allowance.
     std::chrono::milliseconds client_rtt {};  ///< Network component of a phone draw acknowledgment.
     clock::time_point client_sample {}, last_draw {};  ///< Freshness of latency and renderer progress.
+    clock::time_point timely_until {};  ///< Expiration of the v4 renderer timing sample.
+    clock::time_point paced_until {};  ///< Expiration of sustained draw throughput evidence.
     unsigned warmup = 0;  ///< Do not treat the first few compositor starts as sustained slow drawing.
     unsigned slow_draws = 0;  ///< Successive acknowledgments exceeding two display intervals plus jitter.
     unsigned oversize = 0;  ///< Recent candidates too large for an independent overlay.
-    clock::time_point video_only_until {};  ///< Short backoff during high-entropy local motion.
+    clock::time_point video_only_until {};  ///< Bounded pause for legacy high entropy or transient compositor pressure.
     std::mutex mutex;  ///< Serializes renderer reports with the two producers of transport work.
     const std::uint32_t width, height;  ///< Expected visible dimensions.
     video_budget_t *const credit;  ///< Session-owned transport credit, when automatic protection is enabled.
     unsigned reserved = 0;  ///< Unsent first transmission, including all fragments and parity.
     unsigned protocol = 0;  ///< Renderer version selected by the first valid READY.
+    bool hdr = false;  ///< Actual stream transfer, independent of 10-bit SDR and launch intent.
     unsigned frame_budget = 0, video_cost = 0;  ///< Negotiated wire cap and moving average of non-key pictures.
     clock::time_point protect_until {}, busy_until {};  ///< Fresh loss reports and pressure on the renderer or link.
     clock::time_point smooth_until {}, defer_mixing {};  ///< Recent healthy video timing and compositor backoff.

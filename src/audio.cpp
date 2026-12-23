@@ -200,10 +200,11 @@ namespace audio {
 #endif
 
   void capture(safe::mail_t mail, config_t config, stream::session_t *channel_data) {
+    const bool viewer = config.flags[config_t::VIEWER];
     auto shutdown_event = mail->event<bool>(mail::shutdown);
 #ifdef _WIN32
-    // Only established streams reach this worker. Even video-only streams can send phone audio.
-    auto microphone_route = channel_data && !shutdown_event->peek() ? platf::audio::route_microphone() : nullptr;
+    // Only interactive streams may take over the host recording endpoints.
+    auto microphone_route = channel_data && !viewer && !shutdown_event->peek() ? platf::audio::route_microphone() : nullptr;
 #endif
     if (!config::audio.stream) {
       shutdown_event->view();
@@ -298,7 +299,7 @@ namespace audio {
     auto release_capture = util::fail_guard([&] {
       mic.reset();
       std::lock_guard lock {ref->routing_mutex};
-      const bool last = ref->capture_closed(config.flags[config_t::MUTE_ON_EXIT]);
+      const bool last = ref->capture_closed(config.flags[config_t::MUTE_ON_EXIT], viewer);
 #ifdef _WIN32
       if (last) {
         stop_audio_control(*ref.get());

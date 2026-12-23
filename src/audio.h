@@ -70,6 +70,7 @@ namespace audio {
       CUSTOM_SURROUND_PARAMS,  ///< Custom surround parameters
       CONTINUOUS_AUDIO,  ///< Continuous audio
       MUTE_ON_EXIT,  ///< Mute host playback after releasing the last established audio stream.
+      VIEWER,  ///< Read-only capture without host microphone or exit mute control.
       MAX_FLAGS  ///< Maximum number of flags
     };
 
@@ -89,7 +90,8 @@ namespace audio {
     // We want to change the sink for the first stream only
     std::mutex routing_mutex;  ///< Serializes the first capture open and final routing cleanup.
     unsigned active_captures {};  ///< Number of successfully opened capture sessions.
-    bool mute_on_exit {};  ///< Teardown preference of the final established capture.
+    bool mute_on_exit {};  ///< Teardown preference when the final capture closes.
+    bool last_interactive_mute {};  ///< Viewers may finish after their owner but cannot override its preference.
     bool route_started {};  ///< A session has attempted to configure routing.
 
     /** @brief Count a successfully opened microphone under the routing mutex. */
@@ -98,16 +100,21 @@ namespace audio {
     }
 
     /**
-     * @brief Remember only the preference of the final established capture to leave.
+     * @brief Apply the last interactive stream preference after all viewers leave.
      *
      * @param mute Whether to mute the restored playback endpoint.
+     * @param viewer Whether this capture is read-only.
      * @return True when the last active capture closes.
      */
-    bool capture_closed(bool mute) {
+    bool capture_closed(bool mute, bool viewer = false) {
+      if (!viewer) {
+        last_interactive_mute = mute;
+      }
       if (--active_captures != 0) {
         return false;
       }
-      mute_on_exit = mute;
+      mute_on_exit = last_interactive_mute;
+      last_interactive_mute = false;
       return true;
     }
 

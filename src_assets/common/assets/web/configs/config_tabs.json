@@ -5,6 +5,7 @@
     "options": {
       "locale": "en",
       "sunshine_name": "",
+      "super_screen_max_clients": 1,
       "min_log_level": 2,
       "global_prep_cmd": [],
       "system_tray": "enabled"

@@ -63,6 +63,19 @@ private:
   bool original_fresh_state;  ///< Fresh-state flag restored after each test.
 };
 
+/** @brief A friendly name cannot elevate or create viewer permissions across restarts. */
+TEST_F(ClientAuthorizationTest, ViewerRoleFollowsCertificateAcrossReload) {
+  const auto viewer = crypto::gen_creds("Moonbeam Viewer", 2048);
+  const auto owner = crypto::gen_creds("Moonlight", 2048);
+  ASSERT_FALSE(nvhttp::test_support::add_client("Desktop", viewer.x509, true).empty());
+  ASSERT_FALSE(nvhttp::test_support::add_client("MoonbeamViewer", owner.x509, true).empty());
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2);
+  EXPECT_EQ(clients.at(0).at("viewer"), true);
+  EXPECT_EQ(clients.at(1).at("viewer"), false);
+}
+
 TEST_F(ClientAuthorizationTest, CanonicalIdentityFailsClosedAndTracksEnableState) {
   const auto paired_credentials = test_utils::certificates::generate_ca_credentials();
   const auto crlf_certificate = test_utils::certificates::to_crlf_pem(paired_credentials.x509);

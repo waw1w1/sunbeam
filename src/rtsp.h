@@ -83,6 +83,7 @@ namespace rtsp_stream {
     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
 
     bool super_screen_launch = false;  ///< Display configuration was supplied by an exclusive super screen launch.
+    bool viewer = false;  ///< Read-only role bound to the authenticated certificate.
     bool mute_host_audio_on_exit {};  ///< Mute the restored Windows playback endpoint when this is the final audio session.
     bool host_audio;  ///< Whether host audio should be played locally.
     std::string unique_id;  ///< Moonlight client unique identifier for this launch request.

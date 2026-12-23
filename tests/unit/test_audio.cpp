@@ -39,6 +39,18 @@ TEST(AudioExitTest, LastEstablishedCaptureControlsExitRegardlessOfEarlierPrefere
   }
 }
 
+/** @brief Viewer teardown cannot change the owner's requested audio restoration. */
+TEST(AudioExitTest, ViewerCannotOverrideOwnerInEitherDisconnectOrder) {
+  for (const bool owner_first : {false, true}) {
+    audio_ctx_t ctx {};
+    ctx.capture_opened();
+    ctx.capture_opened();
+    EXPECT_FALSE(ctx.capture_closed(owner_first, !owner_first));
+    EXPECT_TRUE(ctx.capture_closed(!owner_first, owner_first));
+    EXPECT_TRUE(ctx.mute_on_exit);
+  }
+}
+
 TEST(AudioRecoveryTest, ReopensImmediatelyWhenTheInputIsReady) {
   int opens = 0;
   EXPECT_TRUE(audio::tests::reopen_audio_capture([&] {

@@ -8,6 +8,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <utility>
 
 namespace super_screen {
   /** @brief Selects the source of the virtual display dimensions. */
@@ -44,6 +45,8 @@ namespace super_screen {
     void recover(const std::filesystem::path &path);
     /** @brief Stop background layout recovery and wait for its worker before display teardown. */
     void stop_retry();
+    /** @brief Return the verified virtual desktop pixel dimensions, or zeroes when inactive. */
+    std::pair<int, int> viewer_size();
     /**
      * @brief Get the exclusive GDI name or an empty string for an ordinary desktop.
      * @param refresh Revalidate the target at capture creation, including after a DXGI invalidation.

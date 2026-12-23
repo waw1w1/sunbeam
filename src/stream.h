@@ -99,6 +99,9 @@ namespace stream {
      */
     const std::string &client_cert(session_t &session);
 
+    /** @brief Whether this stream must stop before the display owner exits. */
+    bool is_viewer(const session_t &session);
+
     /**
      * @brief Access the diagnostic measurements owned by an active streaming session.
      * @param session Stream receiving video encoder output.

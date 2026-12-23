@@ -277,6 +277,7 @@ namespace config {
     int packetsize;  ///< Maximum payload size for network packets.
 
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
+    int super_screen_max_clients = 1;  ///< Total Super Screen connections, including the owner.
   };
 
   /**

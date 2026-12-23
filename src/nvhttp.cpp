@@ -238,6 +238,7 @@ namespace nvhttp {
     std::string uuid;  ///< Persistent Moonlight client UUID associated with the certificate.
     std::string cert;  ///< Certificate PEM string or path.
     bool enabled = true;  ///< Whether this persisted client entry may connect.
+    bool viewer = false;  ///< Read-only role derived from the paired certificate, independent of its friendly name.
   };
 
   /**
@@ -364,13 +365,34 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Recognize the dedicated viewer identity, including previously paired certificates.
+   * @param certificate Peer certificate whose subject was signed at pairing.
+   * @return Whether the certificate is restricted to viewing.
+   */
+  bool viewer_certificate(const X509 *certificate) {
+    auto *subject = X509_get_subject_name(certificate);
+    for (int i = X509_NAME_get_index_by_NID(subject, NID_commonName, -1); i >= 0; i = X509_NAME_get_index_by_NID(subject, NID_commonName, i)) {
+      const auto *value = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, i));
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+      const auto length = ASN1_STRING_get_length(value);
+#else
+      const auto length = static_cast<std::size_t>(ASN1_STRING_length(value));
+#endif
+      if (std::string_view(reinterpret_cast<const char *>(ASN1_STRING_get0_data(value)), length) == "Moonbeam Viewer") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * @brief Rebuild the GameStream trust stores from enabled paired-client records.
    *
    * @note The caller must hold `client_auth_mutex()`.
    */
   void rebuild_client_cert_chain() {
     cert_chain.clear();
-    for (const auto &named_cert : client_root.named_devices) {
+    for (auto &named_cert : client_root.named_devices) {
       if (!named_cert.enabled) {
         continue;
       }
@@ -381,6 +403,7 @@ namespace nvhttp {
         continue;
       }
 
+      named_cert.viewer = viewer_certificate(certificate.get());
       cert_chain.add(std::move(certificate));
     }
   }
@@ -531,13 +554,13 @@ namespace nvhttp {
    * @brief Resolve the enabled paired identity of this request, including HTTP keep-alive requests.
    *
    * @param request HTTPS request to identify.
-   * @return Client certificate in PEM form and paired name, both empty on failure.
+   * @return Paired identity and permissions, with an empty certificate on failure.
    */
-  std::pair<std::string, std::string> request_identity(const req_https_t &request) {
+  named_cert_t request_identity(const req_https_t &request) {
     auto certificate = SimpleWeb::Server<SunshineHTTPS>::peer_certificate(*request);
     std::lock_guard lock {client_auth_mutex()};
     if (const auto *client = certificate ? enabled_client(certificate.get()) : nullptr) {
-      return {crypto::pem(certificate), client->name};
+      return *client;
     }
     return {};
   }
@@ -836,7 +859,10 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    std::tie(launch_session->client_cert, launch_session->client_name) = request_identity(request);
+    auto identity = request_identity(request);
+    launch_session->client_cert = std::move(identity.cert);
+    launch_session->client_name = std::move(identity.name);
+    launch_session->viewer = identity.viewer;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     std::array<unsigned char, 8> raw_payload;
@@ -1210,7 +1236,7 @@ namespace nvhttp {
     bool same_hash = hash.size() == sess.clienthash.size() && std::equal(hash.begin(), hash.end(), sess.clienthash.begin());
     auto verify = crypto::verify256(crypto::x509(client.cert), secret, sign);
     bool paired = false;
-    if (same_hash && verify) {
+    if (same_hash && verify && viewer_certificate(x509.get()) == (sess.async_insert_pin.device_name == "MoonbeamViewer")) {
       // The client is now successfully paired and will be authorized to connect
       paired = !add_authorized_client(client.name, std::move(client.cert)).empty();
     }
@@ -1540,6 +1566,16 @@ namespace nvhttp {
 
     tree.put("root.appversion", VERSION);
     tree.put("root.GfeVersion", GFE_VERSION);
+    tree.put("root.MoonbeamViewer", 2);
+    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
+      if (request_identity(request).viewer && super_screen::sessions().has_owner()) {
+        const auto [width, height] = super_screen::backend::viewer_size();
+        if (width && height) {
+          tree.put("root.ViewerWidth", width);
+          tree.put("root.ViewerHeight", height);
+        }
+      }
+    }
     tree.put("root.SunshineTelemetryVersion", 1);
     tree.put("root.SunshineNetworkFeedbackVersion", 1);
     tree.put("root.SunshineVideoRepairVersion", 1);
@@ -1615,6 +1651,7 @@ namespace nvhttp {
       named_cert_node["name"] = named_cert.name;
       named_cert_node["uuid"] = named_cert.uuid;
       named_cert_node["enabled"] = named_cert.enabled;
+      named_cert_node["viewer"] = named_cert.viewer;
       named_cert_nodes.push_back(named_cert_node);
     }
 
@@ -1713,11 +1750,19 @@ namespace nvhttp {
 
     const auto appid = resume ? 0 : util::from_view(get_arg(args, "appid"));
     const bool first = *active_sessions == 0;
-    if (!resume || (first && args.contains("localAudioPlayMode"))) {
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    }
     auto launch_session = make_launch_session(host_audio, args, request);
-    const auto prepared = prepare_screen(args, *launch_session);
+    if (launch_session->client_cert.empty() || launch_session->viewer != args.contains("viewer")) {
+      return fail(element, 403, "The paired client role does not match this request");
+    }
+    if (launch_session->viewer && (!resume || first || get_arg(args, "viewer") != "1" || args.contains("sunshineSuperScreen") || args.contains("muteHostAudioOnExit") || launch_session->gcmap || get_arg(args, "remoteControllersBitmap", "0") != "0")) {
+      return fail(element, 403, "This client cannot request that stream");
+    }
+    if (!resume || (first && args.contains("localAudioPlayMode"))) {
+      launch_session->host_audio = host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+    }
+    const auto prepared = launch_session->viewer ?
+                            super_screen::sessions().begin_viewer(launch_session->id, launch_session->client_cert, config::stream.super_screen_max_clients) :
+                            prepare_screen(args, *launch_session);
     if (prepared.code != 200) {
       return fail(element, prepared.code, prepared.message);
     }
@@ -1725,6 +1770,12 @@ namespace nvhttp {
       super_screen::sessions().end(launch_session->id);
     });
 
+    if (launch_session->viewer) {
+      const auto [width, height] = super_screen::backend::viewer_size();
+      if (!width || !height || launch_session->width != width || launch_session->height != height || get_arg(args, "mode", "") != std::format("{}x{}x30", width, height)) {
+        return fail(element, 409, "Super Screen size changed or unavailable");
+      }
+    }
     if (first) {
       // Probe after display preparation: a topology change can select a different GPU.
       if (!launch_session->super_screen_launch) {
@@ -1888,7 +1939,8 @@ namespace nvhttp {
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
     https_server.install_screen_route(super_screen::sessions(), [](const auto &request) {
-      return request_identity(request).first;
+      auto client = request_identity(request);
+      return client.viewer ? std::string {} : client.cert;
     });
     https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
       start_stream(false, host_audio, https_server.stream_requests().cancelling(), resp, req);
@@ -1898,6 +1950,11 @@ namespace nvhttp {
     };
     https_server.resource["^/cancel$"]["GET"] = [&https_server](auto resp, auto req) {
       print_req<SunshineHTTPS>(req);
+      const auto client = request_identity(req);
+      if (client.cert.empty() || client.viewer) {
+        write_stream_result(resp, "root.cancel", {403, "This client cannot cancel the application"});
+        return;
+      }
       https_server.stream_requests().cancel(std::move(resp));
     };
 
@@ -2022,7 +2079,7 @@ namespace nvhttp {
           return 1;
         };
         server->resource["^/identity$"]["GET"] = [observe_identity = std::move(observe_identity)](auto response, auto request) {
-          observe_identity(request_identity(request).second);
+          observe_identity(request_identity(request).name);
           response->write("ok");
         };
       }

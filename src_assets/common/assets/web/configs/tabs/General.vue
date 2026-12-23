@@ -73,6 +73,14 @@ function removeCmd(index) {
       <div class="form-text">{{ $t('config.sunshine_name_desc') }}</div>
     </div>
 
+    <div v-if="platform === 'windows'" class="mb-3">
+      <label for="super_screen_max_clients" class="form-label">{{ $t('config.super_screen_max_clients') }}</label>
+      <input type="number" class="form-control" id="super_screen_max_clients" min="1" max="2147483647" step="1"
+             v-model="config.super_screen_max_clients" aria-describedby="super_screen_limit_help"
+             @change="config.super_screen_max_clients = Math.min(2147483647, Math.max(1, Math.trunc(config.super_screen_max_clients) || 1))" />
+      <div id="super_screen_limit_help" class="form-text">{{ $t('config.super_screen_max_clients_desc') }}</div>
+    </div>
+
     <!-- Log Level -->
     <ConfigSelect id="min_log_level" v-model="config.min_log_level"
                   :values="['0', '1', '2', '3', '4', '5', '6']" />

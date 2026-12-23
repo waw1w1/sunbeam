@@ -228,6 +228,41 @@ namespace {
     }
   };
 
+  /** @brief Viewers share only a connected owner's display and never trigger layout work. */
+  TEST_F(SuperScreenSessions, ViewerLimitIncludesOwnerAndPendingReservations) {
+    EXPECT_EQ(sessions.begin_viewer(2, "V", 2).code, 409);
+    ASSERT_EQ(sessions.begin(1, "A", {}).code, 200);
+    ASSERT_TRUE(sessions.claim(1));
+    sessions.connect(1);
+    EXPECT_FALSE(sessions.has_owner());
+    EXPECT_EQ(sessions.begin_viewer(2, "V", 2).code, 409);
+    ASSERT_EQ(sessions.update("A", display).code, 200);
+    ASSERT_TRUE(sessions.has_owner());
+    EXPECT_EQ(sessions.begin_viewer(2, "", 2).code, 403);
+    EXPECT_EQ(sessions.begin_viewer(2, "V", 1).code, 409);
+    EXPECT_EQ(sessions.begin_viewer(1, "V", 2).code, 409);
+    ASSERT_EQ(sessions.begin_viewer(2, "V", 2).code, 200);
+    EXPECT_EQ(sessions.begin_viewer(3, "W", 3).code, 409);
+    ASSERT_TRUE(sessions.claim(2));
+    sessions.connect(2);
+    EXPECT_EQ(sessions.begin_viewer(3, "V", 3).code, 409);
+    EXPECT_EQ(sessions.begin_viewer(3, "W", 2).code, 409);
+    EXPECT_EQ(sessions.update("V", {}).code, 409);
+    EXPECT_EQ(sessions.update("A", {}).code, 409);
+    ASSERT_EQ(sessions.begin_viewer(3, "W", 3).code, 200);
+    ASSERT_TRUE(sessions.retire_pending(3));
+    sessions.end(3);
+    sessions.end(2);
+    EXPECT_EQ(applies, 1);
+    EXPECT_EQ(restores, 0);
+    ASSERT_EQ(sessions.begin_viewer(4, "V", 2).code, 200);
+    sessions.disconnect(1);
+    EXPECT_FALSE(sessions.has_owner());
+    sessions.end(4);
+    sessions.end(1);
+    EXPECT_EQ(restores, 1);
+  }
+
   /** @brief Live requests carry no HDR field and must inherit only their authenticated launch generation. */
   TEST_F(SuperScreenSessions, HdrSurvivesRotationRefreshAndReenableButNotAnSdrResume) {
     ASSERT_EQ(sessions.begin(1, "A", display, true).code, 200);

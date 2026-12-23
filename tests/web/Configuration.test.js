@@ -165,6 +165,19 @@ describe('NVENC split frame encoding', () => {
 })
 
 describe('configuration accessibility', () => {
+  it('counts the owner in the Windows Super Screen limit', async () => {
+    const config = { ...configTabs.find(tab => tab.id === 'general').options }
+    const wrapper = mount(General, { props: { platform: 'windows', config }, global: globalOptions })
+    const input = wrapper.get('#super_screen_max_clients')
+    expect(input.element.value).toBe('1')
+    await input.setValue('2')
+    expect(config.super_screen_max_clients).toBe(2)
+    await input.setValue('0')
+    expect(config.super_screen_max_clients).toBe(1)
+    await wrapper.setProps({ platform: 'linux' })
+    expect(wrapper.find('#super_screen_max_clients').exists()).toBe(false)
+  })
+
   it('gives every global prep command input an accessible label', () => {
     const wrapper = mount(General, {
       props: {

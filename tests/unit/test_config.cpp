@@ -233,6 +233,15 @@ TEST_F(ConfigPersistenceTest, ParsesFp16SdrGammaEncodedOption) {
   EXPECT_FALSE(config::video.fp16_sdr_gamma_encoded);
 }
 
+/** @brief The owner always occupies the first slot, including with legacy configuration files. */
+TEST_F(ConfigPersistenceTest, SuperScreenLimitDefaultsToOneAndAcceptsPositiveCounts) {
+  EXPECT_EQ(1, config::stream.super_screen_max_clients);
+  config::apply_config_for_test("super_screen_max_clients = 0\n");
+  EXPECT_EQ(1, config::stream.super_screen_max_clients);
+  config::apply_config_for_test("super_screen_max_clients = 2\n");
+  EXPECT_EQ(2, config::stream.super_screen_max_clients);
+}
+
 /** @brief Automatic FEC and pacing are independent and preserve the manual value. */
 TEST_F(ConfigPersistenceTest, ParsesIndependentNetworkControls) {
   config::apply_config_for_test("auto_fec = enabled\npacket_pacing = disabled\nfec_percentage = 0\n");

@@ -186,6 +186,41 @@ namespace super_screen {
     }
 
     /**
+     * @brief Reserve a read-only slot and pin the owner's desktop until departure.
+     * @param id New launch generation.
+     * @param cert Authenticated viewer certificate.
+     * @param limit Total participants including the owner.
+     * @return Admission result before checking the pinned desktop size.
+     */
+    result_t begin_viewer(std::uint32_t id, const std::string &cert, std::size_t limit) {
+      std::lock_guard lock(mutex_);
+      if (cert.empty()) {
+        return {403, "A paired viewer is required"};
+      }
+      if (!has_owner_locked() || std::ranges::any_of(entries_, [&](const auto &item) {
+            return item.second->phase != connected || item.second->cert == cert;
+          })) {
+        return {409, "A stable Super Screen and a new viewer are required"};
+      }
+      if (entries_.size() >= limit) {
+        return {409, "Super Screen connection limit reached"};
+      }
+      auto entry = std::make_shared<entry_t>(cert, false);
+      entry->viewer = true;
+      entry->phase = pending;
+      if (!entries_.try_emplace(id, entry).second) {
+        return {409, "Stream generation is in use"};
+      }
+      return {};
+    }
+
+    /** @brief Check for an active virtual display with a connected owner. */
+    bool has_owner() {
+      std::lock_guard lock(mutex_);
+      return has_owner_locked();
+    }
+
+    /**
      * @brief Admit a single ANNOUNCE for the current pending stream.
      *
      * @param id RTSP launch identifier.
@@ -262,7 +297,7 @@ namespace super_screen {
       std::shared_ptr<transition_t> previous;
       {
         std::lock_guard lock(mutex_);
-        if (entries_.size() != 1) {
+        if (entries_.size() != 1 || entries_.begin()->second->viewer) {
           return {409, "A single active stream is required"};
         }
         auto &[id, entry] = *entries_.begin();
@@ -438,11 +473,20 @@ namespace super_screen {
       std::string cert;  ///< Authenticated HTTPS peer certificate.
       const bool hdr;  ///< Per-connection HDR choice retained even when Super Screen starts later.
       phase_e phase = admitting;  ///< RTSP/control handshake progress.
+      bool viewer = false;  ///< Never inherit display ownership.
       bool owns_display = false;  ///< This stream owns the display snapshot or awaits physical restoration.
       bool may_retry_layout = false;  ///< The stream reached physical capture and may retry its pending original layout.
       std::optional<request_t> applied;  ///< Last verified mode, if it is still known to be active.
       std::shared_ptr<transition_t> transition;  ///< Most recently admitted change.
     };
+
+    /** @brief Find a verified active owner under the registry lock. */
+    bool has_owner_locked() const {
+      return std::ranges::any_of(entries_, [](const auto &item) {
+        const auto &entry = *item.second;
+        return entry.phase == connected && entry.applied && !entry.transition;
+      });
+    }
 
     /** @brief Status for work invalidated by a newer intent or stream shutdown. */
     static result_t expired() {

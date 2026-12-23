@@ -28,6 +28,9 @@
           </button>
         </div>
         <div class="input-group mt-2">
+          <div v-if="pendingPairings.some(p => p.id === selectedPairingId && p.name === 'MoonbeamViewer')" class="w-100 mb-2">
+            {{ $t('config.viewer_pairing') }}
+          </div>
           <label for="pin-input" class="visually-hidden">{{ $t('navbar.pin') }}</label>
           <span class="input-group-text">
             <hash :size="18" class="icon"></hash>

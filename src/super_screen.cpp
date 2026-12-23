@@ -196,6 +196,15 @@ namespace super_screen::backend {
     desktop().retry_worker.stop();
   }
 
+  std::pair<int, int> viewer_size() {
+    auto &state = desktop();
+    std::lock_guard lock(state.mutex);
+    if (!state.current || state.restoring || state.capture.empty()) {
+      return {};
+    }
+    return {state.current->width, state.current->height};
+  }
+
   std::optional<std::string> capture_name(bool refresh) {
     auto &state = desktop();
     // Capture initialization must not observe a half-applied desktop during a live switch.
@@ -297,6 +306,10 @@ namespace super_screen::backend {
   void recover(const std::filesystem::path &) {}
 
   void stop_retry() {}
+
+  std::pair<int, int> viewer_size() {
+    return {};
+  }
 
   bool available() {
     return false;

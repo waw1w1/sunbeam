@@ -550,7 +550,7 @@ namespace rtsp_stream {
     bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
       std::lock_guard lock(launch_mutex);
       // If a launch event is still pending, don't overwrite it.
-      if (shutdown_requested || launch_event.view(0s)) {
+      if (shutdown_requested || launch_event.view(0s) || (launch_session->viewer && !super_screen::sessions().has_owner())) {
         return false;
       }
 
@@ -670,7 +670,7 @@ namespace rtsp_stream {
       {
         std::lock_guard lock(launch_mutex);
         auto pending = launch_event.view(0s);
-        if (shutdown_requested || !pending || pending->id != id) {
+        if (shutdown_requested || !pending || pending->id != id || (pending->viewer && !super_screen::sessions().has_owner())) {
           return false;
         }
       }
@@ -719,10 +719,10 @@ namespace rtsp_stream {
 
   private:
     /** @brief Remove a matching launch and claim its teardown before releasing the launch lock. */
-    std::shared_ptr<launch_session_t> retire_launch(std::optional<uint32_t> id = {}, std::optional<std::string_view> cert = {}) {
+    std::shared_ptr<launch_session_t> retire_launch(std::optional<uint32_t> id = {}, std::optional<std::string_view> cert = {}, bool viewer_only = false) {
       std::lock_guard lock {launch_mutex};
       auto pending = launch_event.view(0s);
-      if (!pending || (id && pending->id != *id) || (cert && pending->client_cert != *cert)) {
+      if (!pending || (viewer_only && !pending->viewer) || (id && pending->id != *id) || (cert && pending->client_cert != *cert)) {
         return {};
       }
 
@@ -750,13 +750,35 @@ namespace rtsp_stream {
             ++i;
           }
         }
+        // A read-only stream can only coexist with its single display owner.
+        if (std::ranges::any_of(stopping, [](const auto &slot) {
+              return !stream::session::is_viewer(*slot);
+            })) {
+          for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+            if (stream::session::is_viewer(**i)) {
+              stopping.insert(_session_slots->extract(i++));
+            } else {
+              ++i;
+            }
+          }
+        }
         _sessions_cleaning_up = !stopping.empty();
       }
       for (const auto &slot : stopping) {
         stream::session::stop(*slot);
       }
-      for (const auto &slot : stopping) {
-        stream::session::join(*slot, cancel_app);
+      if (!stopping.empty() && !super_screen::sessions().has_owner()) {
+        if (auto viewer = retire_launch({}, {}, true)) {
+          super_screen::sessions().end(viewer->id);
+        }
+      }
+      // Drain every viewer encoder before the owner can restore physical capture.
+      for (bool viewer : {true, false}) {
+        for (const auto &slot : stopping) {
+          if (stream::session::is_viewer(*slot) == viewer) {
+            stream::session::join(*slot, cancel_app);
+          }
+        }
       }
     }
 
@@ -1194,6 +1216,7 @@ namespace rtsp_stream {
 
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::MUTE_ON_EXIT] = session.mute_host_audio_on_exit;
+    config.audio.flags[audio::config_t::VIEWER] = session.viewer;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
     try {
       config.audio.channels = (int) util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
@@ -1263,6 +1286,11 @@ namespace rtsp_stream {
       configuredBitrateKbps = util::from_view(args.at("x-ml-video.configuredBitrateKbps"sv));
     } catch (std::out_of_range &) {
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
+    }
+
+    if (session.viewer && (config.monitor.width != session.width || config.monitor.height != session.height || config.monitor.framerate != 30 || configuredBitrateKbps != 15000)) {
+      respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
       return;
     }
 

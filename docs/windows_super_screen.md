@@ -79,6 +79,20 @@ acknowledging a change. A successful disable can include a message that the phys
 while the rest of the original layout awaits recovery. A superseded request or a launch during teardown
 can return 409. Clients with the option off omit the extension from launch and resume.
 
+## Read-only viewers
+
+In **Configuration → General → Super Screen connection limit**, set `super_screen_max_clients`
+to the total number of connections. The default of 1 reserves the screen for its owner.
+Set 2 for one owner and one viewer. Save and apply before connecting. Approve the
+**MoonbeamViewer** pairing on the host. The read-only role follows the paired certificate
+(CN `Moonbeam Viewer`) even if you give the device a different name.
+
+Both server info endpoints advertise `MoonbeamViewer=2`. Paired viewers use HTTPS
+`ViewerWidth` and `ViewerHeight` to resume the active screen with `viewer=1`, 30 FPS
+and 15000 Kbps. Viewers cannot control the host, supply microphone audio, switch screens
+or start or cancel apps. Disconnect viewers before changing the display. Ending the
+owner stream stops viewers before the physical desktop returns.
+
 ## Install, repair or remove the host
 
 On Windows x64, use the full Sunbeam setup executable. Run it from the interactive desktop and allow the Windows

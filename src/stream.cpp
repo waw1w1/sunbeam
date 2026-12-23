@@ -598,6 +598,7 @@ namespace stream {
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     bool super_screen_launch;  ///< The stream bypassed normal display configuration at launch.
+    bool viewer;  ///< Read-only streams have no input or microphone devices.
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
@@ -1514,6 +1515,9 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
+      if (session->viewer) {
+        return;
+      }
       BOOST_LOG(debug) << "type [IDX_INPUT_DATA]"sv;
 
       auto tagged_cipher_length = util::endian::big(*(int32_t *) payload.data());
@@ -1598,6 +1602,9 @@ namespace stream {
 
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
+        if (session->viewer) {
+          return;
+        }
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
         input::passthrough(session->input, std::move(plaintext));
       } else {
@@ -2720,6 +2727,10 @@ namespace stream {
       return session.client_cert;
     }
 
+    bool is_viewer(const session_t &session) {
+      return session.viewer;
+    }
+
     std::uint64_t video_bytes(session_t *session) {
       return session ? session->video_bytes.load(std::memory_order_relaxed) : 0;
     }
@@ -2784,7 +2795,9 @@ namespace stream {
       diagnostics::finish_session(session.diagnostics);
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
-      input::reset(session.input);
+      if (session.input) {
+        input::reset(session.input);
+      }
 
       // Display restoration may wait for Windows to enumerate the original monitors.
       // The encoder watchdog only covers worker shutdown.
@@ -2823,7 +2836,9 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail, session.input_session_id);
+      if (!session.viewer) {
+        session.input = input::alloc(session.mail, session.input_session_id);
+      }
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -2879,12 +2894,13 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->super_screen_launch = launch_session.super_screen_launch;
+      session->viewer = launch_session.viewer;
       session->client_cert = launch_session.client_cert;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
 #ifdef _WIN32
-      if (config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
+      if (!session->viewer && config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {
         session->assistant = std::make_unique<assist::session_t>();
       }
       if (config::video.nv.local_updates && config::video.nv.static_saver && config::video.minimum_fps_target == 0 && config.controlProtocolType == 13 && (config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2)) {

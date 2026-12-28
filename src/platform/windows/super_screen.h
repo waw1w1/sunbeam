@@ -16,7 +16,7 @@
 namespace platf::super_screen {
   /** @brief Desktop layouts that can be verified against the recovery snapshot. */
   enum class layout_result_t {
-    complete,  ///< Every original monitor is active in its original layout.
+    complete,  ///< Verified original layout or confirmed obsolete virtual-only journal ready for archival.
     physical_only,  ///< A usable desktop is active on known physical monitors.
     replacement_desktop,  ///< A different physical monitor provides a verified desktop while the original layout is absent.
     release_then_verify,  ///< Release the dedicated test adapter before verifying the preserved desktop.
@@ -48,6 +48,16 @@ namespace platf::super_screen {
    */
   std::optional<bool> output_is_pq(const std::string &name);
 
+  /** @brief Monitor provenance independent of the connector advertised by the driver. */
+  enum class monitor_kind_t {
+    physical,  ///< Hardware-backed display.
+    virtual_display,  ///< Explicitly identified software output.
+    unknown  ///< Insufficient evidence to replace a journal.
+  };
+
+  /** @brief Resolve the PnP parent even for a disconnected monitor interface. */
+  monitor_kind_t monitor_kind(const std::wstring &name);
+
   /** @brief Windows CCD operations, replaceable for tests on simulated topologies. */
   struct display_api_t {
     decltype(&GetDisplayConfigBufferSizes) sizes = GetDisplayConfigBufferSizes;  ///< Size the query buffers.
@@ -59,6 +69,7 @@ namespace platf::super_screen {
     decltype(&Sleep) wait = Sleep;  ///< Yield between bounded target-enumeration retries.
     decltype(&set_target_hdr) set_hdr = set_target_hdr;  ///< Per-path HDR setter.
     decltype(&output_is_pq) pq = output_is_pq;  ///< Independently verify the capture output.
+    decltype(&monitor_kind) identify = monitor_kind;  ///< Inspect the saved or live monitor's PnP ancestry.
     decltype(&mtt_display_t::current_target) locate = mtt_display_t::current_target;  ///< Authenticate a replacement CCD endpoint through SetupAPI.
   };
 
@@ -71,7 +82,7 @@ namespace platf::super_screen {
      * @param preserve_originals Require a verified extension of all original outputs in the joint-test build.
      */
     explicit layout_t(display_api_t api = {}, bool preserve_originals = false);
-    /** @brief Attempt to restore an outstanding snapshot. Prefer explicit restore for error handling. */
+    /** @brief Attempt to restore an outstanding active virtual display. Prefer explicit restore for error handling. */
     ~layout_t();
     /**
      * @brief Set the dedicated recovery file before starting a session or recovering on startup.
@@ -85,6 +96,13 @@ namespace platf::super_screen {
      * @return True if recovery state exists in memory or on disk.
      */
     bool has_saved_layout() const;
+    /**
+     * @brief Read the locked mode on reconnect without creating a new snapshot.
+     * @param host_mode Receives the original capture dimensions and refresh rate.
+     * @param error Receives a diagnostic when this layout cannot be reused.
+     * @return True for a reusable snapshot.
+     */
+    bool saved_host(mode_t &host_mode, std::string &error) const;
     /**
      * @brief Capture the complete active desktop before creating the virtual monitor.
      * @param capture_gdi_name Current capture source name or empty for the primary display.
@@ -115,10 +133,11 @@ namespace platf::super_screen {
     /**
      * @brief Restore as much of the original desktop as Windows can verify.
      * @param error Receives a diagnostic when full restoration is pending.
-     * @param adapter_released Allow a replacement output only after the dedicated adapter is disabled.
+     * @param adapter_released Confirm that the dedicated adapter has been disabled.
+     * @param verify_only Never submit a layout during the post-release check.
      * @return Whether the full layout or a verified physical subset is active.
      */
-    layout_result_t restore_physical(std::string &error, bool adapter_released = false);
+    layout_result_t restore_physical(std::string &error, bool adapter_released = false, bool verify_only = false);
     /**
      * @brief Restore original paths and modes, retaining the snapshot when monitors are missing.
      * @param error Receives a diagnostic on failure.
@@ -127,7 +146,7 @@ namespace platf::super_screen {
      */
     bool restore(std::string &error, bool keep_for_driver_release = false);
     /**
-     * @brief Remove the journal after verified layout restoration and driver teardown.
+     * @brief Remove a restored journal or archive a proven obsolete virtual journal after teardown.
      *
      * @param error Receives a diagnostic on failure.
      * @return True if no recovery file remains.

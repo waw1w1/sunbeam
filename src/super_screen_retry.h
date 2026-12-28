@@ -31,6 +31,12 @@ namespace super_screen {
       stop();
     }
 
+    /** @brief Start a fresh bounded recovery window on explicit user or session activity. */
+    void reset_attempts() {
+      std::lock_guard lock {mutex_};
+      attempts_ = deadline_ ? 1 : 0;
+    }
+
     /**
      * @brief Queue one recovery after the configured delay and report whether it was newly queued.
      *
@@ -38,7 +44,7 @@ namespace super_screen {
      */
     bool schedule() {
       std::lock_guard lock {mutex_};
-      if (stopped_ || deadline_) {
+      if (stopped_ || deadline_ || attempts_ >= 6) {
         return false;
       }
       if (!worker_.joinable()) {
@@ -46,6 +52,7 @@ namespace super_screen {
           run(stop);
         });
       }
+      ++attempts_;
       deadline_ = std::chrono::steady_clock::now() + delay_;
       wake_.notify_one();
       return true;
@@ -92,6 +99,7 @@ namespace super_screen {
     std::mutex mutex_;  ///< Protects shutdown admission and the one pending deadline.
     std::condition_variable_any wake_;  ///< Wakes the worker for submissions and stop requests.
     std::optional<std::chrono::steady_clock::time_point> deadline_;  ///< Deadline of the only queued retry.
+    unsigned attempts_ {};  ///< Count queued deadlines, including retries denied by a busy session.
     bool stopped_ = false;  ///< Rejects submitted work after shutdown begins.
     std::once_flag stop_once_;  ///< Ensures all stop callers wait for the same join.
     std::jthread worker_;  ///< Worker created on the first successful submission.

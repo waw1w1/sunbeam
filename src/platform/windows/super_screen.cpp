@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfgmgr32.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,7 +22,39 @@
 #include <utility>
 #include <vector>
 
+// Instantiate the PnP property keys before including their definitions.
+// clang-format off
+#include <initguid.h>
+#include <devpkey.h>
+// clang-format on
+
 namespace platf::super_screen {
+  monitor_kind_t monitor_kind(const std::wstring &name) {
+    // A virtual adapter can advertise HDMI and copy a real panel's EDID.
+    const auto suffix = name.rfind(L"#{");
+    if (_wcsnicmp(name.c_str(), L"\\\\?\\DISPLAY#", 12) || suffix == std::wstring::npos || suffix <= 12) {
+      return monitor_kind_t::unknown;
+    }
+    auto id = name.substr(4, suffix - 4);
+    std::replace(id.begin(), id.end(), L'#', L'\\');
+    DEVINST node {};
+    wchar_t parent[MAX_DEVICE_ID_LEN] {};
+    DEVPROPTYPE type {};
+    ULONG size = sizeof(parent);
+    if (CM_Locate_DevNodeW(&node, id.data(), CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS || CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_Parent, &type, reinterpret_cast<PBYTE>(parent), &size, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING || !size || parent[MAX_DEVICE_ID_LEN - 1]) {
+      return monitor_kind_t::unknown;
+    }
+    if (!_wcsnicmp(parent, L"PCI\\", 4) || !_wcsnicmp(parent, L"USB\\", 4) || !_wcsnicmp(parent, L"ACPI\\", 5)) {
+      return monitor_kind_t::physical;
+    }
+    wchar_t hardware[512] {};
+    size = sizeof(hardware);
+    if (!_wcsnicmp(parent, L"ROOT\\DISPLAY\\", 13) && CM_Locate_DevNodeW(&node, parent, CM_LOCATE_DEVNODE_PHANTOM) == CR_SUCCESS && CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_HardwareIds, &type, reinterpret_cast<PBYTE>(hardware), &size, 0) == CR_SUCCESS && type == DEVPROP_TYPE_STRING_LIST && !hardware[511] && (!_wcsicmp(hardware, L"Root\\GameViewerIddDriver") || !_wcsicmp(hardware, L"Root\\MttVDD"))) {
+      return monitor_kind_t::virtual_display;
+    }
+    return monitor_kind_t::unknown;
+  }
+
   bool set_target_hdr(const DISPLAYCONFIG_PATH_INFO &path, bool enable) {
     using namespace display_device;
     return WinApiLayer {}.setHdrState(path, enable ? HdrState::Enabled : HdrState::Disabled);
@@ -55,6 +88,17 @@ namespace platf::super_screen {
         return status;
       }
       return ERROR_INSUFFICIENT_BUFFER;
+    }
+
+    /** @brief Wait out transient CCD enumeration errors without changing the saved mode-index format. */
+    LONG recovery_query(const display_api_t &api, UINT32 flags, desktop_t &desktop) {
+      for (unsigned attempt = 0;; ++attempt) {
+        const auto status = read_desktop(api, flags, desktop);
+        if (attempt == 5 || (status != ERROR_INVALID_PARAMETER && status != ERROR_NOT_READY && status != ERROR_INSUFFICIENT_BUFFER)) {
+          return status;
+        }
+        api.wait(200);
+      }
     }
 
     /** @brief Look up the stable monitor interface path or GDI source name for a CCD endpoint. */
@@ -531,6 +575,8 @@ namespace platf::super_screen {
     std::vector<std::wstring> monitors;  ///< Monitor interface paths aligned with the original paths.
     UINT32 awareness {};  ///< Query awareness flags supported by this version of Windows.
     mode_t host {};  ///< Selected pre-switch capture mode.
+    bool archive {};  ///< Retire a disconnected virtual-only journal without deleting it.
+    bool replacement {};  ///< Never reconnect using a different desktop's saved mode.
     bool verified {};  ///< A successful restore has verified that physical monitors are back.
     std::vector<std::optional<bool>> original_hdr;  ///< Read-only checks for the pre-session monitors, indexed by stable identity.
     DISPLAYCONFIG_PATH_INFO virtual_path {};  ///< Last successfully activated adapter and target.
@@ -826,7 +872,7 @@ namespace platf::super_screen {
       api(api) {}
 
   layout_t::~layout_t() {
-    if (snapshot) {
+    if (snapshot && (!snapshot->virtual_monitor.empty() || recovery_path.empty())) {
       std::string error;
       // Only the driver owner can confirm the dedicated adapter has also been disabled.
       restore(error, !recovery_path.empty());
@@ -850,15 +896,22 @@ namespace platf::super_screen {
     return status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND;
   }
 
+  bool layout_t::saved_host(mode_t &host_mode, std::string &error) const {
+    error.clear();
+    if (!snapshot || !snapshot->host.width || snapshot->replacement || snapshot->archive || std::any_of(snapshot->monitors.begin(), snapshot->monitors.end(), [&](const auto &name) {
+          return api.identify(name) == monitor_kind_t::virtual_display;
+        })) {
+      error = "A recovered layout must be restored before saving another";
+      return false;
+    }
+    host_mode = snapshot->host;
+    return true;
+  }
+
   bool layout_t::save(const std::string &capture_gdi_name, mode_t &host_mode, std::string &error) {
     error.clear();
     if (snapshot) {
-      if (!snapshot->host.width) {
-        error = "A recovered layout must be restored before saving another";
-        return false;
-      }
-      host_mode = snapshot->host;
-      return true;
+      return saved_host(host_mode, error);
     }
     if (has_saved_layout()) {
       error = "A previous super screen layout must be restored before saving another";
@@ -885,8 +938,12 @@ namespace platf::super_screen {
     for (const auto &path : original->desktop.paths) {
       auto name = monitor_name(api, path);
       auto mode = current_mode(original->desktop, path);
-      if (name.empty() || !mode) {
+      if (!path.targetInfo.targetAvailable || name.empty() || !mode) {
         error = "Cannot identify an active monitor or its mode for restoration";
+        return false;
+      }
+      if (path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL || api.identify(name) != monitor_kind_t::physical) {
+        error = "Cannot save a virtual or unidentified display as the original desktop";
         return false;
       }
       original->monitors.push_back(std::move(name));
@@ -906,6 +963,11 @@ namespace platf::super_screen {
     }
     if (!original->valid()) {
       error = "Original display layout cannot be represented in the recovery snapshot";
+      return false;
+    }
+    desktop_t confirmed;
+    if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | original->awareness, confirmed) != ERROR_SUCCESS || !original->matches_originals(api, confirmed)) {
+      error = "The original desktop changed while taking the snapshot";
       return false;
     }
     host_mode = original->host = selected ? *selected : *primary;
@@ -1254,7 +1316,7 @@ namespace platf::super_screen {
     return result;
   }
 
-  layout_result_t layout_t::restore_physical(std::string &error, bool adapter_released) {
+  layout_result_t layout_t::restore_physical(std::string &error, bool adapter_released, bool verify_only) {
     error.clear();
     if (!snapshot) {
       if (!has_saved_layout()) {
@@ -1267,10 +1329,12 @@ namespace platf::super_screen {
       snapshot = std::move(pending);
     }
     snapshot->verified = false;
+    snapshot->archive = false;
+    snapshot->replacement = false;
     snapshot->virtual_monitor.clear();
     if (preserve_originals) {
       desktop_t active;
-      if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active) != ERROR_SUCCESS) {
+      if (recovery_query(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active) != ERROR_SUCCESS) {
         error = "Cannot verify the physical desktop";
         return layout_result_t::failed;
       }
@@ -1286,7 +1350,7 @@ namespace platf::super_screen {
       return layout_result_t::failed;
     }
     desktop_t all;
-    const auto query = read_desktop(api, QDC_ALL_PATHS | snapshot->awareness, all);
+    const auto query = recovery_query(api, QDC_ALL_PATHS | snapshot->awareness, all);
     if (query != ERROR_SUCCESS) {
       error = ccd_error("Restore target query", query);
       return layout_result_t::failed;
@@ -1312,6 +1376,10 @@ namespace platf::super_screen {
         const auto index = known == target_monitors.end() ? monitor_index(path) : known->second;
         if (known == target_monitors.end()) {
           target_monitors.emplace_back(&path, index);
+          if (index < count && (path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL || api.identify(snapshot->monitors[index]) != monitor_kind_t::physical)) {
+            error = "Saved monitor is virtual or its hardware identity cannot be verified";
+            return layout_result_t::failed;
+          }
         }
         if (index < count) {
           candidates[index].push_back(&path);
@@ -1326,47 +1394,59 @@ namespace platf::super_screen {
     }
     if (online.empty()) {
       error = "No original monitor is available; waiting for its saved layout";
-      if (!adapter_released) {
-        return layout_result_t::originals_missing;
-      }
-      // A remote application's temporary monitor may disappear entirely. Prefer an
-      // already active physical desktop, then try a connected physical output.
-      // Retain the journal: this desktop is usable but is not the saved layout.
-      const auto physical = [](const DISPLAYCONFIG_PATH_INFO &path) {
-        switch (path.targetInfo.outputTechnology) {
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS:
-          case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:
-            return path.targetInfo.targetAvailable != FALSE;
-          default:
-            return false;
-        }
+      const auto physical = [&](const DISPLAYCONFIG_PATH_INFO &path) {
+        return path.targetInfo.targetAvailable && path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
+               api.identify(monitor_name(api, path)) == monitor_kind_t::physical;
       };
-      const auto replacement_ready = [&] {
-        desktop_t active;
-        if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active) != ERROR_SUCCESS || active.paths.empty() || !std::all_of(active.paths.begin(), active.paths.end(), physical)) {
-          return false;
-        }
-        return std::any_of(active.paths.begin(), active.paths.end(), [&](const auto &path) {
+      const auto ready = [&](const desktop_t &active) {
+        bool primary = false;
+        for (const auto &path : active.paths) {
           const auto mode = current_mode(active, path);
-          if (!mode || !mode->width || !mode->height) {
+          if (!physical(path) || !mode || !mode->width || !mode->height || source_name(api, path).empty()) {
             return false;
           }
           const auto &position = path_mode(active, path, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)->sourceMode.position;
-          return position.x == 0 && position.y == 0 && !source_name(api, path).empty();
-        });
-      };
-      if (replacement_ready()) {
-        return layout_result_t::replacement_desktop;
-      }
-      for (auto path : all.paths) {
-        if (!physical(path)) {
-          continue;
+          primary |= position.x == 0 && position.y == 0;
         }
+        return primary;
+      };
+      desktop_t active;
+      const auto read = [&] {
+        const auto status = recovery_query(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active);
+        if (status != ERROR_SUCCESS) {
+          error = ccd_error("Replacement desktop query", status);
+          return false;
+        }
+        return true;
+      };
+      if (!read()) {
+        return layout_result_t::failed;
+      }
+      if (!ready(active)) {
+        // Never flatten an active desktop on an incomplete identity or mode read.
+        if (!active.paths.empty()) {
+          LUID adapter {};
+          UINT32 target {};
+          if (active.paths.size() != 1 || !api.locate(adapter, target) || !same_adapter(active.paths.front().targetInfo.adapterId, adapter) || active.paths.front().targetInfo.id != target) {
+            error = "Waiting for a verified physical desktop";
+            return layout_result_t::failed;
+          }
+        }
+        const auto candidate = std::find_if(all.paths.begin(), all.paths.end(), physical);
+        if (candidate == all.paths.end()) {
+          if (std::any_of(all.paths.begin(), all.paths.end(), [&](const auto &path) {
+                return path.targetInfo.targetAvailable && path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
+                       api.identify(monitor_name(api, path)) == monitor_kind_t::unknown;
+              })) {
+            error = "Waiting for monitor identities before releasing the virtual display";
+            return layout_result_t::failed;
+          }
+          return layout_result_t::originals_missing;
+        }
+        if (verify_only) {
+          return layout_result_t::failed;
+        }
+        auto path = *candidate;
         path.flags = DISPLAYCONFIG_PATH_ACTIVE;
         path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
@@ -1374,16 +1454,44 @@ namespace platf::super_screen {
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
         path.targetInfo.refreshRate = {};
         path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
-        if (api.apply(1, &path, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == ERROR_SUCCESS && replacement_ready()) {
-          return layout_result_t::replacement_desktop;
+        const auto status = api.apply(1, &path, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        if (status != ERROR_SUCCESS || !read() || !ready(active)) {
+          if (status != ERROR_SUCCESS) {
+            error = ccd_error("Replacement display activation", status);
+          }
+          return layout_result_t::failed;
         }
       }
-      return layout_result_t::originals_missing;
+      const auto previous = active;
+      std::vector<std::wstring> identities;
+      for (const auto &path : previous.paths) {
+        identities.push_back(monitor_name(api, path));
+      }
+      api.wait(250);
+      if (!read() || !ready(active) || !matches_layout(active, previous)) {
+        error = "Replacement desktop has not settled";
+        return layout_result_t::failed;
+      }
+      for (size_t i = 0; i < previous.paths.size(); ++i) {
+        if (identities[i].empty() || _wcsicmp(identities[i].c_str(), monitor_name(api, previous.paths[i]).c_str())) {
+          error = "Replacement monitor identity changed during verification";
+          return layout_result_t::failed;
+        }
+      }
+      snapshot->replacement = true;
+      if (adapter_released && std::all_of(snapshot->monitors.begin(), snapshot->monitors.end(), [&](const auto &name) {
+            return api.identify(name) == monitor_kind_t::virtual_display;
+          })) {
+        snapshot->archive = snapshot->verified = true;
+        error.clear();
+        return layout_result_t::complete;
+      }
+      return layout_result_t::replacement_desktop;
     }
 
     desktop_t active;
     auto read_active = [&] {
-      const auto status = read_desktop(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active);
+      const auto status = recovery_query(api, QDC_ONLY_ACTIVE_PATHS | snapshot->awareness, active);
       if (status != ERROR_SUCCESS) {
         error = ccd_error("Restored layout verification", status);
         return false;
@@ -1425,6 +1533,12 @@ namespace platf::super_screen {
       return can_anchor && matches_layout(active, rebound) && usable_physical_desktop();
     };
     const auto verified = [&] {
+      // CCD can briefly report the requested layout while a hotplug is still in flight.
+      api.wait(250);
+      if (!read_active() || !restored()) {
+        error = "Restored desktop has not settled";
+        return layout_result_t::failed;
+      }
       snapshot->check_original_hdr(api, active);
       snapshot->verified = complete;
       if (complete) {
@@ -1439,17 +1553,27 @@ namespace platf::super_screen {
     if (restored()) {
       return verified();
     }
-    if (online.size() < count && snapshot->fallback_online == online && usable_physical_desktop()) {
+    const bool usable = usable_physical_desktop();
+    if (verify_only && !usable) {
+      error = "Physical desktop not verified after adapter release";
+      return layout_result_t::failed;
+    }
+    if (verify_only || (snapshot->fallback_online == online && usable)) {
       error = "The original display layout remains pending with a usable physical desktop";
       return layout_result_t::physical_only;
     }
     if (can_anchor) {
-      api.apply(static_cast<UINT32>(rebound.paths.size()), rebound.paths.data(), static_cast<UINT32>(rebound.modes.size()), rebound.modes.data(), flags);
+      const auto status = api.apply(static_cast<UINT32>(rebound.paths.size()), rebound.paths.data(), static_cast<UINT32>(rebound.modes.size()), rebound.modes.data(), flags);
       if (!read_active()) {
         return layout_result_t::failed;
       }
       if (restored()) {
         return verified();
+      }
+      if (status == ERROR_SUCCESS && !usable_physical_desktop()) {
+        // An accepted submission is not a reason to immediately force a single output.
+        error = "Waiting for Windows to publish the restored desktop";
+        return layout_result_t::failed;
       }
     }
     if (!complete && can_anchor && rebound.paths.size() > 1 && active.paths.size() < rebound.paths.size()) {
@@ -1508,7 +1632,15 @@ namespace platf::super_screen {
       }
       return true;
     }
-    if (!recovery_path.empty() && !DeleteFileW(recovery_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+    if (!recovery_path.empty() && snapshot->archive) {
+      auto archive = recovery_path;
+      archive += L".virtual-" + std::to_wstring(GetTickCount64()) + L".bak";
+      if (!MoveFileExW(recovery_path.c_str(), archive.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        error = ccd_error("Virtual-only recovery file archival", GetLastError());
+        return false;
+      }
+      BOOST_LOG(info) << "Super Screen: archived offline virtual-only layout after verifying the physical desktop";
+    } else if (!recovery_path.empty() && !DeleteFileW(recovery_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
       error = ccd_error("Restored layout recovery file removal", GetLastError());
       return false;
     }

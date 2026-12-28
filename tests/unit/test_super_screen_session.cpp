@@ -81,6 +81,27 @@ namespace {
     EXPECT_FALSE(duplicate);
   }
 
+  /** @brief A persistent failure stops scheduling until a new explicit restoration request. */
+  TEST(SuperScreenRecoveryWorker, BoundsRetriesAndRearmsOnDemand) {
+    std::binary_semaphore done(0);
+    unsigned attempts = 0;
+    super_screen::retry_worker_t worker(0s, [&] {
+      ++attempts;
+      if (!worker.schedule()) {
+        done.release();
+      }
+    });
+    ASSERT_TRUE(worker.schedule());
+    ASSERT_TRUE(done.try_acquire_for(2s));
+    EXPECT_EQ(attempts, 6U);
+    EXPECT_FALSE(worker.schedule());
+    worker.reset_attempts();
+    ASSERT_TRUE(worker.schedule());
+    ASSERT_TRUE(done.try_acquire_for(2s));
+    worker.stop();
+    EXPECT_EQ(attempts, 12U);
+  }
+
   /** @brief Display resources can be released after stop waits for an active recovery. */
   TEST(SuperScreenRecoveryWorker, ShutdownJoinsAnActiveAttempt) {
     std::binary_semaphore started(0), release(0);

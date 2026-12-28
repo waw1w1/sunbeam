@@ -32,6 +32,10 @@ namespace {
     static inline desktop_t *instance;  ///< Current test desktop for Win32-style callbacks.
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;  ///< Active desktop paths.
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;  ///< Active desktop modes.
+    bool legacy_names {};  ///< Report the monitor names from a previous desktop.
+    bool unknown_replacement {};  ///< Hotplug has not published the replacement parent yet.
+    bool old_virtual {};  ///< Both journal identities belong to an offline indirect adapter.
+    unsigned invalid_queries {};  ///< Transient hotplug errors.
     bool renumber = false;  ///< Simulate display target re-enumeration.
     bool renumber_source = false;  ///< The surviving secondary has a different CCD source after enumeration.
     bool source_contention = false;  ///< The secondary requires source 0 while the primary can use source 0 or 2.
@@ -93,7 +97,8 @@ namespace {
       path.targetInfo.adapterId.LowPart = 1;
       path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
       path.targetInfo.targetAvailable = TRUE;
-      path.targetInfo.outputTechnology = id == 1 && instance->connected_hdmi ? DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI : DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+      path.targetInfo.outputTechnology = id == 2 ? DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL : id == 1 && instance->connected_hdmi ? DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI :
+                                                                                                                                            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
       path.targetInfo.refreshRate = {id == 0 ? 60000U : 120000U, 1001};
       path.targetInfo.rotation = id == 0 ? DISPLAYCONFIG_ROTATION_IDENTITY : DISPLAYCONFIG_ROTATION_ROTATE90;
       path.flags = DISPLAYCONFIG_PATH_ACTIVE;
@@ -134,6 +139,10 @@ namespace {
 
     /** @brief Return available or active paths, with optional target renumbering. */
     static LONG WINAPI query(UINT32 flags, UINT32 *count, DISPLAYCONFIG_PATH_INFO *paths, UINT32 *mode_count, DISPLAYCONFIG_MODE_INFO *modes, DISPLAYCONFIG_TOPOLOGY_ID *) {
+      if (instance->invalid_queries) {
+        --instance->invalid_queries;
+        return ERROR_INVALID_PARAMETER;
+      }
       if (instance->fail_active_query && (flags & QDC_ONLY_ACTIVE_PATHS)) {
         return ERROR_NOT_READY;
       }
@@ -219,6 +228,10 @@ namespace {
       }
       if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
         auto &name = *reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
+        if (instance->legacy_names && header->id != 12) {
+          std::swprintf(name.monitorDevicePath, 128, L"Legacy%u", header->id);
+          return ERROR_SUCCESS;
+        }
         if (header->id % 100 == 11 && instance->replacement) {
           std::swprintf(name.monitorDevicePath, 128, L"Replacement");
           return ERROR_SUCCESS;
@@ -389,7 +402,13 @@ namespace {
 
     /** @brief Return entry points that only operate on the simulated desktop. */
     static ss::display_api_t api() {
-      return {sizes, query, info, apply, enum_mode, change_mode, wait, set_hdr, pq, locate};
+      return {sizes, query, info, apply, enum_mode, change_mode, wait, set_hdr, pq, [](const std::wstring &name) {
+                if (name == L"Replacement" && instance->unknown_replacement) {
+                  return ss::monitor_kind_t::unknown;
+                }
+                return name == L"Monitor12" || (instance->old_virtual && name.starts_with(L"Legacy")) ? ss::monitor_kind_t::virtual_display : ss::monitor_kind_t::physical;
+              },
+              locate};
     }
 
     /** @brief Advance simulated monitor enumeration without sleeping. */
@@ -646,6 +665,11 @@ namespace {
     ~recovery_file_t() {
       std::error_code ec;
       std::filesystem::remove(path, ec);
+      for (const auto &file : std::filesystem::directory_iterator(path.parent_path())) {
+        if (file.path().wstring().starts_with(path.wstring() + L".virtual-") && file.path().extension() == L".bak") {
+          std::filesystem::remove(file, ec);
+        }
+      }
     }
   };
 
@@ -769,7 +793,9 @@ namespace {
     EXPECT_DOUBLE_EQ(host.refresh_rate, 120000.0 / 1001);
     ASSERT_TRUE(layout.activate({1, 0}, 12, {2560, 1440, 119.88}, capture, error)) << error;
     EXPECT_EQ(capture, "Display3");
+    const auto queries = desktop.queries;
     ASSERT_TRUE(layout.save(capture, host, error));
+    EXPECT_EQ(desktop.queries, queries);
     EXPECT_EQ(host.width, 1080U);
     ASSERT_TRUE(layout.activate({1, 0}, 12, {1280, 720, 90}, capture, error)) << error;
     desktop.renumber = true;
@@ -867,6 +893,110 @@ namespace {
     EXPECT_EQ(desktop.modes[3].id, 111U);
     EXPECT_EQ(desktop.paths[1].targetInfo.modeInfoIdx >> 16, 3U);
     EXPECT_TRUE(desktop.paths[1].flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE);
+  }
+
+  /** @brief Retire a disconnected HDMI-emulating adapter only after release and recapture the real desktop. */
+  TEST(SuperScreenLayout, ArchivesOnlyProvenVirtualJournalAndRecapturesDual4K) {
+    recovery_file_t journal;
+    ss::mode_t host;
+    std::string error, capture;
+    {
+      desktop_t desktop;
+      ss::layout_t old(desktop.api());
+      old.set_recovery_path(journal.path);
+      desktop.legacy_names = true;
+      desktop.paths.resize(1);
+      desktop.paths.front().targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+      desktop.paths.front().targetInfo.refreshRate = {144, 1};
+      ASSERT_TRUE(old.save("", host, error));
+      desktop.query_error = ERROR_ACCESS_DENIED;
+    }
+    desktop_t desktop;
+    desktop.modes[0].sourceMode = {3840, 2160, DISPLAYCONFIG_PIXELFORMAT_32BPP, {0, 0}};
+    desktop.modes[1].sourceMode = {2160, 3840, DISPLAYCONFIG_PIXELFORMAT_32BPP, {-2160, 0}};
+    desktop.paths[0].targetInfo.refreshRate = {240, 1};
+    desktop.paths[1].targetInfo.refreshRate = {60, 1};
+    ss::layout_t startup(desktop.api());
+    startup.set_recovery_path(journal.path);
+    desktop.invalid_queries = 4;
+    EXPECT_EQ(startup.restore_physical(error, true), ss::layout_result_t::replacement_desktop);
+    EXPECT_FALSE(startup.finish_recovery(error));
+    EXPECT_FALSE(startup.save("", host, error));
+    desktop.old_virtual = desktop.legacy_names = true;
+    EXPECT_EQ(startup.restore_physical(error, true), ss::layout_result_t::failed);
+    EXPECT_FALSE(startup.save("", host, error));
+    desktop.legacy_names = false;
+    EXPECT_EQ(startup.restore_physical(error), ss::layout_result_t::replacement_desktop);
+    EXPECT_FALSE(startup.finish_recovery(error));
+    ASSERT_EQ(startup.restore_physical(error, true, true), ss::layout_result_t::complete) << error;
+    ASSERT_TRUE(startup.finish_recovery(error));
+    EXPECT_FALSE(std::filesystem::exists(journal.path));
+    EXPECT_TRUE(std::any_of(std::filesystem::directory_iterator(journal.path.parent_path()), std::filesystem::directory_iterator {}, [&](const auto &file) {
+      return file.path().wstring().starts_with(journal.path.wstring() + L".virtual-") && file.path().extension() == L".bak" && file.file_size() > 0;
+    }));
+    EXPECT_EQ(desktop.attempts, 0U);
+    ASSERT_TRUE(startup.save("", host, error));
+    EXPECT_EQ(host.width, 3840U);
+    EXPECT_DOUBLE_EQ(host.refresh_rate, 240);
+    ASSERT_TRUE(startup.activate({1, 0}, 12, {2560, 1440, 90}, capture, error));
+    ASSERT_EQ(startup.restore_physical(error), ss::layout_result_t::complete);
+    ASSERT_EQ(desktop.paths.size(), 2U);
+    EXPECT_EQ(desktop.paths[0].targetInfo.refreshRate.Numerator, 240U);
+    EXPECT_EQ(desktop.paths[1].targetInfo.refreshRate.Numerator, 60U);
+    EXPECT_EQ(desktop.paths[1].targetInfo.rotation, DISPLAYCONFIG_ROTATION_ROTATE90);
+    EXPECT_EQ(desktop.modes[1].sourceMode.position.x, -2160);
+    EXPECT_TRUE(desktop.primary_hdr);
+    EXPECT_TRUE(desktop.writes.empty());
+    const auto attempts = desktop.attempts;
+    desktop.invalid_queries = 6;
+    EXPECT_EQ(startup.restore_physical(error, true, true), ss::layout_result_t::failed);
+    EXPECT_FALSE(startup.finish_recovery(error));
+    EXPECT_EQ(desktop.attempts, attempts);
+    EXPECT_TRUE(startup.restore(error));
+    EXPECT_EQ(desktop.attempts, attempts);
+  }
+
+  /** @brief Idle recovery and reconnect checks cannot capture a new desktop between explicit enables. */
+  TEST(SuperScreenLayout, OnlyExplicitEnableCreatesANewJournal) {
+    recovery_file_t journal;
+    desktop_t desktop;
+    ss::layout_t layout(desktop.api());
+    layout.set_recovery_path(journal.path);
+    ss::mode_t host;
+    std::string error;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::complete);
+    EXPECT_FALSE(layout.saved_host(host, error));
+    EXPECT_EQ(desktop.queries, 0U);
+    EXPECT_FALSE(layout.has_saved_layout());
+    ASSERT_TRUE(layout.save("", host, error));
+    const auto queries = desktop.queries;
+    ASSERT_TRUE(layout.saved_host(host, error));
+    EXPECT_EQ(desktop.queries, queries);
+    ASSERT_TRUE(layout.restore(error));
+    desktop.paths.front().targetInfo.refreshRate = {240, 1};
+    const auto restored_queries = desktop.queries;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::complete);
+    EXPECT_FALSE(layout.saved_host(host, error));
+    EXPECT_EQ(desktop.queries, restored_queries);
+    EXPECT_FALSE(layout.has_saved_layout());
+    ASSERT_TRUE(layout.save("", host, error));
+    EXPECT_DOUBLE_EQ(host.refresh_rate, 240);
+    EXPECT_TRUE(layout.restore(error));
+  }
+
+  /** @brief Neither an explicit virtual output nor a fake hardware connector is a safe original. */
+  TEST(SuperScreenLayout, RefusesVirtualBaselines) {
+    desktop_t desktop;
+    ss::layout_t layout(desktop.api());
+    ss::mode_t host;
+    std::string error;
+    desktop.legacy_names = desktop.old_virtual = true;
+    EXPECT_FALSE(layout.save("", host, error));
+    desktop.legacy_names = false;
+    desktop.attach_extension();
+    EXPECT_FALSE(layout.save("", host, error));
+    EXPECT_FALSE(layout.has_saved_layout());
+    EXPECT_EQ(desktop.attempts, 0U);
   }
 
   /** @brief A fresh process recovers the first desktop after interrupted teardown and removes its journal. */
@@ -1018,7 +1148,21 @@ namespace {
     ASSERT_TRUE(layout.save("", host, error));
     ASSERT_TRUE(layout.activate({1, 0}, 12, {2560, 1440, 90}, capture, error));
     desktop.primary_absent = desktop.replacement = desktop.connected_hdmi = desktop.reject_saved_partial = true;
-    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::originals_missing);
+    desktop.fail_active_query = true;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::failed);
+    desktop.fail_active_query = false;
+    EXPECT_EQ(layout.restore_physical(error, true, true), ss::layout_result_t::failed);
+    desktop.lose_owner = true;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::failed);
+    desktop.lose_owner = false;
+    desktop.unknown_replacement = true;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::failed);
+    desktop.unknown_replacement = false;
+    EXPECT_EQ(desktop.attempts, 1U);
+    desktop.apply_error = ERROR_ACCESS_DENIED;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::failed);
+    desktop.apply_error = ERROR_SUCCESS;
+    EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::replacement_desktop);
     EXPECT_EQ(layout.restore_physical(error, true), ss::layout_result_t::replacement_desktop);
     EXPECT_EQ(desktop.paths.front().targetInfo.id, 11U);
     const auto attempts = desktop.attempts;
@@ -1039,11 +1183,12 @@ namespace {
     ASSERT_TRUE(layout.activate({1, 0}, 12, {2560, 1440, 90}, capture, error));
     desktop.primary_absent = true;
     desktop.replacement = true;
+    desktop.absent = true;
     desktop.reject_saved_partial = true;
     EXPECT_EQ(layout.restore_physical(error), ss::layout_result_t::originals_missing);
     EXPECT_EQ(desktop.calls, 1U);
     EXPECT_EQ(desktop.paths[0].targetInfo.id, 12U);
-    desktop.replacement = false;
+    desktop.absent = desktop.replacement = false;
     ASSERT_EQ(layout.restore_physical(error), ss::layout_result_t::physical_only);
     EXPECT_EQ(desktop.paths[0].targetInfo.id, 11U);
     EXPECT_EQ(desktop.modes[0].sourceMode.width, 1024U);

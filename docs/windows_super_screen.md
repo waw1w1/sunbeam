@@ -20,14 +20,24 @@ waiting for its reply. Use the client's disconnect action to leave during that w
 A driver call already in progress may still finish before Sunbeam can restore the desktop.
 Initial launch and resume still wait for the display setup and encoder probe before starting the stream.
 
-If an original monitor is unplugged, Sunbeam first restores a usable desktop on the original monitors
-Windows can identify. It retains the saved layout for the others. Ordinary streaming can resume after
-a physical desktop is verified. After reconnecting the missing monitor, allow time for Windows to detect it
-and for the next five-second recovery attempt. Recovery waits for a different active stream to release
-the desktop before changing its layout. If every original monitor has disappeared, Sunbeam releases its dedicated adapter,
-checks the desktop Windows selected and tries an available physical output if needed. Even on a headless
-host it retains the layout journal and can create a new virtual display on the next exclusive connection.
-Ordinary streaming resumes once a usable physical desktop has been verified.
+Only an explicit Super Screen enable on launch, resume or during a stream saves a new desktop snapshot.
+Live mode changes reuse it until restoration succeeds. Idle recovery, journal archival and ordinary
+streaming never capture a new snapshot. Sunbeam checks the monitor's PnP parent because
+virtual drivers can report HDMI connectors. If an active output is virtual or cannot be identified,
+Super Screen declines the switch. On exit it restores available original monitors before disabling its
+dedicated adapter, then checks the layout again without applying another change. With no original monitor
+available it prefers an existing physical desktop and can bring up an available hardware output first.
+A headless host can still release the adapter and retain the journal for an exclusive reconnect.
+
+A missing physical monitor or uncertain identity keeps the original journal. Ordinary streaming can
+resume on a verified replacement desktop, but Super Screen will not reuse the old layout over that desktop.
+Recovery schedules up to six background attempts five seconds apart. After reconnecting the original
+monitor, a new Super Screen request or host restart can resume recovery.
+
+If every saved monitor is absent and positively identified as a virtual output from GameViewer or MttVDD,
+Sunbeam verifies the replacement physical desktop and adapter cleanup before renaming the journal to
+`super_screen.state.virtual-<tick>.bak`. The next switch captures the current desktop. Leave the journal
+in place during upgrades. A checksum failure or failed archive operation blocks replacement.
 
 ### HDR on the dedicated virtual display
 

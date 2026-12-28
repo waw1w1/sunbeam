@@ -136,8 +136,9 @@ namespace super_screen::backend {
         std::string cleanup_error;
         if (!state.driver_released) {
           state.driver_released = state.driver.release(cleanup_error);
-          if (state.driver_released && (layout == win::layout_result_t::originals_missing || layout == win::layout_result_t::release_then_verify)) {
-            layout = state.layout.restore_physical(diagnostic, true);
+          if (state.driver_released) {
+            // Adapter removal is asynchronous. Never submit another layout during this check.
+            layout = state.layout.restore_physical(diagnostic, true, true);
           }
         }
         const bool complete = state.driver_released && layout == win::layout_result_t::complete && state.layout.finish_recovery(cleanup_error);
@@ -255,12 +256,13 @@ namespace super_screen::backend {
       // An exclusive reconnect inherits the locked snapshot. Recheck the device even
       // for the same requested mode: Windows may have changed it during recovery.
       std::string diagnostic;
-      if (!state.layout.save({}, state.host, diagnostic)) {
+      if (!state.layout.saved_host(state.host, diagnostic)) {
         BOOST_LOG(error) << "Super screen reconnect: " << diagnostic;
         return false;
       }
       state.current.reset();
     }
+    // Only an explicit enable reaches this capture point. Live edits retain the original snapshot.
     if (!state.saved) {
       display_device::pause_configuration(true);
       std::string diagnostic;
@@ -294,6 +296,7 @@ namespace super_screen::backend {
   restore_result_t restore_state() {
     auto &state = desktop();
     std::lock_guard lock(state.mutex);
+    state.retry_worker.reset_attempts();
     return restore_locked(state);
   }
 

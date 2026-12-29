@@ -23,11 +23,16 @@ Initial launch and resume still wait for the display setup and encoder probe bef
 Only an explicit Super Screen enable on launch, resume or during a stream saves a new desktop snapshot.
 Live mode changes reuse it until restoration succeeds. Idle recovery, journal archival and ordinary
 streaming never capture a new snapshot. Sunbeam checks the monitor's PnP parent because
-virtual drivers can report HDMI connectors. If an active output is virtual or cannot be identified,
-Super Screen declines the switch. On exit it restores available original monitors before disabling its
+virtual drivers can report HDMI connectors. Before saving, Sunbeam temporarily detaches identified
+virtual outputs. If only virtual outputs are active, it tries to wake a connected physical monitor.
+An unknown output or failure to verify a physical desktop blocks the switch. Only the physical layout
+is written to disk. On exit it restores available original monitors before disabling its
 dedicated adapter, then checks the layout again without applying another change. With no original monitor
 available it prefers an existing physical desktop and can bring up an available hardware output first.
 A headless host can still release the adapter and retain the journal for an exclusive reconnect.
+After successful recovery, Sunbeam tries to restore the pre-stream layout from memory if all its
+outputs are still available. A removed virtual device must be recreated by its owner. Crash recovery
+uses only the physical journal.
 
 A missing physical monitor or uncertain identity keeps the original journal. Ordinary streaming can
 resume on a verified replacement desktop, but Super Screen will not reuse the old layout over that desktop.

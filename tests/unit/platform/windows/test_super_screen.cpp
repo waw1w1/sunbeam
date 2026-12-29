@@ -35,6 +35,8 @@ namespace {
     bool legacy_names {};  ///< Report the monitor names from a previous desktop.
     bool unknown_replacement {};  ///< Hotplug has not published the replacement parent yet.
     bool old_virtual {};  ///< Both journal identities belong to an offline indirect adapter.
+    std::stop_source *cancel_switch {};  ///< Cancel immediately after a successful desktop change.
+    bool ignore_handoff {};  ///< The virtual display is still present after Windows accepts the change.
     unsigned invalid_queries {};  ///< Transient hotplug errors.
     bool renumber = false;  ///< Simulate display target re-enumeration.
     bool renumber_source = false;  ///< The surviving secondary has a different CCD source after enumeration.
@@ -290,6 +292,12 @@ namespace {
         return ERROR_SUCCESS;
       }
       ++instance->calls;
+      if (instance->cancel_switch) {
+        instance->cancel_switch->request_stop();
+      }
+      if (instance->ignore_handoff && count == 2) {
+        return ERROR_SUCCESS;
+      }
       instance->paths.assign(paths, paths + count);
       if (instance->wrong_adapter && count == 1) {
         instance->paths.front().targetInfo.adapterId.LowPart = 2;
@@ -297,9 +305,9 @@ namespace {
       instance->modes.clear();
       if (mode_count) {
         instance->modes.assign(modes, modes + mode_count);
-      } else if (instance->reject_saved_partial) {
+      } else if (instance->reject_saved_partial || instance->paths[0].targetInfo.id == 10) {
         EXPECT_TRUE(flags & SDC_ALLOW_CHANGES);
-        EXPECT_EQ(instance->paths[0].targetInfo.id % 100, 11U);
+        EXPECT_EQ(instance->paths[0].targetInfo.id % 100, instance->reject_saved_partial ? 11U : 10U);
         auto &path = instance->paths[0];
         EXPECT_EQ(path.targetInfo.rotation, DISPLAYCONFIG_ROTATION_IDENTITY);
         EXPECT_EQ(path.sourceInfo.modeInfoIdx, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
@@ -984,8 +992,8 @@ namespace {
     EXPECT_TRUE(layout.restore(error));
   }
 
-  /** @brief Neither an explicit virtual output nor a fake hardware connector is a safe original. */
-  TEST(SuperScreenLayout, RefusesVirtualBaselines) {
+  /** @brief A virtual-only desktop without available hardware or an unknown output cannot be replaced. */
+  TEST(SuperScreenLayout, RefusesUnsafeBaselines) {
     desktop_t desktop;
     ss::layout_t layout(desktop.api());
     ss::mode_t host;
@@ -993,10 +1001,95 @@ namespace {
     desktop.legacy_names = desktop.old_virtual = true;
     EXPECT_FALSE(layout.save("", host, error));
     desktop.legacy_names = false;
+    desktop.replacement = desktop.unknown_replacement = true;
     desktop.attach_extension();
     EXPECT_FALSE(layout.save("", host, error));
     EXPECT_FALSE(layout.has_saved_layout());
     EXPECT_EQ(desktop.attempts, 0U);
+  }
+
+  /** @brief Only the physical pair survives journal recovery, while normal teardown restores all three. */
+  TEST(SuperScreenLayout, DetachesVirtualExtensionBeforeSaving) {
+    recovery_file_t journal;
+    desktop_t desktop;
+    desktop.attach_extension();
+    ss::mode_t host;
+    std::string error;
+    ss::layout_t layout(desktop.api());
+    layout.set_recovery_path(journal.path);
+    ASSERT_TRUE(layout.save("", host, error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 2U);
+    EXPECT_EQ(host.width, 1920U);
+    recovery_file_t copy;
+    copy.path += ".copy";
+    std::filesystem::copy_file(journal.path, copy.path);
+    ASSERT_TRUE(layout.restore(error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 3U);
+    ss::layout_t restarted(desktop.api());
+    restarted.set_recovery_path(copy.path);
+    ASSERT_TRUE(restarted.restore(error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 2U);
+  }
+
+  /** @brief Wake an inactive hardware output before saving a virtual-only desktop. */
+  TEST(SuperScreenLayout, TemporarilyWakesConnectedPhysicalMonitor) {
+    desktop_t desktop;
+    desktop.attach_extension();
+    desktop.paths = {desktop.paths.back()};
+    desktop.paths.front().sourceInfo.modeInfoIdx = 0;
+    desktop.modes = {desktop.modes.back()};
+    desktop.modes.front().sourceMode.position = {};
+    ss::layout_t layout(desktop.api());
+    ss::mode_t host;
+    std::string error;
+    ASSERT_TRUE(layout.save("", host, error)) << error;
+    EXPECT_EQ(host.width, 1024U);
+    ASSERT_TRUE(layout.restore(error)) << error;
+    ASSERT_EQ(desktop.paths.size(), 1U);
+    EXPECT_EQ(desktop.paths.front().targetInfo.id, 12U);
+  }
+
+  /** @brief Cancellation after handoff rolls back without publishing a physical journal. */
+  TEST(SuperScreenLayout, CancelledHandoffReturnsVirtualExtension) {
+    desktop_t desktop;
+    desktop.attach_extension();
+    std::stop_source stop;
+    desktop.cancel_switch = &stop;
+    ss::layout_t layout(desktop.api());
+    ss::mode_t host;
+    std::string error;
+    EXPECT_FALSE(layout.save("", host, error, stop.get_token()));
+    EXPECT_FALSE(layout.has_saved_layout());
+    EXPECT_EQ(desktop.calls, 2U);
+    EXPECT_EQ(desktop.paths.size(), 3U);
+  }
+
+  /** @brief A virtual output that stays active cannot slip into the physical snapshot. */
+  TEST(SuperScreenLayout, PersistentVirtualOutputTimesOutWithoutSaving) {
+    desktop_t desktop;
+    desktop.attach_extension();
+    desktop.ignore_handoff = true;
+    ss::layout_t layout(desktop.api());
+    ss::mode_t host;
+    std::string error;
+    EXPECT_FALSE(layout.save("", host, error));
+    EXPECT_FALSE(layout.has_saved_layout());
+    EXPECT_EQ(desktop.waits, 20U);
+    EXPECT_EQ(desktop.paths.size(), 3U);
+  }
+
+  /** @brief Never replace a verified desktop with an incomplete pre-stream layout. */
+  TEST(SuperScreenLayout, RemovedVirtualExtensionLeavesPhysicalPairActive) {
+    desktop_t desktop;
+    desktop.attach_extension();
+    ss::layout_t layout(desktop.api());
+    ss::mode_t host;
+    std::string error;
+    ASSERT_TRUE(layout.save("", host, error)) << error;
+    desktop.name_error = ERROR_DEVICE_NOT_CONNECTED;
+    ASSERT_TRUE(layout.restore(error)) << error;
+    EXPECT_EQ(desktop.paths.size(), 2U);
+    EXPECT_EQ(desktop.calls, 1U);
   }
 
   /** @brief A fresh process recovers the first desktop after interrupted teardown and removes its journal. */

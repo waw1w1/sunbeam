@@ -5,6 +5,7 @@
 #include "super_screen.h"
 
 #include "src/logging.h"
+#include "src/utility.h"
 
 #include <algorithm>
 #include <array>
@@ -394,6 +395,36 @@ namespace platf::super_screen {
       return true;
     }
 
+    /** @brief Submit a queried layout without changing the Windows display database. */
+    LONG apply_layout(const display_api_t &api, desktop_t &layout, UINT32 awareness, UINT32 extra = 0) {
+      UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | extra;
+      if (awareness & QDC_VIRTUAL_MODE_AWARE) {
+        flags |= SDC_VIRTUAL_MODE_AWARE;
+      }
+      if (awareness & QDC_VIRTUAL_REFRESH_RATE_AWARE) {
+        flags |= SDC_VIRTUAL_REFRESH_RATE_AWARE;
+      }
+      return api.apply(static_cast<UINT32>(layout.paths.size()), layout.paths.data(), static_cast<UINT32>(layout.modes.size()), layout.modes.data(), flags);
+    }
+
+    /** @brief Require both a hardware parent and a non-virtual connector for a live output. */
+    bool physical_output(const display_api_t &api, const DISPLAYCONFIG_PATH_INFO &path) {
+      return path.targetInfo.targetAvailable && path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
+             api.identify(monitor_name(api, path)) == monitor_kind_t::physical;
+    }
+
+    /** @brief Activate a connected hardware target using the driver's preferred timing. */
+    LONG activate_physical(const display_api_t &api, DISPLAYCONFIG_PATH_INFO path) {
+      path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+      path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+      path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+      path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+      path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+      path.targetInfo.refreshRate = {};
+      path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+      return api.apply(1, &path, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    }
+
     /** @brief Verify the original target assignments, rotation, desktop dimensions, refresh and placement. */
     bool matches_layout(const desktop_t &active, const desktop_t &expected) {
       if (active.paths.size() != expected.paths.size()) {
@@ -585,6 +616,110 @@ namespace platf::super_screen {
     unsigned hdr_writes {};  ///< Bound reapplication if a driver repeatedly resets HDR during capture creation.
     std::vector<size_t> fallback_online;  ///< Connected original monitors when a usable replacement layout was verified.
     std::unique_ptr<void, close_handle_t> lease;  ///< Prevent a second Sunshine process from recovering a live session.
+    std::unique_ptr<snapshot_t> previous;  ///< Live paths before handoff, never serialized into the physical journal.
+
+    /** @brief Reattach the previous desktop only if every original endpoint is still available. */
+    void return_outputs(const display_api_t &api) const {
+      if (!previous) {
+        return;
+      }
+      desktop_t all;
+      if (read_desktop(api, QDC_ALL_PATHS | awareness, all) != ERROR_SUCCESS) {
+        BOOST_LOG(warning) << "Super Screen: cannot enumerate previous outputs";
+        return;
+      }
+      std::vector<std::vector<const DISPLAYCONFIG_PATH_INFO *>> candidates(previous->monitors.size());
+      for (const auto &path : all.paths) {
+        if (path.targetInfo.targetAvailable) {
+          const auto name = monitor_name(api, path);
+          for (size_t i = 0; i < candidates.size(); ++i) {
+            if (!_wcsicmp(previous->monitors[i].c_str(), name.c_str())) {
+              candidates[i].push_back(&path);
+            }
+          }
+        }
+      }
+      auto layout = rebind_layout(previous->desktop, assign_sources(previous->desktop, candidates));
+      if (layout.paths.size() != candidates.size()) {
+        BOOST_LOG(info) << "Super Screen: previous outputs no longer available, retaining physical desktop";
+        return;
+      }
+      desktop_t active;
+      if (apply_layout(api, layout, awareness) != ERROR_SUCCESS || read_desktop(api, QDC_ONLY_ACTIVE_PATHS | awareness, active) != ERROR_SUCCESS || !matches_layout(active, layout)) {
+        BOOST_LOG(warning) << "Super Screen: could not verify previous outputs after handoff";
+      } else {
+        BOOST_LOG(info) << "Super Screen: restored pre-stream display layout";
+      }
+    }
+
+    /** @brief Remove only positively identified virtual paths before the normal snapshot checks. */
+    bool prepare_physical(const display_api_t &api, std::stop_token stop, std::string &error) {
+      auto before = std::make_unique<snapshot_t>();
+      before->awareness = awareness;
+      std::vector<const DISPLAYCONFIG_PATH_INFO *> physical;
+      bool has_virtual = false;
+      for (const auto &path : desktop.paths) {
+        auto name = monitor_name(api, path);
+        const auto kind = api.identify(name);
+        const bool indirect = path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        if (!path.targetInfo.targetAvailable || name.empty() || (!indirect && kind == monitor_kind_t::unknown)) {
+          error = "Cannot identify an active monitor for display handoff";
+          return false;
+        }
+        const bool detach = indirect || kind == monitor_kind_t::virtual_display;
+        has_virtual |= detach;
+        physical.push_back(detach ? nullptr : &path);
+        before->monitors.push_back(std::move(name));
+      }
+      if (!has_virtual) {
+        return true;
+      }
+      before->desktop = std::move(desktop);
+      if (!before->valid() || stop.stop_requested()) {
+        error = "Cannot safely switch the current desktop";
+        return false;
+      }
+      auto expected = rebind_layout(before->desktop, physical);
+      LONG status;
+      if (expected.paths.empty()) {
+        desktop_t all;
+        if (read_desktop(api, QDC_ALL_PATHS | awareness, all) != ERROR_SUCCESS) {
+          error = "Cannot enumerate connected physical monitors";
+          return false;
+        }
+        const auto candidate = std::find_if(all.paths.begin(), all.paths.end(), [&](const auto &path) {
+          return physical_output(api, path);
+        });
+        if (candidate == all.paths.end()) {
+          error = "No connected physical monitor for display handoff";
+          return false;
+        }
+        status = activate_physical(api, *candidate);
+      } else {
+        if (!anchor_at_primary(expected)) {
+          error = "Cannot position the physical desktop";
+          return false;
+        }
+        status = apply_layout(api, expected, awareness);
+      }
+      if (status != ERROR_SUCCESS) {
+        error = ccd_error("Physical desktop handoff", status);
+        return false;
+      }
+      previous = std::move(before);
+      const auto ready = [&](const auto &path) {
+        return physical_output(api, path) && current_mode(desktop, path);
+      };
+      for (int attempt = 0; attempt < 20 && !stop.stop_requested(); ++attempt) {
+        if (read_desktop(api, QDC_ONLY_ACTIVE_PATHS | awareness, desktop) == ERROR_SUCCESS && !desktop.paths.empty() && (expected.paths.empty() || matches_layout(desktop, expected)) && std::all_of(desktop.paths.begin(), desktop.paths.end(), ready)) {
+          BOOST_LOG(info) << "Super Screen: virtual outputs detached before physical snapshot";
+          return true;
+        }
+        api.wait(100);
+      }
+      error = "Physical desktop handoff cancelled or timed out";
+      return false;
+    }
 
     /**
      * @brief Verify saved monitor identities, placement and modes.
@@ -908,7 +1043,7 @@ namespace platf::super_screen {
     return true;
   }
 
-  bool layout_t::save(const std::string &capture_gdi_name, mode_t &host_mode, std::string &error) {
+  bool layout_t::save(const std::string &capture_gdi_name, mode_t &host_mode, std::string &error, std::stop_token stop) {
     error.clear();
     if (snapshot) {
       return saved_host(host_mode, error);
@@ -934,6 +1069,12 @@ namespace platf::super_screen {
       return false;
     }
 
+    auto rollback = util::fail_guard([&] {
+      original->return_outputs(api);
+    });
+    if (!preserve_originals && !original->prepare_physical(api, stop, error)) {
+      return false;
+    }
     std::optional<mode_t> primary, selected;
     for (const auto &path : original->desktop.paths) {
       auto name = monitor_name(api, path);
@@ -971,9 +1112,14 @@ namespace platf::super_screen {
       return false;
     }
     host_mode = original->host = selected ? *selected : *primary;
+    if (stop.stop_requested()) {
+      error = "Display handoff cancelled";
+      return false;
+    }
     if (!recovery_path.empty() && !original->write(recovery_path, error)) {
       return false;
     }
+    rollback.disable();
     snapshot = std::move(original);
     return true;
   }
@@ -1395,8 +1541,7 @@ namespace platf::super_screen {
     if (online.empty()) {
       error = "No original monitor is available; waiting for its saved layout";
       const auto physical = [&](const DISPLAYCONFIG_PATH_INFO &path) {
-        return path.targetInfo.targetAvailable && path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
-               api.identify(monitor_name(api, path)) == monitor_kind_t::physical;
+        return physical_output(api, path);
       };
       const auto ready = [&](const desktop_t &active) {
         bool primary = false;
@@ -1446,15 +1591,7 @@ namespace platf::super_screen {
         if (verify_only) {
           return layout_result_t::failed;
         }
-        auto path = *candidate;
-        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-        path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-        path.targetInfo.refreshRate = {};
-        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
-        const auto status = api.apply(1, &path, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        const auto status = activate_physical(api, *candidate);
         if (status != ERROR_SUCCESS || !read() || !ready(active)) {
           if (status != ERROR_SUCCESS) {
             error = ccd_error("Replacement display activation", status);
@@ -1519,13 +1656,6 @@ namespace platf::super_screen {
       return primary;
     };
 
-    UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
-    if (snapshot->awareness & QDC_VIRTUAL_MODE_AWARE) {
-      flags |= SDC_VIRTUAL_MODE_AWARE;
-    }
-    if (snapshot->awareness & QDC_VIRTUAL_REFRESH_RATE_AWARE) {
-      flags |= SDC_VIRTUAL_REFRESH_RATE_AWARE;
-    }
     auto rebound = rebind_layout(original, assign_sources(original, candidates));
     const bool complete = rebound.paths.size() == count;
     const bool can_anchor = complete || (!rebound.paths.empty() && anchor_at_primary(rebound));
@@ -1563,7 +1693,7 @@ namespace platf::super_screen {
       return layout_result_t::physical_only;
     }
     if (can_anchor) {
-      const auto status = api.apply(static_cast<UINT32>(rebound.paths.size()), rebound.paths.data(), static_cast<UINT32>(rebound.modes.size()), rebound.modes.data(), flags);
+      const auto status = apply_layout(api, rebound, snapshot->awareness);
       if (!read_active()) {
         return layout_result_t::failed;
       }
@@ -1578,7 +1708,7 @@ namespace platf::super_screen {
     }
     if (!complete && can_anchor && rebound.paths.size() > 1 && active.paths.size() < rebound.paths.size()) {
       // Windows can close gaps and choose supported timings for several surviving monitors.
-      api.apply(static_cast<UINT32>(rebound.paths.size()), rebound.paths.data(), static_cast<UINT32>(rebound.modes.size()), rebound.modes.data(), flags | SDC_ALLOW_CHANGES);
+      apply_layout(api, rebound, snapshot->awareness, SDC_ALLOW_CHANGES);
       if (!read_active()) {
         return layout_result_t::failed;
       }
@@ -1594,15 +1724,7 @@ namespace platf::super_screen {
       }
       // A disconnected screen can leave gaps or invalidate a saved timing. Ask Windows
       // for a preferred timing on a known original target so capture can resume.
-      auto path = *candidates[index].front();
-      path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-      path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-      path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-      path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-      path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-      path.targetInfo.refreshRate = {};
-      path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
-      fallback_status = api.apply(1, &path, 0, nullptr, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+      fallback_status = activate_physical(api, *candidates[index].front());
       if (!read_active()) {
         return layout_result_t::failed;
       }
@@ -1644,6 +1766,7 @@ namespace platf::super_screen {
       error = ccd_error("Restored layout recovery file removal", GetLastError());
       return false;
     }
+    snapshot->return_outputs(api);
     snapshot.reset();
     return true;
   }

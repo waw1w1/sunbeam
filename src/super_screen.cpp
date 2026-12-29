@@ -266,7 +266,7 @@ namespace super_screen::backend {
     if (!state.saved) {
       display_device::pause_configuration(true);
       std::string diagnostic;
-      if (!state.layout.save(display_device::map_output_name(config::video.output_name), state.host, diagnostic)) {
+      if (!state.layout.save(display_device::map_output_name(config::video.output_name), state.host, diagnostic, stop)) {
         BOOST_LOG(error) << "Super screen snapshot: " << diagnostic;
         display_device::pause_configuration(false);
         return false;

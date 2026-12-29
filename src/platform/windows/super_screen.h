@@ -104,13 +104,14 @@ namespace platf::super_screen {
      */
     bool saved_host(mode_t &host_mode, std::string &error) const;
     /**
-     * @brief Capture the complete active desktop before creating the virtual monitor.
+     * @brief Temporarily detach virtual outputs and capture only the verified physical desktop.
      * @param capture_gdi_name Current capture source name or empty for the primary display.
      * @param host_mode Receives the selected source mode, falling back to the primary display.
      * @param error Receives a diagnostic on failure.
+     * @param stop Cancel the temporary switch before publishing the snapshot.
      * @return True when the original layout is available for restoration.
      */
-    bool save(const std::string &capture_gdi_name, mode_t &host_mode, std::string &error);
+    bool save(const std::string &capture_gdi_name, mode_t &host_mode, std::string &error, std::stop_token stop = {});
     /**
      * @brief Activate the virtual target and verify its mode, retaining original outputs in the test layout. On failure, the caller must restore or reapply its previous mode.
      * @param adapter Adapter LUID reported by the virtual monitor driver.
